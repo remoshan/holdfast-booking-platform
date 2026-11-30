@@ -11,14 +11,14 @@ from httpx import AsyncClient, Response
 from holdfast.bookings.domain.bookings import HOLD_DURATION, Booking
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.repositories import bookings
-from holdfast.bookings.services.jobs import JobKind
-from holdfast.messaging.records import JobRecord
 
 pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
 type Factory = Callable[..., Awaitable[Json]]
 type Book = Callable[..., Awaitable[Response]]
+type Pay = Callable[..., Awaitable[Response]]
+type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 
 
 async def test_book_resource(
@@ -196,52 +196,70 @@ async def test_cancel_unknown_booking_returns_404(client: AsyncClient, organisat
     assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
-async def test_confirm_a_held_booking(client: AsyncClient, organisation: Json, book: Book) -> None:
+async def test_paying_for_a_held_booking_asks_for_its_charge(
+    client: AsyncClient, organisation: Json, book: Book, pay: Pay, published: Published
+) -> None:
     booking = (await book("09:00", "10:00")).json()
     path = f"/organisations/{organisation['id']}/bookings/{booking['id']}"
 
-    response = await client.post(f"{path}/confirm")
+    response = await pay(booking)
 
-    assert response.status_code == status.HTTP_200_OK
-    assert response.json() == booking | {"status": "confirmed"}
-    assert (await client.get(path)).json()["status"] == "confirmed"
-
-
-async def test_confirming_twice_returns_the_confirmed_booking_and_queues_one_reminder(
-    client: AsyncClient,
-    organisation: Json,
-    book: Book,
-    stored_jobs: Callable[[], Awaitable[list[JobRecord]]],
-) -> None:
-    booking = (await book("09:00", "10:00")).json()
-    confirm_path = f"/organisations/{organisation['id']}/bookings/{booking['id']}/confirm"
-    first = await client.post(confirm_path)
-
-    second = await client.post(confirm_path)
-
-    assert second.status_code == status.HTTP_200_OK
-    assert second.json() == first.json()
-    assert sorted(job.kind for job in await stored_jobs()) == [
-        JobKind.EXPIRE_HOLD,
-        JobKind.SEND_REMINDER,
+    assert response.status_code == status.HTTP_202_ACCEPTED
+    assert response.headers["Location"] == f"http://test{path}"
+    assert response.json() == booking | {"payment_status": "charging"}
+    assert (await client.get(path)).json() == booking | {"payment_status": "charging"}
+    assert await published() == [
+        (
+            "bookings.charge_booking",
+            {
+                "organisation_id": organisation["id"],
+                "booking_id": booking["id"],
+                "amount": 2000,
+                "currency": "EUR",
+                "payment_method": "pm_card_ok",
+            },
+        )
     ]
 
 
-async def test_a_cancelled_booking_cannot_be_confirmed(
-    client: AsyncClient, organisation: Json, book: Book
+async def test_paying_again_answers_with_the_booking_as_it_is_and_charges_nothing_more(
+    book: Book, pay: Pay, published: Published
 ) -> None:
     booking = (await book("09:00", "10:00")).json()
-    path = f"/organisations/{organisation['id']}/bookings/{booking['id']}"
-    await client.post(f"{path}/cancel")
+    first = await pay(booking)
 
-    response = await client.post(f"{path}/confirm")
+    second = await pay(booking, "pm_card_declined")
+
+    assert second.status_code == status.HTTP_202_ACCEPTED
+    assert second.json() == first.json()
+    assert [(kind, data["payment_method"]) for kind, data in await published()] == [
+        ("bookings.charge_booking", "pm_card_ok")
+    ]
+
+
+async def test_a_cancelled_booking_cannot_be_paid_for(
+    client: AsyncClient, organisation: Json, book: Book, pay: Pay
+) -> None:
+    booking = (await book("09:00", "10:00")).json()
+    await client.post(f"/organisations/{organisation['id']}/bookings/{booking['id']}/cancel")
+
+    response = await pay(booking)
 
     assert response.status_code == status.HTTP_409_CONFLICT
-    assert response.json()["detail"] == "A booking that is cancelled cannot be confirmed."
+    assert response.json()["detail"] == "A booking that is cancelled cannot be paid for."
 
 
-async def test_a_hold_that_has_run_out_cannot_be_confirmed(
-    app: FastAPI, client: AsyncClient, organisation: Json, resource: Json, user: Json
+async def test_a_free_booking_cannot_be_paid_for(book: Book, free_resource: Json, pay: Pay) -> None:
+    booking = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
+
+    response = await pay(booking)
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.json()["detail"] == "A booking that is confirmed cannot be paid for."
+
+
+async def test_a_hold_that_has_run_out_cannot_be_paid_for(
+    app: FastAPI, organisation: Json, resource: Json, user: Json, pay: Pay
 ) -> None:
     """Even before the worker has released it: the hold's expiry decides, not the job."""
     now = datetime.now(UTC)
@@ -250,12 +268,25 @@ async def test_a_hold_that_has_run_out_cannot_be_confirmed(
         app, organisation, resource, user, start, start + timedelta(hours=1), held_until=now
     )
 
-    response = await client.post(
-        f"/organisations/{organisation['id']}/bookings/{booking.id}/confirm"
-    )
+    response = await pay({"organisation_id": organisation["id"], "id": str(booking.id)})
 
     assert response.status_code == status.HTTP_409_CONFLICT
     assert response.json()["detail"] == "The hold on this booking has run out."
+
+
+@pytest.mark.parametrize(
+    "card", ["", "x" * 256, "pm card ok"], ids=["empty", "too long", "not a token"]
+)
+async def test_a_card_that_is_not_a_token_is_refused(
+    book: Book, pay: Pay, published: Published, card: str
+) -> None:
+    booking = (await book("09:00", "10:00")).json()
+
+    response = await pay(booking, card)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert [error["pointer"] for error in response.json()["errors"]] == ["#/payment_method"]
+    assert await published() == []
 
 
 async def test_a_repeated_idempotency_key_returns_the_first_booking(
@@ -393,40 +424,48 @@ async def test_members_list_only_their_own_bookings(
     assert as_owner.json()["items"] == [owners_booking, members_booking]
 
 
-async def test_members_cannot_see_or_cancel_other_peoples_bookings(
-    client: AsyncClient, organisation: Json, book: Book, add_member: Factory
+async def test_members_cannot_see_pay_for_or_cancel_other_peoples_bookings(
+    client: AsyncClient, organisation: Json, book: Book, pay: Pay, add_member: Factory
 ) -> None:
     member = await add_member(organisation["id"], "member")
     booking = (await book("09:00", "10:00")).json()
     path = f"/organisations/{organisation['id']}/bookings/{booking['id']}"
 
     seen = await client.get(path, headers=member["headers"])
+    paid = await pay(booking, headers=member["headers"])
     cancelled = await client.post(f"{path}/cancel", headers=member["headers"])
 
-    assert (seen.status_code, cancelled.status_code) == (404, 404)
+    assert (seen.status_code, paid.status_code, cancelled.status_code) == (404, 404, 404)
 
 
 @pytest.mark.parametrize(
-    ("action", "status_after"), [("confirm", "confirmed"), ("cancel", "cancelled")]
+    ("action", "body", "status_code", "after"),
+    [
+        ("pay", {"payment_method": "pm_card_ok"}, 202, ("held", "charging")),
+        ("cancel", None, 200, ("cancelled", None)),
+    ],
 )
-async def test_members_can_confirm_or_cancel_their_own_bookings(
+async def test_members_can_pay_for_or_cancel_their_own_bookings(
     client: AsyncClient,
     organisation: Json,
     book: Book,
     add_member: Factory,
     action: str,
-    status_after: str,
+    body: Json | None,
+    status_code: int,
+    after: tuple[str, str | None],
 ) -> None:
     member = await add_member(organisation["id"], "member")
     booking = (await book("09:00", "10:00", headers=member["headers"])).json()
 
     response = await client.post(
         f"/organisations/{organisation['id']}/bookings/{booking['id']}/{action}",
+        json=body,
         headers=member["headers"],
     )
 
-    assert response.status_code == status.HTTP_200_OK
-    assert response.json()["status"] == status_after
+    assert response.status_code == status_code
+    assert (response.json()["status"], response.json()["payment_status"]) == after
 
 
 async def test_upcoming_bookings_are_your_own_soonest_first_in_every_organisation(

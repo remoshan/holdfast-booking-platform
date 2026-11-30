@@ -1,14 +1,16 @@
-"""Many bookings for one resource at the same moment: the database decides who wins."""
+"""Many requests for one slot, or one booking, at the same moment: the database decides who wins."""
 
 import asyncio
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from fastapi import status
+from fastapi import FastAPI, status
 from httpx import AsyncClient, Response
+
+from holdfast.bookings.repositories import bookings
 
 pytestmark = pytest.mark.anyio
 
@@ -84,3 +86,29 @@ async def test_simultaneous_requests_for_different_slots_all_succeed(
     responses = await asyncio.gather(*(book(start, end) for start, end in slots))
 
     assert [response.status_code for response in responses] == [201] * len(slots)
+
+
+async def test_simultaneous_payments_for_one_booking_charge_it_once(
+    app: FastAPI,
+    client: AsyncClient,
+    organisation: Json,
+    book: Book,
+    pay: Callable[..., Coroutine[Any, Any, Response]],
+    published: Callable[[], Awaitable[list[tuple[str, Json]]]],
+    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+) -> None:
+    """Paying locks the booking's row, so each payment waits for the one before it to commit,
+    then finds the charge already asked for. The test holds the row until several payments wait
+    on it, so that they really overlap: without the lock, each would read the booking as unpaid."""
+    held = (await book("09:00", "10:00")).json()
+    await _open_pooled_connections(client)
+    async with app.state.sessions() as holding, holding.begin():
+        await bookings.get(holding, UUID(organisation["id"]), UUID(held["id"]), for_update=True)
+        paying = [asyncio.create_task(pay(held)) for _ in range(SIMULTANEOUS_REQUESTS)]
+        await until_a_query_waits_for_a_lock(at_least=POOLED_CONNECTIONS)
+
+    responses = await asyncio.gather(*paying)
+
+    assert {response.status_code for response in responses} == {status.HTTP_202_ACCEPTED}
+    assert {response.json()["payment_status"] for response in responses} == {"charging"}
+    assert [message_type for message_type, _ in await published()] == ["bookings.charge_booking"]

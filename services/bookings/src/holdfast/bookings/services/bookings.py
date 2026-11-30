@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from holdfast.bookings.domain.bookings import (
     Booking,
     BookingStatus,
+    PaymentStatus,
     check_booking_rules,
     hold_expiry,
     price_for,
@@ -21,7 +22,7 @@ from holdfast.bookings.domain.memberships import Membership
 from holdfast.bookings.domain.pagination import Page
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.repositories import bookings, locations, resources
-from holdfast.bookings.services import events, jobs
+from holdfast.bookings.services import events, jobs, payments
 from holdfast.bookings.services.permissions import require_membership
 
 
@@ -33,8 +34,8 @@ async def book_resource(
     period: Period,
     idempotency_key: str | None,
 ) -> Booking:
-    """Book the resource for the caller. A booking that costs something is held until it is
-    confirmed, and released if its hold runs out first.
+    """Book the resource for the caller. A booking that costs something is held while it is paid
+    for, and released if its hold runs out first.
 
     A request that repeats an earlier request's idempotency key gets the booking the earlier
     one made, instead of booking again.
@@ -111,33 +112,39 @@ async def get_booking(
         return await _visible_booking(session, membership, booking_id)
 
 
-async def confirm_booking(
-    session: AsyncSession, actor_id: UUID, organisation_id: UUID, booking_id: UUID
+async def pay_for_booking(
+    session: AsyncSession,
+    actor_id: UUID,
+    organisation_id: UUID,
+    booking_id: UUID,
+    payment_method: str,
 ) -> Booking:
-    """Confirm a held booking before its hold runs out. Until payments exist, confirming stands
-    in for paying."""
+    """Start paying for a held booking before its hold runs out. The charge runs in the
+    background, and its outcome confirms the booking or releases it. Paying again returns the
+    booking as it is now, and charges nothing more."""
     async with session.begin():
         membership = await require_membership(session, organisation_id, actor_id)
         booking = await _visible_booking(session, membership, booking_id, for_update=True)
-        now = datetime.now(UTC)
-        confirmed = booking.confirm(now)
-        if booking.status is BookingStatus.HELD:
-            await bookings.save_status(session, confirmed)
-            await jobs.schedule_reminder(session, confirmed, now)
-            await events.publish_confirmed(session, confirmed)
-        return confirmed
+        paying = booking.pay(datetime.now(UTC))
+        if paying is not booking:
+            await bookings.save(session, paying)
+            await payments.request_charge(session, paying, payment_method)
+        return paying
 
 
 async def cancel_booking(
     session: AsyncSession, actor_id: UUID, organisation_id: UUID, booking_id: UUID
 ) -> Booking:
+    """Cancel a booking that has not started. A paid booking is refunded in full."""
     async with session.begin():
         membership = await require_membership(session, organisation_id, actor_id)
         booking = await _visible_booking(session, membership, booking_id, for_update=True)
         cancelled = booking.cancel(now=datetime.now(UTC))
-        if cancelled.status is not booking.status:
-            await bookings.save_status(session, cancelled)
+        if cancelled is not booking:
+            await bookings.save(session, cancelled)
             await events.publish_cancelled(session, cancelled)
+            if cancelled.payment_status is PaymentStatus.REFUNDING:
+                await payments.request_refund(session, cancelled)
         return cancelled
 
 

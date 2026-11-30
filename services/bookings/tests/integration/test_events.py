@@ -14,6 +14,8 @@ pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
 type Book = Callable[..., Awaitable[Response]]
+type Pay = Callable[..., Awaitable[Response]]
+type Settle = Callable[..., Awaitable[bool]]
 type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 
 
@@ -42,17 +44,20 @@ async def test_a_free_booking_announces_that_it_is_confirmed(
     ]
 
 
-async def test_a_paid_booking_is_announced_once_it_is_confirmed_and_only_once(
-    client: AsyncClient, organisation: Json, book: Book, published: Published
+async def test_a_paid_booking_is_announced_once_its_charge_succeeds_and_only_once(
+    book: Book, pay: Pay, settle: Settle, published: Published
 ) -> None:
     held = (await book("09:00", "10:00")).json()
     while_held = await published()
+    await pay(held)
+    while_charging = [message_type for message_type, _ in await published()]
     for _ in range(2):
-        await client.post(f"/organisations/{organisation['id']}/bookings/{held['id']}/confirm")
+        await settle("charge_succeeded", held)
 
-    [(message_type, data)] = await published()
+    [_, (message_type, data)] = await published()
 
     assert while_held == []
+    assert while_charging == ["bookings.charge_booking"]
     assert message_type == "bookings.booking_confirmed"
     assert (data["booking_id"], data["price"], data["currency"]) == (held["id"], 2000, "EUR")
 

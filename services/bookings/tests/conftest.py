@@ -3,10 +3,11 @@ emptied after every test, signed-in clients, and factories for the entities most
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from itertools import count
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -23,8 +24,14 @@ from holdfast.bookings.core import security
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.main import create_app
 from holdfast.bookings.repositories.records import Base
+from holdfast.bookings.services import jobs, payments
+from holdfast.messaging import inbox
+from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord, OutboxRecord
 
+WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
+"""What the worker runs: the service's own jobs, and the payments service's outcomes."""
 POSTGRES_IMAGE = "postgres:18-alpine"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
@@ -123,25 +130,70 @@ def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
 
 
 @pytest.fixture
-def until_a_query_waits_for_a_lock(app: FastAPI) -> Callable[[], Awaitable[None]]:
-    """Wait until a query is blocked on a lock, such as one that the test's open transaction
-    holds, so the test knows a concurrent request has reached that point."""
+def receive(app: FastAPI) -> Callable[[str, Json, datetime], Awaitable[None]]:
+    """Store a message as the worker's consumer does when one arrives, each time as a new message,
+    so that the inbox lets every copy through."""
 
-    async def until_a_query_waits_for_a_lock() -> None:
-        async with app.state.sessions() as session, asyncio.timeout(LOCK_WAIT_SECONDS):
+    async def receive(message_type: str, data: Json, now: datetime) -> None:
+        envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
+        async with app.state.sessions() as session, session.begin():
+            await inbox.receive(session, envelope.model_dump_json().encode(), now)
+
+    return receive
+
+
+@pytest.fixture
+def settle(
+    app: FastAPI, receive: Callable[[str, Json, datetime], Awaitable[None]]
+) -> Callable[..., Awaitable[bool]]:
+    """Have the payments service's outcome for a booking arrive, such as charge_succeeded, then run
+    every job due by `now`, the most overdue first, as the worker would. The outcome arrives at
+    `received_at`, so an outcome that arrived before a hold ran out runs before its expiry. `now`
+    is the present moment unless given, and `received_at` is `now`. Returns whether a job ran."""
+
+    async def settle(
+        outcome: str,
+        booking: Json,
+        now: datetime | None = None,
+        received_at: datetime | None = None,
+    ) -> bool:
+        now = now or datetime.now(UTC)
+        data = {"organisation_id": booking["organisation_id"], "booking_id": booking["id"]}
+        await receive(f"payments.{outcome}", data, received_at or now)
+        ran = False
+        while await run_next_job(app.state.sessions, WORKER_HANDLERS, now):
+            ran = True
+        return ran
+
+    return settle
+
+
+@pytest.fixture
+async def until_a_query_waits_for_a_lock(
+    database_url: str,
+) -> AsyncIterator[Callable[..., Awaitable[None]]]:
+    """Wait until a query is blocked on a lock, such as one that the test's open transaction
+    holds, so the test knows a concurrent request has reached that point. Given a number, wait
+    until at least that many queries are blocked. It watches on a connection of its own, so
+    requests that hold every pooled connection while they wait cannot keep it waiting too."""
+    engine = create_async_engine(database_url)
+
+    async def until_a_query_waits_for_a_lock(at_least: int = 1) -> None:
+        async with engine.connect() as connection, asyncio.timeout(LOCK_WAIT_SECONDS):
             while True:
-                waiting = await session.scalar(
+                waiting = await connection.scalar(
                     text(
                         "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
                         " AND backend_type = 'client backend' AND wait_event_type = 'Lock'"
                     )
                 )
-                if waiting:
+                if waiting is not None and waiting >= at_least:
                     return
-                await session.rollback()  # the next count takes a fresh snapshot
+                await connection.rollback()  # the next count takes a fresh snapshot
                 await asyncio.sleep(0.05)
 
-    return until_a_query_waits_for_a_lock
+    yield until_a_query_waits_for_a_lock
+    await engine.dispose()
 
 
 @pytest.fixture
@@ -307,6 +359,23 @@ def at() -> Callable[..., str]:
         return datetime.combine(day, time.fromisoformat(clock_time), ZoneInfo(TIMEZONE)).isoformat()
 
     return at
+
+
+@pytest.fixture
+def pay(client: AsyncClient) -> Callable[..., Awaitable[Response]]:
+    """Pay for a booking with a card, as `user` or as whoever the headers sign in. Only the
+    outcome that comes back decides what happens, whatever the card."""
+
+    async def pay(
+        booking: Json, card: str = "pm_card_ok", headers: dict[str, str] | None = None
+    ) -> Response:
+        return await client.post(
+            f"/organisations/{booking['organisation_id']}/bookings/{booking['id']}/pay",
+            json={"payment_method": card},
+            headers=headers,
+        )
+
+    return pay
 
 
 @pytest.fixture

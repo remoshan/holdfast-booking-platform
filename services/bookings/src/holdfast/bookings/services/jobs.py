@@ -41,7 +41,7 @@ async def _expire_hold(session: AsyncSession, payload: Payload, now: datetime) -
     booking = await bookings.get(
         session, UUID(payload["organisation_id"]), UUID(payload["booking_id"]), for_update=True
     )
-    await bookings.save_status(session, booking.expire(now))
+    await bookings.save(session, booking.expire(now))
 
 
 async def _send_reminder(session: AsyncSession, payload: Payload, now: datetime) -> None:

@@ -1,5 +1,6 @@
-"""The booking service's worker: runs the service's jobs, publishes the events its changes leave in
-the outbox, and cleans up ended sign-ins once a day, until stopped.
+"""The booking service's worker: runs the service's jobs, settles each payment from the outcomes the
+payments service sends back, publishes the events and commands its changes leave in the outbox,
+and cleans up ended sign-ins once a day, until stopped.
 
 Run it with `python -m holdfast.bookings.worker`. Any number of workers can run side by side.
 """
@@ -8,21 +9,24 @@ import asyncio
 from datetime import timedelta
 
 from holdfast.bookings.core.config import WorkerSettings
-from holdfast.bookings.services import auth, jobs
+from holdfast.bookings.services import auth, jobs, payments
 from holdfast.messaging import worker as messaging_worker
 from holdfast.messaging.worker import Messaging
+
+QUEUE = "bookings"
+"""The service's queue on RabbitMQ, which keeps the payments service's replies while it is down."""
 
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
     await messaging_worker.run_worker(
         database_url=str(settings.database_url),
         jobs=jobs.HANDLERS,
-        # The jobs wait on nothing but the database.
+        # The jobs, and the handlers of the payments service's replies, wait on nothing but the
+        # database.
         longest_job=timedelta(0),
         daily=[auth.purge_ended_sign_ins],
-        # The service only publishes so far: it receives nothing, so its queue stays unused.
         messaging=Messaging(
-            str(settings.rabbitmq_url), queue="bookings", messages={}, publishes=True
+            str(settings.rabbitmq_url), queue=QUEUE, messages=payments.HANDLERS, publishes=True
         ),
         stopping=stopping,
     )

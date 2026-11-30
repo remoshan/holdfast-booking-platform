@@ -331,3 +331,117 @@ async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_o
     finally:
         await engine.dispose()
     assert revision == "0007"
+
+
+@pytest.mark.parametrize(
+    ("money", "settled_by"), [("charge", "charge_declined"), ("refund", "charge_refunded")]
+)
+async def test_undoing_the_payment_migrations_waits_for_money_in_flight(
+    database_url: str,
+    alembic_config: Config,
+    client: AsyncClient,
+    organisation: Json,
+    book: Callable[..., Awaitable[Response]],
+    pay: Callable[..., Awaitable[Response]],
+    settle: Callable[..., Awaitable[bool]],
+    money: str,
+    settled_by: str,
+) -> None:
+    """Dropping the payment's state while a charge or a refund is moving would lose track of the
+    money, so migration 0011 refuses to be undone until it has settled."""
+    booking = (await book("09:00", "10:00")).json()
+    await pay(booking)
+    if money == "refund":
+        await settle("charge_succeeded", booking)
+        await client.post(f"/organisations/{organisation['id']}/bookings/{booking['id']}/cancel")
+
+    with pytest.raises(RuntimeError, match="in flight: 1"):
+        await asyncio.to_thread(command.downgrade, alembic_config, "0010")
+    await settle(settled_by, booking)
+    await asyncio.to_thread(command.downgrade, alembic_config, "0010")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            columns = await connection.scalars(
+                text(
+                    "SELECT column_name FROM information_schema.columns"
+                    " WHERE table_name = 'bookings'"
+                )
+            )
+            assert "payment_status" not in columns.all()
+    finally:
+        await engine.dispose()
+
+
+async def test_undoing_the_payment_migrations_counts_a_payment_made_while_it_waits(
+    app: FastAPI,
+    alembic_config: Config,
+    organisation: Json,
+    book: Callable[..., Awaitable[Response]],
+    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+) -> None:
+    """The undo locks the bookings before it counts the money in flight. Otherwise a payment that
+    commits after the count, as one from an API still serving would, loses its state with the
+    column, and its charge is never settled."""
+    held = (await book("09:00", "10:00")).json()
+    async with app.state.sessions() as paying, paying.begin():
+        booking = await bookings.get(
+            paying, UUID(organisation["id"]), UUID(held["id"]), for_update=True
+        )
+        await bookings.save(paying, booking.pay(datetime.now(UTC)))
+        undoing = asyncio.create_task(asyncio.to_thread(command.downgrade, alembic_config, "0010"))
+        await until_a_query_waits_for_a_lock()
+
+    with pytest.raises(RuntimeError, match="in flight: 1"):
+        await undoing
+
+
+async def test_the_payment_migrations_redo_over_bookings_in_every_status(
+    app: FastAPI,
+    database_url: str,
+    alembic_config: Config,
+    client: AsyncClient,
+    organisation: Json,
+    book: Callable[..., Awaitable[Response]],
+    pay: Callable[..., Awaitable[Response]],
+    settle: Callable[..., Awaitable[bool]],
+    free_resource: Json,
+) -> None:
+    """Undone and redone, they leave every booking's status as it was. A paid booking then looks
+    like one confirmed before payments existed, and validating the checks over all of them
+    passes."""
+    held = (await book("09:00", "10:00")).json()
+    paid = (await book("10:00", "11:00")).json()
+    await pay(paid)
+    await settle("charge_succeeded", paid)
+    cancelled = (await book("11:00", "12:00")).json()
+    await client.post(f"/organisations/{organisation['id']}/bookings/{cancelled['id']}/cancel")
+    expired = (await book("12:00", "13:00")).json()
+    async with app.state.sessions() as session, session.begin():
+        await session.execute(
+            update(BookingRecord)
+            .where(BookingRecord.id == UUID(expired["id"]))
+            .values(status=BookingStatus.EXPIRED)
+        )
+    free = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
+
+    await asyncio.to_thread(command.downgrade, alembic_config, "0010")
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            rows = await connection.execute(
+                text("SELECT id::text, status, payment_status FROM bookings")
+            )
+            states = {booking_id: (state, payment) for booking_id, state, payment in rows.all()}
+    finally:
+        await engine.dispose()
+    assert states == {
+        held["id"]: ("held", None),
+        paid["id"]: ("confirmed", None),
+        cancelled["id"]: ("cancelled", None),
+        expired["id"]: ("expired", None),
+        free["id"]: ("confirmed", None),
+    }

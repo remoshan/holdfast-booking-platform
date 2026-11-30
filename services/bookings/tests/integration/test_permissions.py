@@ -64,7 +64,14 @@ ENDPOINTS = (
     ),
     Endpoint("GET", ORGANISATION + "/resources/{resource_id}/bookings", "member", 200),
     Endpoint("GET", ORGANISATION + "/bookings/{booking_id}", "admin", 200, denied=404),
-    Endpoint("POST", ORGANISATION + "/bookings/{booking_id}/confirm", "admin", 200, denied=404),
+    Endpoint(
+        "POST",
+        ORGANISATION + "/bookings/{booking_id}/pay",
+        "admin",
+        202,
+        denied=404,
+        body="payment",
+    ),
     Endpoint("POST", ORGANISATION + "/bookings/{booking_id}/cancel", "admin", 200, denied=404),
 )
 PUBLIC_ENDPOINTS = {
@@ -129,6 +136,7 @@ async def test_each_caller_gets_exactly_the_access_their_role_allows(
         "location": location_request,
         "resource": resource_request,
         "booking": booking_request,
+        "payment": {"payment_method": "pm_card_ok"},
     }
 
     response = await anonymous_client.request(

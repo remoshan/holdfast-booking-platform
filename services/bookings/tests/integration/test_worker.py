@@ -28,6 +28,8 @@ pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
 type Book = Callable[..., Awaitable[Response]]
+type Pay = Callable[..., Awaitable[Response]]
+type Settle = Callable[..., Awaitable[bool]]
 type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
 type Wait = Callable[[], Awaitable[None]]
@@ -90,12 +92,19 @@ async def test_a_job_waits_until_it_is_due(
     assert booking.json()["status"] == "held"
 
 
-async def test_a_hold_confirmed_in_time_does_not_expire(
-    app: FastAPI, client: AsyncClient, organisation: Json, book: Book, stored_jobs: StoredJobs
+async def test_a_hold_paid_for_in_time_does_not_expire(
+    app: FastAPI,
+    client: AsyncClient,
+    organisation: Json,
+    book: Book,
+    pay: Pay,
+    settle: Settle,
+    stored_jobs: StoredJobs,
 ) -> None:
     held = (await book("09:00", "10:00")).json()
     path = f"/organisations/{organisation['id']}/bookings/{held['id']}"
-    await client.post(f"{path}/confirm")
+    await pay(held)
+    await settle("charge_succeeded", held)
 
     await run_next_job(
         app.state.sessions,
@@ -107,28 +116,30 @@ async def test_a_hold_confirmed_in_time_does_not_expire(
     assert [job.kind for job in await stored_jobs()] == [JobKind.SEND_REMINDER]
 
 
-async def test_a_hold_confirmed_while_its_expiry_job_runs_stays_confirmed(
+async def test_a_hold_paid_for_while_its_expiry_job_runs_stays_confirmed(
     app: FastAPI,
     client: AsyncClient,
     organisation: Json,
     book: Book,
+    pay: Pay,
     stored_jobs: StoredJobs,
     until_a_query_waits_for_a_lock: Wait,
 ) -> None:
-    """Confirming locks the booking's row, so the expiry job waits for the confirmation to commit
-    and then sees it. Without its own lock, the job would expire the booking over it."""
+    """A charge's outcome locks the booking's row, so the expiry job waits for it to commit and
+    then sees it. Without its own lock, the job would expire the booking over it."""
     held = (await book("09:00", "10:00")).json()
     hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
-    async with app.state.sessions() as confirming, confirming.begin():
+    await pay(held)
+    async with app.state.sessions() as settling, settling.begin():
         booking = await bookings.get(
-            confirming, UUID(organisation["id"]), UUID(held["id"]), for_update=True
+            settling, UUID(organisation["id"]), UUID(held["id"]), for_update=True
         )
         expiring = asyncio.create_task(
             run_next_job(app.state.sessions, job_service.HANDLERS, hold_expires_at)
         )
         await until_a_query_waits_for_a_lock()
         just_in_time = hold_expires_at - timedelta(seconds=1)
-        await bookings.save_status(confirming, booking.confirm(just_in_time))
+        await bookings.save(settling, booking.charge_succeeded(just_in_time))
     ran = await expiring
 
     response = await client.get(f"/organisations/{organisation['id']}/bookings/{held['id']}")
@@ -137,19 +148,23 @@ async def test_a_hold_confirmed_while_its_expiry_job_runs_stays_confirmed(
     assert await stored_jobs() == []
 
 
-@pytest.mark.parametrize(("action", "status_code"), [("confirm", 409), ("cancel", 200)])
-async def test_confirming_or_cancelling_while_a_hold_expires_waits_and_finds_it_expired(
+@pytest.mark.parametrize(
+    ("action", "body", "status_code"),
+    [("pay", {"payment_method": "pm_card_ok"}, 409), ("cancel", None, 200)],
+)
+async def test_paying_or_cancelling_while_a_hold_expires_waits_and_finds_it_expired(
     app: FastAPI,
     client: AsyncClient,
     organisation: Json,
     book: Book,
     until_a_query_waits_for_a_lock: Wait,
     action: str,
+    body: Json | None,
     status_code: int,
 ) -> None:
-    """Confirming and cancelling lock the booking's row, as the expiry job does. Without that
-    lock, a request that read the hold before the expiry committed would write over it, after
-    the slot had been freed."""
+    """Paying and cancelling lock the booking's row, as the expiry job does. Without that lock,
+    a request that read the hold before the expiry committed would write over it, after the slot
+    had been freed."""
     held = (await book("09:00", "10:00")).json()
     path = f"/organisations/{organisation['id']}/bookings/{held['id']}"
     async with app.state.sessions() as expiring, expiring.begin():
@@ -157,8 +172,8 @@ async def test_confirming_or_cancelling_while_a_hold_expires_waits_and_finds_it_
             expiring, UUID(organisation["id"]), UUID(held["id"]), for_update=True
         )
         hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
-        await bookings.save_status(expiring, booking.expire(hold_expires_at))
-        request = asyncio.create_task(client.post(f"{path}/{action}"))
+        await bookings.save(expiring, booking.expire(hold_expires_at))
+        request = asyncio.create_task(client.post(f"{path}/{action}", json=body))
         await until_a_query_waits_for_a_lock()
     response = await request
 

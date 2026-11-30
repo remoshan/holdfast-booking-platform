@@ -17,6 +17,8 @@ from holdfast.messaging import outbox
 BOOKING_CONFIRMED = "bookings.booking_confirmed"
 BOOKING_CANCELLED = "bookings.booking_cancelled"
 REMINDER_DUE = "bookings.reminder_due"
+PAYMENT_FAILED = "bookings.payment_failed"
+REFUND_ISSUED = "bookings.refund_issued"
 
 
 class BookingDetails(BaseModel):
@@ -48,15 +50,44 @@ class ReminderDue(BookingDetails):
     pass
 
 
+class PaymentFailed(BookingDetails):
+    """The booker's charge was declined, so the booking was not made and nothing was taken."""
+
+    price: int
+    """What the booking would have cost, in minor units of the currency."""
+    currency: str
+
+
+class RefundIssued(BookingDetails):
+    amount: int
+    """What was refunded, in minor units of the currency: the whole charge."""
+    currency: str
+
+
 async def publish_confirmed(session: AsyncSession, booking: Booking) -> None:
     """Announce that a booking was confirmed: at once if it is free, once paid if not."""
     details = await _details(session, booking)
     if details is not None:
-        organisation = await organisations.get(session, booking.organisation_id)
-        confirmed = BookingConfirmed(
-            **details.model_dump(), price=booking.price, currency=organisation.currency
-        )
+        currency = await _currency(session, booking)
+        confirmed = BookingConfirmed(**details.model_dump(), price=booking.price, currency=currency)
         await outbox.publish(session, BOOKING_CONFIRMED, confirmed)
+
+
+async def publish_payment_failed(session: AsyncSession, booking: Booking) -> None:
+    details = await _details(session, booking)
+    if details is not None:
+        currency = await _currency(session, booking)
+        failed = PaymentFailed(**details.model_dump(), price=booking.price, currency=currency)
+        await outbox.publish(session, PAYMENT_FAILED, failed)
+
+
+async def publish_refund_issued(session: AsyncSession, booking: Booking) -> None:
+    """Announce that a booking's charge was refunded in full."""
+    details = await _details(session, booking)
+    if details is not None:
+        currency = await _currency(session, booking)
+        refunded = RefundIssued(**details.model_dump(), amount=booking.price, currency=currency)
+        await outbox.publish(session, REFUND_ISSUED, refunded)
 
 
 async def publish_cancelled(session: AsyncSession, booking: Booking) -> None:
@@ -90,3 +121,8 @@ async def _details(session: AsyncSession, booking: Booking) -> BookingDetails | 
         start=booking.period.start,
         end=booking.period.end,
     )
+
+
+async def _currency(session: AsyncSession, booking: Booking) -> str:
+    """The currency of the booking's price: its organisation's."""
+    return (await organisations.get(session, booking.organisation_id)).currency

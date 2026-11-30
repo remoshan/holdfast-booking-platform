@@ -8,11 +8,11 @@ import pytest
 
 from holdfast.bookings import worker
 from holdfast.bookings.core.config import WorkerSettings
-from holdfast.bookings.services import auth, jobs
+from holdfast.bookings.services import auth, jobs, payments
 from holdfast.messaging import worker as messaging_worker
 
 
-def test_the_worker_runs_the_jobs_publishes_the_outbox_and_purges_sign_ins_daily(
+def test_the_worker_runs_the_jobs_settles_payments_publishes_and_purges_sign_ins_daily(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     passed: dict[str, Any] = {}
@@ -28,6 +28,11 @@ def test_the_worker_runs_the_jobs_publishes_the_outbox_and_purges_sign_ins_daily
 
     asyncio.run(worker.run_worker(settings, asyncio.Event()))
 
+    messaging = passed["messaging"]
     assert passed["jobs"] == jobs.HANDLERS
     assert passed["daily"] == [auth.purge_ended_sign_ins]
-    assert (passed["messaging"].publishes, dict(passed["messaging"].messages)) == (True, {})
+    assert (messaging.queue, messaging.messages, messaging.publishes) == (
+        "bookings",
+        payments.HANDLERS,
+        True,
+    )

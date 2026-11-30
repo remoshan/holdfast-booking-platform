@@ -10,7 +10,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import RequestSchema, ResponseSchema
-from holdfast.bookings.domain.bookings import Booking, BookingStatus
+from holdfast.bookings.domain.bookings import Booking, BookingStatus, PaymentStatus
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.services import bookings as service
 
@@ -56,6 +56,13 @@ class BookingResponse(ResponseSchema):
     hold_expires_at: datetime | None = Field(
         description="When the hold on a booking that costs something runs out; null if free."
     )
+    payment_status: PaymentStatus | None = Field(
+        description=(
+            "Where the booking's payment stands: charging until its outcome arrives, then paid,"
+            " declined, or refunding and refunded. Null until someone pays, and always for a"
+            " free booking."
+        )
+    )
     created_at: datetime
 
     @classmethod
@@ -70,8 +77,22 @@ class BookingResponse(ResponseSchema):
             status=booking.status,
             price=booking.price,
             hold_expires_at=booking.hold_expires_at,
+            payment_status=booking.payment_status,
             created_at=booking.created_at,
         )
+
+
+class PaymentRequest(RequestSchema):
+    payment_method: str = Field(
+        min_length=1,
+        max_length=255,
+        pattern=r"^[A-Za-z0-9_]+$",
+        description=(
+            "The token the payment provider's checkout gave the booker. Card details never reach"
+            " Holdfast. The simulated provider charges pm_card_ok and declines pm_card_declined;"
+            " pm_card_slow is charged, but answers too late the first time."
+        ),
+    )
 
 
 @router.post("/resources/{resource_id}/bookings", status_code=status.HTTP_201_CREATED)
@@ -86,7 +107,7 @@ async def book_resource(
     idempotency_key: IdempotencyKey = None,
 ) -> BookingResponse:
     """Book the resource for the caller. A booking that costs something is held for 10 minutes
-    and must be confirmed within them, or it expires and frees the slot."""
+    and must be paid for within them, or it expires and frees the slot."""
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )
@@ -122,13 +143,27 @@ async def get_booking(
     return BookingResponse.from_booking(booking)
 
 
-@router.post("/bookings/{booking_id}/confirm")
-async def confirm_booking(
-    organisation_id: UUID, booking_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
+@router.post("/bookings/{booking_id}/pay", status_code=status.HTTP_202_ACCEPTED)
+async def pay_for_booking(
+    organisation_id: UUID,
+    booking_id: UUID,
+    body: PaymentRequest,
+    actor_id: CurrentUserId,
+    session: DatabaseSession,
+    request: Request,
+    response: Response,
 ) -> BookingResponse:
-    """Confirm a held booking before its hold runs out. Until payments exist, this stands in for
-    paying. Confirming it again returns it unchanged."""
-    booking = await service.confirm_booking(session, actor_id, organisation_id, booking_id)
+    """Pay for a held booking before its hold runs out. The charge runs in the background: the
+    booking is confirmed once it succeeds, or cancelled if it is declined, or expired if its hold
+    ran out meanwhile. A charge whose success arrives after the hold ran out, or after the booking
+    was cancelled, is refunded in full. Follow the Location header to see the outcome. Paying again
+    returns the booking as it is now, and charges nothing more."""
+    booking = await service.pay_for_booking(
+        session, actor_id, organisation_id, booking_id, body.payment_method
+    )
+    response.headers["Location"] = str(
+        request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
+    )
     return BookingResponse.from_booking(booking)
 
 

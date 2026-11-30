@@ -20,10 +20,16 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, TSTZRANGE, ExcludeConstraint, Range
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from holdfast.bookings.domain.bookings import INACTIVE_STATUSES, BookingStatus
+from holdfast.bookings.domain.bookings import INACTIVE_STATUSES, BookingStatus, PaymentStatus
 from holdfast.bookings.domain.memberships import Role
 from holdfast.bookings.domain.resources import ResourceKind
-from holdfast.messaging.records import NAMING_CONVENTION, JobRecord, OutboxRecord, add_tables_to
+from holdfast.messaging.records import (
+    NAMING_CONVENTION,
+    JobRecord,
+    OutboxRecord,
+    ReceivedMessageRecord,
+    add_tables_to,
+)
 
 ACTIVE_BOOKING = "status NOT IN ({})".format(
     ", ".join(f"'{status}'" for status in sorted(INACTIVE_STATUSES))
@@ -142,6 +148,13 @@ class BookingRecord(EntityRecord):
             f"status <> '{BookingStatus.HELD}' OR hold_expires_at IS NOT NULL",
             name="hold_has_expiry",
         ),
+        # Whatever the code path, a booking with a payment is confirmed exactly when it is paid:
+        # never confirmed before its charge succeeds, nor cancelled without its refund.
+        CheckConstraint(
+            f"payment_status IS NULL OR (status = '{BookingStatus.CONFIRMED}')"
+            f" = (payment_status = '{PaymentStatus.PAID}')",
+            name="paid_exactly_when_confirmed",
+        ),
         # Postgres rejects an active booking that overlaps another on the same resource, so
         # concurrent requests can never both win. Its index also serves availability.
         ExcludeConstraint(
@@ -180,8 +193,11 @@ class BookingRecord(EntityRecord):
     price: Mapped[int]
     hold_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     idempotency_key: Mapped[str | None] = mapped_column(String(255))
+    payment_status: Mapped[PaymentStatus | None] = mapped_column(
+        _string_enum(PaymentStatus, "payment_status")
+    )
 
 
-# The job queue's and the outbox's tables belong to the messaging library. They live in this
-# database, so the migrations, the schema test and the tests' cleanup must see them as part of it.
-add_tables_to(Base.metadata, JobRecord, OutboxRecord)
+# The job queue's, the inbox's and the outbox's tables belong to the messaging library. They live
+# in this database, so the migrations, the schema test and the tests' cleanup must see them.
+add_tables_to(Base.metadata, JobRecord, ReceivedMessageRecord, OutboxRecord)

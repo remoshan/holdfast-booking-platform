@@ -143,9 +143,12 @@ async def active_periods(session: AsyncSession, resource_id: UUID, window: Perio
     return [_to_period(booked) for booked in ranges]
 
 
-async def save_status(session: AsyncSession, booking: Booking) -> None:
+async def save(session: AsyncSession, booking: Booking) -> None:
+    """Write what a booking's transitions change: its status and its payment's."""
     await session.execute(
-        update(BookingRecord).where(BookingRecord.id == booking.id).values(status=booking.status)
+        update(BookingRecord)
+        .where(BookingRecord.id == booking.id)
+        .values(status=booking.status, payment_status=booking.payment_status)
     )
 
 
@@ -178,4 +181,5 @@ def _to_booking(record: BookingRecord) -> Booking:
         price=record.price,
         hold_expires_at=record.hold_expires_at,
         created_at=record.created_at,
+        payment_status=record.payment_status,
     )
