@@ -43,7 +43,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Background jobs | A job table in Postgres and a worker process (`FOR UPDATE SKIP LOCKED`) |
 | Messaging | RabbitMQ 4.4 through aio-pika, behind a transactional outbox and inbox in Postgres |
 | Email | Sent by the notifications service over SMTP, from the standard library; Mailpit catches it locally |
-| Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ and Mailpit, never SQLite) |
+| Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ and Mailpit, never SQLite), Pact for the messages between services |
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit |
 | Packaging | uv, as a workspace with one project per service and per shared library |
 | Local environment | Docker Compose, Make |
@@ -76,8 +76,9 @@ The booking service's Postgres listens on `127.0.0.1:54320` for local tools, wit
 | `make format` | Format code and apply safe lint fixes |
 | `make lint` | Ruff lint and format check, plus each workspace member's import rules, which `make imports` checks alone |
 | `make typecheck` | mypy in strict mode |
-| `make test` | Run the test suite (needs Docker for Testcontainers) |
-| `make check` | Lint, type-check and test: exactly what CI runs |
+| `make contracts` | Write each receiving service's contracts to `pacts/`, from its tests |
+| `make test` | Run the test suites, after `make contracts` (needs Docker for Testcontainers) |
+| `make check` | Lint, type-check and test: what CI runs, before it checks that the tests left `pacts/` as committed |
 
 Run `uv sync` from the repository root. In a service's folder it would install only that service and remove the shared development tools, pre-commit among them, until the next sync from the root.
 
@@ -275,6 +276,8 @@ UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = '<job
 
 `make test` runs the suites of every workspace member: the messaging library's, in `libs/messaging/tests`, and each service's, in `services/bookings/tests`, `services/notifications/tests` and `services/payments/tests`. `uv run --all-packages --directory <member folder> pytest tests/<suite>` runs one of them.
 
+The contract suites check with Pact that the services agree on the messages between them (ADR-0015). Each receiving service's suite writes its contract with a sender to `pacts/`: an example of every message it takes, with only the fields it reads, which its own handlers must accept; a message it takes without an example fails the suite. The sender's suite produces those messages with its real code, in the envelope the relay sends, and verifies them against every contract in `pacts/` that names it, so an example it has no message for fails it too. `make test` runs `make contracts` first, so every sender verifies the contracts as the receivers' tests now write them. A test that changes a contract rewrites its file, so commit the file with the change: CI fails if the tests leave `pacts/` different from the commit.
+
 | Suite | What it proves |
 | --- | --- |
 | `libs/messaging/tests/unit` | The envelope every message travels in: what survives a round trip, and the bodies and data it refuses, so that every envelope it accepts can be stored. The job queue's retry schedule. |
@@ -283,12 +286,15 @@ UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = '<job
 | `services/bookings/tests/unit` | Booking rules, holds, availability, pricing, roles, tokens and reminders, including daylight-saving changes; every transition of a booking's payment, copies and outcomes only a bug could send included; and what the worker runs. Runs in about two seconds without a database. |
 | `services/bookings/tests/integration` | Every endpoint through HTTP against a real Postgres, both when the request succeeds and when it fails. A permission matrix calls every organisation endpoint as an anonymous caller, an outsider, a member, an admin and an owner, and fails if a new endpoint is missing from it. The worker's jobs run here too, a reminder publishing its event unless the booking was cancelled or its booker has left; among them are a charge's outcome that races a hold's expiry, and payments and cancellations that wait for an expiry in progress. The worker deletes ended sign-ins as soon as it starts. A confirmation and a cancellation each publish their event, once, and holding a booking, a request that changes nothing, or a booker who has left publishes none. Paying asks for one charge however often it is sent, and refuses a booking that is not held, a hold that has run out and a card that is not a token. Each outcome of a charge is settled as the worker settles it: a success confirms a booking whose hold lasts, and is refunded otherwise, whether the expiry ran first or not; a decline frees the slot and tells the booker, even after the hold ran out, but not after they cancelled; a cancelled paid booking is refunded in full, once; a copy changes nothing; an outcome only a bug could send fails its job; a booker who has left still gets their refund, but no email; an outcome that waits on a cancellation or an expiry settles after it, a decline adding no email to a cancellation; and the database refuses a booking whose status and payment disagree. A test checks that exactly the inactive booking statuses free their slot. The two migrations that cannot run in one transaction are run again over the leftovers of a failed run, the reminder backfill is replayed over bookings that are unreminded, reminded by a job that has died, cancelled, held, expired, or starting within a day, migration 0006 is undone over held, expired and confirmed bookings, migration 0009 is undone over jobs of kinds only a newer worker knows, and migrations 0011 and 0012 are undone only once the money in flight has settled, a charge or a refund, even one that starts while the undo waits, and redone over bookings in every status. The seed script runs here too, at a small scale. |
 | `services/bookings/tests/concurrency` | That exactly one of 50 simultaneous requests for a slot wins, that 20 inserts released at the same instant end in one booking and clean conflicts, never deadlocks, and that 50 simultaneous retries with one `Idempotency-Key` make one booking. 50 simultaneous payments for one booking ask for one charge. Four workers racing over 40 reminder jobs run each exactly once, and publish each reminder once; four racing over 40 paid holds, each charge's success falling due with its own booking's expiry, as half the holds run out, leave each booking confirmed, or expired and refunded exactly once. |
+| `services/bookings/tests/contracts` | Its contract with the payments service: an example of each outcome, with the fields it reads, which its handlers take. As the sender, every event and command it publishes, made by its own code against a real Postgres as bookings are confirmed, cancelled, reminded, charged, declined and refunded, matches the notifications and payments services' contracts. |
 | `services/notifications/tests/unit` | The email for each event: the booking on the location's clock, with its zone on a time the clock shows twice, the amount paid, the price of a failed payment and the amount refunded, each in its currency's own unit, and a resource name with line breaks kept on the subject's one line. The mailer against a stand-in mail server that refuses, hangs up or drags out its replies; an address that looks like an encoded word still gets the email itself; and the worker's session limit outlasts the slowest send. |
 | `services/notifications/tests/integration` | Each event, stored as the worker's consumer stores it, is emailed to the booker through a real Mailpit, and a reminder that arrives once its booking has started is dropped. End to end through a real RabbitMQ, a confirmation delivered twice is emailed once. The migrations match the records, and can be undone and applied again. |
 | `services/notifications/tests/concurrency` | A worker process killed while it waits on the mail server loses nothing, and its restarted successor sends the email exactly once. |
+| `services/notifications/tests/contracts` | Its contract with the booking service: an example of each event, with only the fields it reads, which its handlers turn into an email. |
 | `services/payments/tests/unit` | What a charge command must carry, and what the worker runs: both commands, publishing their outcomes, the provider's delay and failure rate from its settings, and a session limit that outlasts the provider's timeout. |
 | `services/payments/tests/integration` | Against a real Postgres. The card decides each outcome; a key the provider has seen gets its first answer, a charge or a decline, and no second charge; a charge is refunded once, and only a charge that succeeded can be; and the settings delay a first answer past a caller's patience, while its retry is answered at once, or refuse calls. Each command is charged or declined, recorded and reported once; a second command for a booking already charged never reaches the provider; a charge or refund attempt that fails before or after the provider acted, a decline whose answer was lost included, is retried under the same key and moves money once; a first answer too slow, from a slow card or a slow provider, times out and its retry finds the charge; a command that breaks the contract fails before the provider is asked; and a refund of a charge that did not succeed fails, as an alarm. End to end through a real RabbitMQ, a command delivered twice charges once and replies once. The migrations match the records, and can be undone and applied again. |
 | `services/payments/tests/concurrency` | Four workers racing over ten copies of one command, with the provider slow to give its first answer so that the copies overlap, charge the booking once, and refund it once. A worker process killed after the provider charged, and before its job committed, leaves one charge and one reply. |
+| `services/payments/tests/contracts` | Its contract with the booking service: an example of each command, with only the fields it reads, which its handlers take. As the sender, each outcome its handlers publish against a real Postgres, for a charge, a decline and a refund through the simulated provider, matches the booking service's contract. |
 
 ## Performance
 
@@ -402,6 +408,7 @@ holdfast-booking-platform/
 │   │   ├── tests/
 │   │   │   ├── unit/              # domain rules, no database
 │   │   │   ├── integration/       # through HTTP against a real Postgres
+│   │   │   ├── contracts/         # its side of each contract with another service
 │   │   │   └── concurrency/       # racing bookings and racing workers
 │   │   └── pyproject.toml         # the service's dependencies and tool settings
 │   ├── notifications/             # the notifications service
@@ -414,7 +421,7 @@ holdfast-booking-platform/
 │   │   │   ├── records.py         # its tables, all from the messaging library
 │   │   │   └── config.py          # settings
 │   │   ├── migrations/
-│   │   ├── tests/                 # unit, integration and concurrency suites
+│   │   ├── tests/                 # unit, integration, contract and concurrency suites
 │   │   └── pyproject.toml
 │   └── payments/                  # the payments service
 │       ├── src/holdfast/payments/
@@ -425,7 +432,7 @@ holdfast-booking-platform/
 │       │   ├── records.py         # its tables: the ledger, the provider's books, the library's
 │       │   └── config.py          # settings
 │       ├── migrations/
-│       ├── tests/                 # unit, integration and concurrency suites
+│       ├── tests/                 # unit, integration, contract and concurrency suites
 │       └── pyproject.toml
 ├── libs/
 │   └── messaging/                 # the messaging library the services share
@@ -438,6 +445,7 @@ holdfast-booking-platform/
 │       │   └── worker.py          # the worker process a service runs
 │       ├── tests/                 # unit, integration and concurrency suites
 │       └── pyproject.toml
+├── pacts/                         # the contracts between the services, which their tests write
 ├── compose.yaml
 ├── Dockerfile                     # builds the image of any one service
 ├── Makefile
@@ -697,7 +705,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0015: Messages leave through an outbox and arrive as jobs</strong> (Accepted, 2026-11-26)</summary>
+<summary><strong>ADR-0015: Messages leave through an outbox and arrive as jobs</strong> (Accepted, 2026-11-26; amended 2026-12-02)</summary>
 
 **Context.** Phase 6 splits the work between services: email moves out of the booking service into a notifications service, and payments follow. Services share no database, so a change in one reaches another as a message. A message must leave exactly when the change it announces commits: one sent before a rollback announces a change that never happened, and one lost to a crash after the commit leaves the other service behind for good. RabbitMQ delivers a message again when a consumer stops before acknowledging it, so a receiver must also cope with copies.
 
@@ -709,7 +717,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 
 **Decision.** Option 3, as the library `holdfast.messaging`, with aio-pika as the RabbitMQ client. One direct exchange, `holdfast`, routes each message by its type, such as `bookings.booking_confirmed`, and each receiving service has one durable classic queue, bound to the types it handles. A message travels in an envelope of id, type, time and data; a delivery that is not one is kept as a dead job rather than dropped. A received message runs as a job of the receiving service, so it is retried, and kept once it dies, exactly like the service's own jobs (ADR-0012). The booking service publishes facts about bookings and orchestrates its own work; the notifications service reacts to them, knowing nothing of the booking service but the data its events carry.
 
-**Consequences.** An event is published if, and only if, its change commits, whether the sender's worker or the broker fails. Delivery is at least once: a relay that stops after publishing a row but before deleting it publishes it again, and RabbitMQ redelivers what a consumer did not acknowledge. The inbox drops every copy that arrives within seven days of the first, so a receiver acts on each message once. Messages are not ordered, so a receiver must not rely on one event arriving before another. An event's data is a contract between the services: each receiver declares only the fields it reads and ignores the rest, so a sender may add fields but not rename or remove them. The notifications service keeps no booking data, so an email shows the booking as it was when its event was published. A service that publishes pays with an outbox table and a relay in its worker, and one that receives with a table of received ids and a consumer; a message waits for the relay's next poll, up to a second, before it leaves.
+**Consequences.** An event is published if, and only if, its change commits, whether the sender's worker or the broker fails. Delivery is at least once: a relay that stops after publishing a row but before deleting it publishes it again, and RabbitMQ redelivers what a consumer did not acknowledge. The inbox drops every copy that arrives within seven days of the first, so a receiver acts on each message once. Messages are not ordered, so a receiver must not rely on one event arriving before another. An event's data is a contract between the services: each receiver declares only the fields it reads and ignores the rest, so a sender may add fields but not rename or remove them. The notifications service keeps no booking data, so an email shows the booking as it was when its event was published. A service that publishes pays with an outbox table and a relay in its worker, and one that receives with a table of received ids and a consumer; a message waits for the relay's next poll, up to a second, before it leaves. *Amended 2026-12-02:* Pact now checks those contracts on every build. Each receiver's tests write an example of every message it takes, with only the fields it reads, which its own handlers must accept; the sender's tests produce each message with the real code, in the envelope the relay sends, and verify it against that example. A sender that renames or removes a field a receiver reads, or changes a message's type, fails its own tests.
 
 </details>
 

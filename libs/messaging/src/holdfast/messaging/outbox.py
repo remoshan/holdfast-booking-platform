@@ -101,8 +101,13 @@ async def relay(
     return published
 
 
+def envelope_of(record: OutboxRecord) -> Envelope:
+    """A message waiting in the outbox, in the envelope it travels in."""
+    return Envelope(id=record.id, type=record.type, time=record.created_at, data=record.data)
+
+
 async def _publish(exchange: AbstractExchange, record: OutboxRecord) -> None:
-    envelope = Envelope(id=record.id, type=record.type, time=record.created_at, data=record.data)
+    envelope = envelope_of(record)
     message = Message(
         envelope.model_dump_json().encode(),
         message_id=str(envelope.id),

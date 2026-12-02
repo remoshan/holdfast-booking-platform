@@ -7,7 +7,7 @@ IN_NOTIFICATIONS = uv run --all-packages --directory services/notifications
 IN_PAYMENTS = uv run --all-packages --directory services/payments
 IN_MESSAGING = uv run --all-packages --directory libs/messaging
 
-.PHONY: install up down migrate seed explain format imports lint typecheck test check
+.PHONY: install up down migrate seed explain format imports lint typecheck contracts test check
 
 install:
 	uv sync
@@ -52,7 +52,14 @@ typecheck:
 	$(IN_NOTIFICATIONS) mypy
 	$(IN_PAYMENTS) mypy
 
-test:
+# Every receiving service writes its contracts to pacts/ before any sender's suite verifies them:
+# bookings and payments receive from each other, so no order of the suites alone would do.
+contracts:
+	$(IN_BOOKINGS) pytest tests/contracts/test_payment_outcomes.py
+	$(IN_NOTIFICATIONS) pytest tests/contracts/test_booking_events.py
+	$(IN_PAYMENTS) pytest tests/contracts/test_booking_commands.py
+
+test: contracts
 	$(IN_MESSAGING) pytest
 	$(IN_BOOKINGS) pytest
 	$(IN_NOTIFICATIONS) pytest

@@ -6,6 +6,8 @@ repos:
       - id: check-toml
       - id: check-yaml
       - id: end-of-file-fixer
+        # The Pact contracts are written by the consumers' tests, exactly as CI checks them.
+        exclude: ^pacts/
       - id: trailing-whitespace
 
   # Local hooks run the project's own locked tool versions, so they match CI exactly.

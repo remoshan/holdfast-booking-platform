@@ -3,6 +3,7 @@
 .venv
 **/scripts
 **/tests
+pacts
 **/__pycache__
 **/.import_linter_cache
 **/.mypy_cache

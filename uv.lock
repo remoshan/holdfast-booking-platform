@@ -19,6 +19,7 @@ dev = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "import-linter", specifier = ">=2.15" },
     { name = "mypy", specifier = ">=2.4.1" },
+    { name = "pact-python", specifier = ">=4.2.0" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.3" },
@@ -1173,6 +1174,45 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/7d/fa/3944b40b07da9ce895c0e6303a5ab7d53da063554f534556b134a54d6093/packaging-26.3.tar.gz", hash = "sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79", size = 313412, upload-time = "2026-08-04T18:15:28.737Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl", hash = "sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c", size = 129956, upload-time = "2026-08-04T18:15:27.159Z" },
+]
+
+[[package]]
+name = "pact-python"
+version = "4.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pact-python-ffi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2d/a0/eeddea8954ad6307045332874f2da6555cb86c6f2bfb25c6bfbbbd8a26c3/pact_python-4.2.0.tar.gz", hash = "sha256:2940d8895421b10576e04b6f1a19a815d81be68b9f777a92c1014426c70d234f", size = 74213, upload-time = "2026-10-23T01:20:25.617Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/92/bf6924265422c442c6767a9965a157954b49c4233275a6f61d387123db4f/pact_python-4.2.0-py3-none-any.whl", hash = "sha256:99bf0e5fbf6211a46bb0b362282fbdd09da4b59106b3ad02d10232f716f24965", size = 83300, upload-time = "2026-10-23T01:20:24.124Z" },
+]
+
+[[package]]
+name = "pact-python-ffi"
+version = "0.5.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9c/e0/c8bdf745f60c7410ae6db637b5f709f2e5cf634f561680f77442c28c4fdd/pact_python_ffi-0.5.13.0.tar.gz", hash = "sha256:1f5d587020128afa0e9c3cee1432a2a6a58ad93f88f289d42a906d7b473e0fc2", size = 49753, upload-time = "2026-11-20T04:04:32.103Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/19/dbe2d6d90eac18a55d37838b3e20fd4c1764efc7f4d5cd5cef58aa1a6d09/pact_python_ffi-0.5.13.0-cp311-abi3-macosx_12_0_arm64.whl", hash = "sha256:9aa8a5b211935b04622e5f50817194e3703672191e02b08f0944eee89d80e932", size = 5867799, upload-time = "2026-11-20T04:01:40.065Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/ef/4ae3bd80a0cfeb96062a8823794c4d730ea2c2ff6c38b3209f4c4332d0bb/pact_python_ffi-0.5.13.0-cp311-abi3-macosx_12_0_x86_64.whl", hash = "sha256:1fb0ebb6df1b3b2a6c09d3c4c72def2dad423ead9363d089f32e408e96fe9f39", size = 6129959, upload-time = "2026-11-20T04:01:42.123Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/0a/88e8945a9e10c3ecd7e73f52262eb0fa89f29e694514a43acfc8b9ffb17d/pact_python_ffi-0.5.13.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6f9d18571ef17c35ff801f7bb24b089def17dd67dae1952b03eb89f8cdc240db", size = 6973232, upload-time = "2026-11-20T04:01:44.137Z" },
+    { url = "https://files.pythonhosted.org/packages/29/fb/b8e8b0b469bba4df8f9f41d3e9095d8bf1d60a1f956c2f5a6cee64c57c22/pact_python_ffi-0.5.13.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:eada8fd7072bb7c36818dbe03f0c89c2a8a36e384eecf0a5b9031a0356181439", size = 7007121, upload-time = "2026-11-20T04:01:46.626Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/8e/fe7d9966e8fc09c60da74e1e3e7841628804486ecb20c6e44416922fd28b/pact_python_ffi-0.5.13.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:662055ce43490e2920b0c808c945e912e88265e509c69e0dcd3bc25ed112ca66", size = 17255490, upload-time = "2026-11-20T04:01:49.832Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/8d/5bcf8a06c3ceab61a4eaf4f0850435406220c7dfa4287990f8173a9015fe/pact_python_ffi-0.5.13.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1e6a4a2b27e77a19d46c33f216c5054e0c751b911aaef581db5b4373089763c0", size = 16442485, upload-time = "2026-11-20T04:01:53.348Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/77/365e0b311f771bee6a1657c22e4c9fa3ad2d3a812d47d13d5a18f97ce0ac/pact_python_ffi-0.5.13.0-cp311-abi3-win_amd64.whl", hash = "sha256:4ec15990f095ef0953bfa795ec9dd01b7e2b6280fc3a4aa9c88073a904365c04", size = 12633782, upload-time = "2026-11-20T04:01:56.606Z" },
+    { url = "https://files.pythonhosted.org/packages/49/d6/2f58cb645fb4bc63854f59eb5374591d05d5b4c5e840d1741c41d003f178/pact_python_ffi-0.5.13.0-cp311-abi3-win_arm64.whl", hash = "sha256:29b656fce79aab232124945c1d99a998870763733f6532a7d72c25757dda3a09", size = 11872692, upload-time = "2026-11-20T04:02:24.484Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/a7/2125fe0f3621ac615d64fc0d933f40802827632ae8a57e558af8d2962cd7/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-macosx_12_0_arm64.whl", hash = "sha256:70b8e8119f70920350dfff68c7792f8c2fb276806f53c971964ca77ed4698d12", size = 5869022, upload-time = "2026-11-20T04:02:27.013Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/ca/ad841a0618817bf5f29ff0f1e22341d5a4e8b0fd9b3508380919d1eb4335/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-macosx_12_0_x86_64.whl", hash = "sha256:d560bdb4c643fafe2dfaa54872a014446aa292b5f013225c8bc8e924379d812e", size = 6130615, upload-time = "2026-11-20T04:02:29.183Z" },
+    { url = "https://files.pythonhosted.org/packages/27/45/2fe9bceb24a9ecd370cd6cd465af01c86b1f92bc01710dfbeeb6d773bbb9/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl", hash = "sha256:b98ac211cdc98f4afa6386c7d716d03e3c8a07657700f0cec3bd85e34add2d8f", size = 6975567, upload-time = "2026-11-20T04:04:13.745Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/16/a04d7ac74c516068fed3c52abe68b9c5d44d92d270e260699091264b2f26/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-manylinux_2_28_x86_64.whl", hash = "sha256:9d2f713a213e8185197189f47d950d840dfe59a23edaef4f6cdf08ade46fd985", size = 7010190, upload-time = "2026-11-20T04:04:15.846Z" },
+    { url = "https://files.pythonhosted.org/packages/12/60/c5d990c48f074fd53045a3afb7b555efbc76e800dd6f46814b2260d392b2/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-musllinux_1_2_aarch64.whl", hash = "sha256:e79a36b3c0c7887a60d316538002be1fbb3a35ba64020c1b88579e1d5ed7cec2", size = 17257999, upload-time = "2026-11-20T04:04:18.563Z" },
+    { url = "https://files.pythonhosted.org/packages/63/e3/a3c8427fc1aa58e361eacc303cb654845225bce910eadfcff2e1fac9faf3/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-musllinux_1_2_x86_64.whl", hash = "sha256:54bdad4914ee8516e3a962c9c34682c31612e09fd028d41467c85a7957a1ac64", size = 16448311, upload-time = "2026-11-20T04:04:23.216Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/52/cbf362c441d41995529f848b068d8860b77324b6bfd241d46f87e6b34651/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-win_amd64.whl", hash = "sha256:9fbeee1a205c7ff46b600b691ac39f9a7c757e2ba088d1472f06d2730abb2479", size = 13070099, upload-time = "2026-11-20T04:04:26.027Z" },
+    { url = "https://files.pythonhosted.org/packages/13/8a/3cf713956a43ead3b5021c308b44ad9964ae2efdd6453e92dad97c4f67a2/pact_python_ffi-0.5.13.0-cp315-abi3.abi3t-win_arm64.whl", hash = "sha256:df51e787bb6d07ba52b7ed350f48fc2886aa0aa49859eb9a1a5ec3ee5745cfa8", size = 12436040, upload-time = "2026-11-20T04:04:28.659Z" },
 ]
 
 [[package]]

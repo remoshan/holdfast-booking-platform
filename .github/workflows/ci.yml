@@ -23,6 +23,12 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: make check
+      # The receivers' tests rewrite their contracts in pacts/: any change there is a contract
+      # that changed without its file being committed.
+      - name: Check that the contracts the tests wrote are committed
+        run: |
+          git status --porcelain -- pacts
+          test -z "$(git status --porcelain -- pacts)"
 
   image:
     name: Build container image
