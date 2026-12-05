@@ -12,6 +12,7 @@ members = [
     "holdfast-messaging",
     "holdfast-notifications",
     "holdfast-payments",
+    "holdfast-saga-tests",
 ]
 
 [manifest.dependency-groups]
@@ -746,6 +747,33 @@ requires-dist = [
     { name = "holdfast-messaging", editable = "libs/messaging" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pydantic-settings", specifier = ">=2.16.2" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+]
+
+[[package]]
+name = "holdfast-saga-tests"
+version = "0.1.0"
+source = { virtual = "tests/saga" }
+dependencies = [
+    { name = "aio-pika" },
+    { name = "alembic" },
+    { name = "argon2-cffi" },
+    { name = "holdfast-bookings" },
+    { name = "holdfast-messaging" },
+    { name = "holdfast-notifications" },
+    { name = "holdfast-payments" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aio-pika", specifier = ">=10.2.3" },
+    { name = "alembic", specifier = ">=1.20.1" },
+    { name = "argon2-cffi", specifier = ">=25.1.0" },
+    { name = "holdfast-bookings", editable = "services/bookings" },
+    { name = "holdfast-messaging", editable = "libs/messaging" },
+    { name = "holdfast-notifications", editable = "services/notifications" },
+    { name = "holdfast-payments", editable = "services/payments" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
 ]
 

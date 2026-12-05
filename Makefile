@@ -1,11 +1,12 @@
 # Recipes are single commands so they run the same under sh (CI, Git Bash) and cmd.exe.
-# Each member checks its import rules, types and tests from its own folder, with its own
-# settings, in the environment of the whole workspace: from a member's folder, uv would otherwise
-# install only that member and leave out the shared development tools.
+# Each member checks its types and tests, and each service and library its import rules, from its
+# own folder, with its own settings, in the environment of the whole workspace: from a member's
+# folder, uv would otherwise install only that member and leave out the shared development tools.
 IN_BOOKINGS = uv run --all-packages --directory services/bookings
 IN_NOTIFICATIONS = uv run --all-packages --directory services/notifications
 IN_PAYMENTS = uv run --all-packages --directory services/payments
 IN_MESSAGING = uv run --all-packages --directory libs/messaging
+IN_SAGA = uv run --all-packages --directory tests/saga
 
 .PHONY: install up down migrate seed explain format imports lint typecheck contracts test check
 
@@ -51,6 +52,7 @@ typecheck:
 	$(IN_BOOKINGS) mypy
 	$(IN_NOTIFICATIONS) mypy
 	$(IN_PAYMENTS) mypy
+	$(IN_SAGA) mypy
 
 # Every receiving service writes its contracts to pacts/ before any sender's suite verifies them:
 # bookings and payments receive from each other, so no order of the suites alone would do.
@@ -64,5 +66,6 @@ test: contracts
 	$(IN_BOOKINGS) pytest
 	$(IN_NOTIFICATIONS) pytest
 	$(IN_PAYMENTS) pytest
+	$(IN_SAGA) pytest
 
 check: lint typecheck test

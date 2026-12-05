@@ -14,7 +14,7 @@ The name is the promise: a reservation hold that holds fast.
 3. **Holds expire.** A booking that costs something holds its slot for 10 minutes. If it is not paid for by then, a background job expires it and frees the slot, and a charge whose success arrives later is refunded in full.
 4. **Retrying is safe.** A booking request sent again with the same `Idempotency-Key` returns the booking the first request made, however many copies arrive at once.
 5. **Background work survives crashes.** A job runs inside the transaction that claimed it, so a worker killed mid-job leaves the job to run again, with none of its database work lost or applied twice. An event is published exactly when the change it announces commits, and a service that receives it twice acts on it once (ADR-0015). An email is the one exception: once the mail server has accepted it, anything that stops the notifications service's job committing, such as its worker dying, its database connection dropping or the server's reply arriving too late, makes the next attempt send it again (ADR-0012).
-6. **Paying is safe.** A booking is charged at most once and confirmed only once its charge has succeeded, and every charge that pays for no confirmed booking, because it landed after the hold ran out or the booking was cancelled, is refunded in full, exactly once (ADR-0017).
+6. **Paying is safe.** A booking is charged at most once and confirmed only once its charge has succeeded, and every charge that pays for no confirmed booking, because it landed after the hold ran out or the booking was cancelled, is refunded in full, exactly once (ADR-0017). The failure-injection suite checks that this holds through every failure the saga must survive.
 
 ## Roadmap
 
@@ -274,9 +274,11 @@ UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = '<job
 
 ## Testing
 
-`make test` runs the suites of every workspace member: the messaging library's, in `libs/messaging/tests`, and each service's, in `services/bookings/tests`, `services/notifications/tests` and `services/payments/tests`. `uv run --all-packages --directory <member folder> pytest tests/<suite>` runs one of them.
+`make test` runs the suites of every workspace member: the messaging library's, in `libs/messaging/tests`, each service's, in `services/bookings/tests`, `services/notifications/tests` and `services/payments/tests`, and the failure-injection suite, in `tests/saga`, which runs the three services together. `uv run --all-packages --directory <member folder> pytest tests/<suite>` runs one of a member's suites, and `uv run --all-packages --directory tests/saga pytest` the failure-injection suite.
 
 The contract suites check with Pact that the services agree on the messages between them (ADR-0015). Each receiving service's suite writes its contract with a sender to `pacts/`: an example of every message it takes, with only the fields it reads, which its own handlers must accept; a message it takes without an example fails the suite. The sender's suite produces those messages with its real code, in the envelope the relay sends, and verifies them against every contract in `pacts/` that names it, so an example it has no message for fails it too. `make test` runs `make contracts` first, so every sender verifies the contracts as the receivers' tests now write them. A test that changes a contract rewrites its file, so commit the file with the change: CI fails if the tests leave `pacts/` different from the commit.
+
+The failure-injection suite runs the booking service's API and a worker of each service in one process, against one Postgres holding each service's database, a real RabbitMQ and Mailpit, and breaks them while bookings are paid for, declined and cancelled. The provider loses an answer, answers too slowly, refuses calls, or holds a charge until the hold runs out or the booker cancels. A worker is killed at the moment that hurts most, by cancelling its task, which rolls back what it held as a dying process would; real process kills are proven in the payments and notifications concurrency suites. The link to the broker is cut and restored, and messages arrive twice, or again under a new id long after. Each test then waits until the system has settled, with nothing waiting in an outbox or a queue and no job due soon, and checks that the three services agree on every booking: where it stands, what the payments ledger and the provider's own books hold, and which emails its booker got, with no job failing or dead. Each kind of email arrives once, unless the test killed the notifications worker, which may send one again under its Message-ID, the exception under Guarantees.
 
 | Suite | What it proves |
 | --- | --- |
@@ -295,6 +297,7 @@ The contract suites check with Pact that the services agree on the messages betw
 | `services/payments/tests/integration` | Against a real Postgres. The card decides each outcome; a key the provider has seen gets its first answer, a charge or a decline, and no second charge; a charge is refunded once, and only a charge that succeeded can be; and the settings delay a first answer past a caller's patience, while its retry is answered at once, or refuse calls. Each command is charged or declined, recorded and reported once; a second command for a booking already charged never reaches the provider; a charge or refund attempt that fails before or after the provider acted, a decline whose answer was lost included, is retried under the same key and moves money once; a first answer too slow, from a slow card or a slow provider, times out and its retry finds the charge; a command that breaks the contract fails before the provider is asked; and a refund of a charge that did not succeed fails, as an alarm. End to end through a real RabbitMQ, a command delivered twice charges once and replies once. The migrations match the records, and can be undone and applied again. |
 | `services/payments/tests/concurrency` | Four workers racing over ten copies of one command, with the provider slow to give its first answer so that the copies overlap, charge the booking once, and refund it once. A worker process killed after the provider charged, and before its job committed, leaves one charge and one reply. |
 | `services/payments/tests/contracts` | Its contract with the booking service: an example of each command, with only the fields it reads, which its handlers take. As the sender, each outcome its handlers publish against a real Postgres, for a charge, a decline and a refund through the simulated provider, matches the booking service's contract. |
+| `tests/saga` | The three services together, ending consistent after every failure injected. A paid booking is confirmed, a declined card frees its slot, and a cancelled paid booking is refunded in full; a charge that lands after the hold ran out, or after the booker cancelled, is refunded if it succeeded, and if it was declined the booker hears only what they should. An answer lost or too slow, a provider that refuses calls for a while or until the hold has run out, and a refund refused at first each move money once; a charge job that died is replayed, after the hold ran out, with the statement under Background work, and refunded. The payments worker killed after the provider charged, after it refunded, or after RabbitMQ took its outcome but before it deleted it, and the bookings worker killed after storing an outcome but before acknowledging it, or while settling it, still charge, refund, settle and tell nothing twice. A payment made while the broker is down is refunded once the hold has run out, and an outcome held up by an outage confirms the booking if the broker returns within the hold, and is refunded if not. Every message published twice is acted on once, and money messages delivered again under new ids long after change nothing. 20 simultaneous payments ask for one charge, and 20 racing a cancellation ask for one if any of them comes first and for none if the cancellation does. Three seeded runs of 16 bookings, with two workers of every service, workers killed and restarted, the broker cut and the provider misbehaving, end with every service agreeing. |
 
 ## Performance
 
@@ -358,7 +361,7 @@ The busiest resource has 2,013 bookings, so the last page of its list is about 1
 
 ## Architecture
 
-Holdfast is a uv workspace with one folder per service under `services/`, and the libraries they share under `libs/`. Each member has its own dependencies, settings and tests, and its package in the `holdfast` namespace, such as `holdfast.bookings`; each service also has its own database, migrations and container image. The services share no code but the messaging library, and talk only through RabbitMQ; import-linter forbids each service to import another.
+Holdfast is a uv workspace with one folder per service under `services/`, the libraries they share under `libs/`, and the suite that tests the services together under `tests/`. Each service and library has its own dependencies, settings and tests, and its package in the `holdfast` namespace, such as `holdfast.bookings`; each service also has its own database, migrations and container image. The services share no code but the messaging library, and talk only through RabbitMQ; import-linter forbids each service to import another.
 
 ```mermaid
 flowchart LR
@@ -444,6 +447,14 @@ holdfast-booking-platform/
 │       │   ├── inbox.py           # messages received once each, as jobs
 │       │   └── worker.py          # the worker process a service runs
 │       ├── tests/                 # unit, integration and concurrency suites
+│       └── pyproject.toml
+├── tests/
+│   └── saga/                      # the failure-injection suite: the three services together
+│       ├── conftest.py            # Postgres, RabbitMQ and Mailpit, and a fresh system per test
+│       ├── system.py              # the services running, a booker, and what each service holds
+│       ├── faults.py              # a cut broker, a failing provider, dying workers, copies
+│       ├── invariants.py          # what the services must agree on once settled
+│       ├── test_*.py              # outcomes, provider faults, crashes, outages, copies, chaos
 │       └── pyproject.toml
 ├── pacts/                         # the contracts between the services, which their tests write
 ├── compose.yaml
