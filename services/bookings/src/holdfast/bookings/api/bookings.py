@@ -171,7 +171,8 @@ async def pay_for_booking(
 async def cancel_booking(
     organisation_id: UUID, booking_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
 ) -> BookingResponse:
-    """Cancel a booking that has not started. Cancelling a booking that is already cancelled or
-    expired returns it unchanged."""
+    """Cancel a booking that has not started. A paid booking is refunded in full: it comes back with
+    payment_status refunding, which becomes refunded once the payments service has made the refund.
+    Cancelling a booking that is already cancelled or expired returns it unchanged."""
     booking = await service.cancel_booking(session, actor_id, organisation_id, booking_id)
     return BookingResponse.from_booking(booking)

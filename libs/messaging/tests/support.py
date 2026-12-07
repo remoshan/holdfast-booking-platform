@@ -69,6 +69,8 @@ class FaultyLink:
                 return
             server_reader, server = await asyncio.open_connection(*self._target)
             writers.append(server)
+            if self._cut:  # cut while this connection was being made, so never in its reach
+                return
             self._writers.update(writers)
             await asyncio.gather(
                 self._carry(client_reader, server), self._carry(server_reader, client)

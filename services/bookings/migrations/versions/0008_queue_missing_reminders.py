@@ -40,6 +40,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # The queued reminders are ordinary jobs now, which the worker sends or has sent. Migration
+    # The queued reminders are ordinary jobs now, which the worker runs or has run. Migration
     # 0006's downgrade removes the whole table.
     pass

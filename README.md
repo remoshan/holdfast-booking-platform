@@ -28,7 +28,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | 3 | Authentication and per-organisation roles | Done |
 | 4 | Data under pressure: indexes, query plans, pagination at depth | Done |
 | 5 | Background work: expiring holds, job queue, idempotency | Done |
-| 6 | Payment saga, outbox, two extracted services | In progress |
+| 6 | Payment saga, outbox, two extracted services | Done |
 | 7 | Hardening: OWASP review, rate limits, tracing | Planned |
 
 ## Tech stack
@@ -45,7 +45,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Email | Sent by the notifications service over SMTP, from the standard library; Mailpit catches it locally |
 | Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ and Mailpit, never SQLite), Pact for the messages between services |
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit |
-| Packaging | uv, as a workspace with one project per service and per shared library |
+| Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
 | Local environment | Docker Compose, Make |
 | CI | GitHub Actions |
 
@@ -74,7 +74,7 @@ The booking service's Postgres listens on `127.0.0.1:54320` for local tools, wit
 | `make seed` | Fill the empty local database with a million bookings, in three minutes or more |
 | `make explain` | Measure the hot queries with `EXPLAIN ANALYZE`, before and after their indexes |
 | `make format` | Format code and apply safe lint fixes |
-| `make lint` | Ruff lint and format check, plus each workspace member's import rules, which `make imports` checks alone |
+| `make lint` | Ruff lint and format check, plus each service's and the library's import rules, which `make imports` checks alone |
 | `make typecheck` | mypy in strict mode |
 | `make contracts` | Write each receiving service's contracts to `pacts/`, from its tests |
 | `make test` | Run the test suites, after `make contracts` (needs Docker for Testcontainers) |
@@ -93,7 +93,7 @@ Each process reads only the variables it needs: the booking service's worker nev
 | `RABBITMQ_URL` | Every worker | Broker the services' workers exchange their messages through, e.g. `amqp://user:password@host:5672/`; Compose points it at its RabbitMQ |
 | `SMTP_HOST`, `SMTP_PORT` | Notifications worker | Mail server that relays the emails, without TLS or authentication for now; Compose points them at Mailpit |
 | `MAIL_FROM` | Notifications worker | Sender of every email, e.g. `Holdfast <bookings@example.com>` |
-| `PROVIDER_DELAY_SECONDS` | Payments worker | How long the simulated payment provider takes to answer the first call for each booking; 0 by default. A retry is answered at once, from the provider's books, so above the 10-second provider timeout every first call times out after the provider acted, and its retry finds what was done. Compose passes it on from the shell that runs `make up`. |
+| `PROVIDER_DELAY_SECONDS` | Payments worker | How long the simulated payment provider takes to answer the first charge, and the first refund, of each booking; 0 by default. A repeat is answered at once, from the provider's books, so above the 10-second provider timeout each of those first calls times out after the provider acted, and its retry finds what was done. Compose passes it on from the shell that runs `make up`. |
 | `PROVIDER_FAILURE_RATE` | Payments worker | The share of calls, from 0 to 1, that the simulated provider refuses as unavailable before it does anything; 0 by default. A refused call is retried. Compose passes it on from the shell that runs `make up`. |
 
 ## API
@@ -184,7 +184,7 @@ stateDiagram-v2
     refunding --> refunded: the refund is made
 ```
 
-Held and confirmed bookings keep their slot; cancelled and expired bookings free it. The booker, an admin or an owner pays for a held booking with `POST …/pay` while the hold lasts, and the charge runs in the payments service: a success confirms the booking, and a decline cancels it, or expires it if the hold ran out meanwhile. A charge whose success arrives after the hold ran out, or after the booking was cancelled, is refunded in full, and so is a paid booking that is cancelled. An outcome takes a few seconds to come back, or about 40 with `pm_card_slow`, so a booking paid for in the last moments of its hold can be charged in time and still be refunded. A booking can be cancelled until it starts, even while its charge is in flight, and cancelling a booking that is already cancelled or expired changes nothing. Bookings confirmed through `POST …/confirm`, which stood in for paying until Phase 6, have a price but no payment, so cancelling one refunds nothing. The booker is emailed when a booking is confirmed, with the amount paid if it cost something; when its payment is declined, instead of a cancellation email; when it is cancelled; and when a refund is made. A confirmed booking also gets a reminder email 24 hours before it starts, unless it was confirmed less than 24 hours before its start, or it was confirmed before Phase 5 and starts within a day of migration 0008 running. A booker who has left the organisation is sent nothing, though a charge or refund of theirs still goes through.
+Held and confirmed bookings keep their slot; cancelled and expired bookings free it. The booker, an admin or an owner pays for a held booking with `POST …/pay` while the hold lasts, and the charge runs in the payments service: a success confirms the booking, and a decline cancels it, or expires it if the hold ran out meanwhile. A charge whose success arrives after the hold ran out, or after the booking was cancelled, is refunded in full, and so is a paid booking that is cancelled. An outcome takes a few seconds to come back, or about 30 with `pm_card_slow`, so a booking paid for in the last moments of its hold can be charged in time and still be refunded. A booking can be cancelled until it starts, even while its charge is in flight, and cancelling a booking that is already cancelled or expired changes nothing. Bookings confirmed through `POST …/confirm`, which stood in for paying until Phase 6, have a price but no payment, so cancelling one refunds nothing. The booker is emailed when a booking is confirmed, with the amount paid if it cost something; when its payment is declined, instead of a cancellation email; when it is cancelled; and when a refund is made. A confirmed booking also gets a reminder email 24 hours before it starts, unless it was confirmed less than 24 hours before its start, or it was confirmed before Phase 5 and starts within a day of migration 0008 running. A booker who has left the organisation is sent nothing, though a charge or refund of theirs still goes through.
 
 ### Errors
 
@@ -247,7 +247,7 @@ The payments service's worker, `python -m holdfast.payments.worker`, takes two c
 | Card | Outcome |
 | --- | --- |
 | `pm_card_ok` | Charged |
-| `pm_card_slow` | Charged, but the first answer comes too late: the attempt times out after 10 seconds, and its retry, 30 seconds later, finds the charge |
+| `pm_card_slow` | Charged, but the first answer comes too late: the attempt times out after 10 seconds, and its retry, due 30 seconds after the attempt began, finds the charge |
 | `pm_card_declined`, or any card the provider does not know | Declined |
 
 `PROVIDER_DELAY_SECONDS` and `PROVIDER_FAILURE_RATE` add slow answers and outages on top, for trying failures out by hand, as with `PROVIDER_FAILURE_RATE=0.5 make up` (see Configuration).

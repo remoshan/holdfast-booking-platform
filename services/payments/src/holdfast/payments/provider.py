@@ -13,10 +13,10 @@ The card decides the outcome, so that tests and demonstrations choose it:
   gives up, and its retry finds the charge.
 - pm_card_declined, and any card the provider does not know, is declined.
 
-Two settings add trouble for trying the saga out. The first answer under each key can take longer
-to arrive; a retry is answered at once, from the provider's books, as a real provider replays an
-idempotent request. And a share of calls can be refused, as by a provider that is down, before
-anything is done.
+Two settings add trouble for trying the saga out. The first answer to a charge, and to a refund,
+under each key can take longer to arrive; a repeat is answered at once, from the provider's books,
+as a real provider replays an idempotent request. And a share of calls can be refused, as by a
+provider that is down, before anything is done.
 """
 
 import asyncio
@@ -44,7 +44,7 @@ class Provider:
     sessions: async_sessionmaker[AsyncSession]
     """On an engine of the provider's own, so that none of its commits is ever part of a job's."""
     delay: timedelta = timedelta(0)
-    """How long the first answer under each key takes to arrive."""
+    """How long the first answer to a charge, and to a refund, under each key takes to arrive."""
     failure_rate: float = 0
     """The share of calls refused as unavailable."""
 

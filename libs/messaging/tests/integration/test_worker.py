@@ -60,8 +60,9 @@ async def test_jobs_run_and_messages_wait_while_rabbitmq_is_unreachable(
     sessions: Sessions,
     outbox_rows: Count,
 ) -> None:
-    """Holds keep expiring when the broker is down. Its messages wait in the outbox, and go out,
-    and come in, once the broker is back: the queue they need is declared on reconnecting."""
+    """The worker keeps running jobs while the broker is down. Its messages wait in the outbox,
+    and go out, and come in, once the broker is back: the queue they need is declared on
+    reconnecting."""
     ran: list[str] = []
     handled: list[Payload] = []
     messaging = Messaging(

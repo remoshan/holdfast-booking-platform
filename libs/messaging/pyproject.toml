@@ -36,7 +36,6 @@ root_packages = [
     "holdfast.notifications",
     "holdfast.payments",
 ]
-include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "Modules only import the modules below them"

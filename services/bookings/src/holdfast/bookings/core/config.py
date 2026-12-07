@@ -21,4 +21,5 @@ class ApiSettings(DatabaseSettings):
 
 class WorkerSettings(DatabaseSettings):
     rabbitmq_url: AmqpDsn
-    """The broker the worker publishes the service's events to, e.g. amqp://user:pass@host:5672/."""
+    """The broker the worker publishes the service's events and commands to, and receives the
+    payments service's outcomes from, e.g. amqp://user:pass@host:5672/."""

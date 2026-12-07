@@ -119,7 +119,8 @@ def stored_jobs(app: FastAPI) -> Callable[[], Awaitable[list[JobRecord]]]:
 
 @pytest.fixture
 def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
-    """The events waiting in the outbox, the oldest first, each as its type and data."""
+    """The messages waiting in the outbox, events and commands alike, the oldest first, each as its
+    type and data."""
 
     async def published() -> list[tuple[str, Json]]:
         async with app.state.sessions() as session:

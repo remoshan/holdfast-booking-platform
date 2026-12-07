@@ -1,7 +1,8 @@
 # A uv workspace with one project per service, each in its own folder under services/, the
 # libraries they share under libs/, and the suites that test the services together under tests/.
-# Every member keeps its own dependencies and its own type-check, import-rule and test settings;
-# the development tools and the lint and format rules below are shared by all of them.
+# Every member keeps its own dependencies and its own type-check and test settings, and each
+# service and library its import rules; the development tools and the lint and format rules below
+# are shared by all of them.
 
 [tool.uv.workspace]
 members = ["services/*", "libs/*", "tests/*"]

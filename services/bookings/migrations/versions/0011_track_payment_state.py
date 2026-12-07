@@ -1,4 +1,4 @@
-"""Track each booking's payment, and receive the payment service's replies.
+"""Track each booking's payment, and receive the payments service's replies.
 
 Revision ID: 0011
 Revises: 0010

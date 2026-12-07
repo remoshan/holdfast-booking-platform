@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.inbox import declare_queue
 from holdfast.messaging.jobs import Payload
-from holdfast.messaging.outbox import declare_exchange, publish
+from holdfast.messaging.outbox import declare_exchange, envelope_of, publish
 from holdfast.messaging.records import OutboxRecord
 from holdfast.messaging.worker import Messaging, run_worker
 from tests.support import Count, StoredJobs, Worker, eventually, running
@@ -104,10 +104,7 @@ def _worker(database_url: str, messaging: Messaging) -> Worker:
 
 async def _envelopes_in_the_outbox(sessions: Sessions) -> list[Envelope]:
     async with sessions() as session:
-        return [
-            Envelope(id=row.id, type=row.type, time=row.created_at, data=row.data)
-            for row in await session.scalars(select(OutboxRecord))
-        ]
+        return [envelope_of(row) for row in await session.scalars(select(OutboxRecord))]
 
 
 async def _outbox_is_empty(outbox_rows: Count) -> bool:

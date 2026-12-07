@@ -229,8 +229,9 @@ async def _bulk_load(
 
 
 def _reminder_jobs(now: datetime) -> Insert:
-    """The reminders the API would have queued: one for each confirmed booking that starts more
-    than a day from now. Seeded bookings that cost something are confirmed, as if paid for."""
+    """The reminders that confirming would have queued: one for each confirmed booking that starts
+    more than a day from now. Seeded bookings that cost something are confirmed without a payment,
+    like bookings confirmed before payments existed."""
     remind_at = func.lower(BookingRecord.period, type_=DateTime(timezone=True)) - REMINDER_LEAD
     payload = func.jsonb_build_object(
         "organisation_id", BookingRecord.organisation_id, "booking_id", BookingRecord.id
