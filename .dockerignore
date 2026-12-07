@@ -1,10 +1,13 @@
 .git
 .github
 .venv
-scripts
-tests
+**/scripts
+**/tests
+# uv checks the lock against every workspace member, so a test suite's project file stays.
+!tests/*/pyproject.toml
+pacts
 **/__pycache__
-.import_linter_cache
-.mypy_cache
-.pytest_cache
-.ruff_cache
+**/.import_linter_cache
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache

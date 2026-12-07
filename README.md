@@ -11,9 +11,10 @@ The name is the promise: a reservation hold that holds fast.
 
 1. **No double-booking.** No two active bookings overlap on the same resource. A Postgres exclusion constraint enforces this, so it holds however many requests race for the same slot.
 2. **Tenant isolation.** A user can never read or change another organisation's data. Every request carries a signed access token, every query on tenant data is scoped to an organisation the caller belongs to, and requests from outside it return `404`, so they leak nothing.
-3. **Holds expire.** A booking that costs something holds its slot for 10 minutes. If it is not confirmed by then, a background job expires it and frees the slot.
+3. **Holds expire.** A booking that costs something holds its slot for 10 minutes. If it is not paid for by then, a background job expires it and frees the slot, and a charge whose success arrives later is refunded in full.
 4. **Retrying is safe.** A booking request sent again with the same `Idempotency-Key` returns the booking the first request made, however many copies arrive at once.
-5. **Background work survives crashes.** A job runs inside the transaction that claimed it, so a worker killed mid-job leaves the job to run again, with none of its database work lost or applied twice. A reminder email is the one exception: once the mail server has accepted it, anything that stops the job committing, such as the worker dying, its database connection dropping or the server's reply arriving too late, makes the next attempt send it again (ADR-0012).
+5. **Background work survives crashes.** A job runs inside the transaction that claimed it, so a worker killed mid-job leaves the job to run again, with none of its database work lost or applied twice. An event is published exactly when the change it announces commits, and a service that receives it twice acts on it once (ADR-0015). An email is the one exception: once the mail server has accepted it, anything that stops the notifications service's job committing, such as its worker dying, its database connection dropping or the server's reply arriving too late, makes the next attempt send it again (ADR-0012).
+6. **Paying is safe.** A booking is charged at most once and confirmed only once its charge has succeeded, and every charge that pays for no confirmed booking, because it landed after the hold ran out or the booking was cancelled, is refunded in full, exactly once (ADR-0017). The failure-injection suite checks that this holds through every failure the saga must survive.
 
 ## Roadmap
 
@@ -27,7 +28,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | 3 | Authentication and per-organisation roles | Done |
 | 4 | Data under pressure: indexes, query plans, pagination at depth | Done |
 | 5 | Background work: expiring holds, job queue, idempotency | Done |
-| 6 | Payment saga, outbox, two extracted services | Planned |
+| 6 | Payment saga, outbox, two extracted services | Done |
 | 7 | Hardening: OWASP review, rate limits, tracing | Planned |
 
 ## Tech stack
@@ -40,10 +41,11 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Settings and validation | Pydantic v2, pydantic-settings |
 | Authentication | JWT access tokens (PyJWT), Argon2id password hashing (argon2-cffi) |
 | Background jobs | A job table in Postgres and a worker process (`FOR UPDATE SKIP LOCKED`) |
-| Email | SMTP from the standard library; Mailpit catches it locally |
-| Testing | pytest, HTTPX, Testcontainers (real Postgres and Mailpit, never SQLite) |
+| Messaging | RabbitMQ 4.4 through aio-pika, behind a transactional outbox and inbox in Postgres |
+| Email | Sent by the notifications service over SMTP, from the standard library; Mailpit catches it locally |
+| Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ and Mailpit, never SQLite), Pact for the messages between services |
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit |
-| Packaging | uv |
+| Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
 | Local environment | Docker Compose, Make |
 | CI | GitHub Actions |
 
@@ -55,12 +57,12 @@ Prerequisites: [Docker](https://docs.docker.com/get-docker/), [uv](https://docs.
 git clone https://github.com/remoshan/holdfast-booking-platform.git
 cd holdfast-booking-platform
 make install   # create the virtualenv and install the pre-commit hooks
-make up        # build and start Postgres and Mailpit, run migrations, start the API and the worker
+make up        # build and start the databases, RabbitMQ and Mailpit, run migrations, start the API and the workers
 ```
 
-The API is then available at <http://localhost:8000>, with interactive OpenAPI docs at <http://localhost:8000/docs>. To try it there, register with `POST /auth/register`, log in with `POST /auth/login`, then choose **Authorize** and paste the `access_token`. The emails the worker sends, such as booking reminders, arrive in Mailpit at <http://localhost:8025>. Stop everything with `make down`.
+The API is then available at <http://localhost:8000>, with interactive OpenAPI docs at <http://localhost:8000/docs>. To try it there, register with `POST /auth/register`, log in with `POST /auth/login`, then choose **Authorize** and paste the `access_token`. To pay for a booking that costs something, send `{"payment_method": "pm_card_ok"}` to its `…/pay`. The emails the notifications service sends, such as booking confirmations and reminders, arrive in Mailpit at <http://localhost:8025>, and RabbitMQ's management UI, at <http://localhost:15672> with `holdfast` as user and password, shows the messages between services. Stop everything with `make down`.
 
-Postgres listens on `127.0.0.1:54320` for local tools, with `holdfast` as user, password and database. The uncommon port avoids any other Postgres on your machine, and the server is not reachable from the network.
+The booking service's Postgres listens on `127.0.0.1:54320` for local tools, with `holdfast` as user, password and database. The uncommon port avoids any other Postgres on your machine, and the server is not reachable from the network. The notifications and payments services' databases are reachable only inside Compose: `docker compose exec notifications-database psql -U notifications`, and likewise with `payments`.
 
 ### Commands
 
@@ -68,25 +70,31 @@ Postgres listens on `127.0.0.1:54320` for local tools, with `holdfast` as user, 
 | --- | --- |
 | `make install` | Install dependencies and the pre-commit hooks |
 | `make up` / `make down` | Start or stop the full stack in Docker |
-| `make migrate` | Apply new migrations to the running database |
+| `make migrate` | Apply new migrations to each service's running database |
 | `make seed` | Fill the empty local database with a million bookings, in three minutes or more |
 | `make explain` | Measure the hot queries with `EXPLAIN ANALYZE`, before and after their indexes |
 | `make format` | Format code and apply safe lint fixes |
-| `make lint` | Ruff lint and format check, plus the layer import rules |
+| `make lint` | Ruff lint and format check, plus each service's and the library's import rules, which `make imports` checks alone |
 | `make typecheck` | mypy in strict mode |
-| `make test` | Run the test suite (needs Docker for Testcontainers) |
-| `make check` | Lint, type-check and test: exactly what CI runs |
+| `make contracts` | Write each receiving service's contracts to `pacts/`, from its tests |
+| `make test` | Run the test suites, after `make contracts` (needs Docker for Testcontainers) |
+| `make check` | Lint, type-check and test: what CI runs, before it checks that the tests left `pacts/` as committed |
+
+Run `uv sync` from the repository root. In a service's folder it would install only that service and remove the shared development tools, pre-commit among them, until the next sync from the root.
 
 ### Configuration
 
-Each process reads only the variables it needs, so the worker never holds the key that signs access tokens.
+Each process reads only the variables it needs: the booking service's worker never holds the key that signs access tokens, and only the notifications service talks to the mail server.
 
 | Variable | Used by | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | All | SQLAlchemy URL with the asyncpg driver, e.g. `postgresql+asyncpg://user:password@host:5432/holdfast` |
-| `JWT_SECRET` | API | Key that signs access tokens: at least 32 random characters, different in every environment. Compose sets a value for local development only. |
-| `SMTP_HOST`, `SMTP_PORT` | Worker | Mail server that relays reminder emails, without TLS or authentication for now; Compose points them at Mailpit |
-| `MAIL_FROM` | Worker | Sender of every email, e.g. `Holdfast <reminders@example.com>` |
+| `DATABASE_URL` | All | SQLAlchemy URL with the asyncpg driver, e.g. `postgresql+asyncpg://user:password@host:5432/holdfast`. Each service has a database of its own. |
+| `JWT_SECRET` | Bookings API | Key that signs access tokens: at least 32 random characters, different in every environment. Compose sets a value for local development only. |
+| `RABBITMQ_URL` | Every worker | Broker the services' workers exchange their messages through, e.g. `amqp://user:password@host:5672/`; Compose points it at its RabbitMQ |
+| `SMTP_HOST`, `SMTP_PORT` | Notifications worker | Mail server that relays the emails, without TLS or authentication for now; Compose points them at Mailpit |
+| `MAIL_FROM` | Notifications worker | Sender of every email, e.g. `Holdfast <bookings@example.com>` |
+| `PROVIDER_DELAY_SECONDS` | Payments worker | How long the simulated payment provider takes to answer the first charge, and the first refund, of each booking; 0 by default. A repeat is answered at once, from the provider's books, so above the 10-second provider timeout each of those first calls times out after the provider acted, and its retry finds what was done. Compose passes it on from the shell that runs `make up`. |
+| `PROVIDER_FAILURE_RATE` | Payments worker | The share of calls, from 0 to 1, that the simulated provider refuses as unavailable before it does anything; 0 by default. A refused call is retried. Compose passes it on from the shell that runs `make up`. |
 
 ## API
 
@@ -112,7 +120,7 @@ Every path that belongs to a tenant starts with `/organisations/{organisation_id
 | `GET` | `…/resources/{resource_id}/availability?date=YYYY-MM-DD` | Free periods on a day in the location's time zone |
 | `POST`, `GET` | `…/resources/{resource_id}/bookings` | Book a resource or list its bookings |
 | `GET` | `…/bookings/{booking_id}` | Get a booking |
-| `POST` | `…/bookings/{booking_id}/confirm` | Confirm a held booking, standing in for payment until Phase 6 |
+| `POST` | `…/bookings/{booking_id}/pay` | Pay for a held booking; answers `202` while the charge runs |
 | `POST` | `…/bookings/{booking_id}/cancel` | Cancel a booking |
 
 ### Conventions
@@ -122,6 +130,7 @@ Every path that belongs to a tenant starts with `/organisations/{organisation_id
 - **Time.** Request timestamps must include a UTC offset, and responses are in UTC. Opening hours and booking rules use the location's time zone.
 - **Money.** Prices are integers in minor units, such as cents, of the organisation's currency. The currency is set when the organisation is created and never changes.
 - **Pagination.** Lists return `{"items": [...], "next_cursor": "..."}`. Pass `next_cursor` back as `cursor` for the next page; it is `null` on the last page. `limit` is 1 to 100 and defaults to 20. Items come in the order they were created, except your bookings, which come soonest first.
+- **Paying.** `POST …/pay` takes `{"payment_method": "<token>"}`, the token a payment provider's checkout gives the booker, and answers `202 Accepted` with the booking and a `Location` to follow. Its `payment_status` is `charging` until the outcome arrives, normally within seconds: then `paid`, and the booking is confirmed; `declined`, and the booking is cancelled, or expired if its hold ran out meanwhile; or `refunding`, then `refunded`, for a charge that pays for nothing. Paying again returns the booking as it is now and charges nothing more. The simulated provider takes the cards listed under Background work.
 - **Idempotency.** Send `Idempotency-Key` with a unique value, such as a UUID, when booking. Repeating the request with the same key returns `201` with the booking the first request made, in its current state, instead of booking again. Keys belong to the user who sends them and have at most 255 characters. Reusing a key for a different booking request returns `422`, and a request that failed leaves its key unused.
 
 ### Roles
@@ -131,8 +140,8 @@ Each member of an organisation has one role, and each role may do everything the
 | | Member | Admin | Owner |
 | --- | :-: | :-: | :-: |
 | See the organisation, its locations, resources and availability | ✓ | ✓ | ✓ |
-| Book, and see, confirm or cancel their own bookings | ✓ | ✓ | ✓ |
-| See, confirm and cancel everyone's bookings | | ✓ | ✓ |
+| Book, and see, pay for or cancel their own bookings | ✓ | ✓ | ✓ |
+| See, pay for and cancel everyone's bookings | | ✓ | ✓ |
 | Manage locations and resources | | ✓ | ✓ |
 | See the member list, and add or remove plain members | | ✓ | ✓ |
 | Change roles, and add or remove admins and owners | | | ✓ |
@@ -157,13 +166,25 @@ A booking costs the resource's hourly price for the time that actually elapses, 
 stateDiagram-v2
     [*] --> held: it costs something
     [*] --> confirmed: it is free
-    held --> confirmed: confirmed within 10 minutes
+    held --> confirmed: its charge succeeds within 10 minutes
+    held --> cancelled: its charge is declined, or someone cancels it
     held --> expired: the hold runs out
-    held --> cancelled
     confirmed --> cancelled: before it starts
 ```
 
-Held and confirmed bookings keep their slot; cancelled and expired bookings free it. Until Phase 6 adds payments, `POST …/confirm` stands in for paying, and the booker, an admin or an owner may call it while the hold lasts. A booking can be cancelled until it starts, and cancelling a booking that is already cancelled or expired changes nothing. A confirmed booking gets a reminder email 24 hours before it starts, unless it was confirmed less than 24 hours before its start, the booker has since left the organisation, or it was confirmed before Phase 5 and starts within a day of migration 0008 running.
+A booking's payment has a state of its own, since money can still move after the booking has stopped holding its slot:
+
+```mermaid
+stateDiagram-v2
+    [*] --> charging: POST …/pay while the hold lasts
+    charging --> paid: its success arrives while the hold lasts
+    charging --> declined: the charge is declined
+    charging --> refunding: its success arrives after the hold ran out, or after a cancellation
+    paid --> refunding: the booking is cancelled
+    refunding --> refunded: the refund is made
+```
+
+Held and confirmed bookings keep their slot; cancelled and expired bookings free it. The booker, an admin or an owner pays for a held booking with `POST …/pay` while the hold lasts, and the charge runs in the payments service: a success confirms the booking, and a decline cancels it, or expires it if the hold ran out meanwhile. A charge whose success arrives after the hold ran out, or after the booking was cancelled, is refunded in full, and so is a paid booking that is cancelled. An outcome takes a few seconds to come back, or about 30 with `pm_card_slow`, so a booking paid for in the last moments of its hold can be charged in time and still be refunded. A booking can be cancelled until it starts, even while its charge is in flight, and cancelling a booking that is already cancelled or expired changes nothing. Bookings confirmed through `POST …/confirm`, which stood in for paying until Phase 6, have a price but no payment, so cancelling one refunds nothing. The booker is emailed when a booking is confirmed, with the amount paid if it cost something; when its payment is declined, instead of a cancellation email; when it is cancelled; and when a refund is made. A confirmed booking also gets a reminder email 24 hours before it starts, unless it was confirmed less than 24 hours before its start, or it was confirmed before Phase 5 and starts within a day of migration 0008 running. A booker who has left the organisation is sent nothing, though a charge or refund of theirs still goes through.
 
 ### Errors
 
@@ -179,7 +200,7 @@ Every error is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem det
 }
 ```
 
-Errors that the HTTP status explains fully, such as `401 Unauthorized`, `403 Forbidden`, `404 Not Found` or a `409 Conflict` for a taken slug or a hold that has run out, use the type `about:blank`; every `401` also carries `WWW-Authenticate: Bearer`. These problem types carry more meaning:
+Errors that the HTTP status explains fully, such as `401 Unauthorized`, `403 Forbidden`, `404 Not Found` or a `409 Conflict` for a taken slug, a hold that has run out or a booking that cannot be paid for, use the type `about:blank`; every `401` also carries `WWW-Authenticate: Bearer`. These problem types carry more meaning:
 
 #### validation-error
 
@@ -199,18 +220,52 @@ Errors that the HTTP status explains fully, such as `401 Unauthorized`, `403 For
 
 ## Background work
 
-`make up` also starts a worker, `python -m holdfast.worker`. It runs the jobs that the API queues in the `jobs` table, in the same transaction as the change that needs them. Once a day it also deletes the refresh tokens of sign-ins that have ended, whose tokens have all expired or been revoked. A sign-in with a live token keeps its used ones, because a used token sent again must still find its sign-in to end it (ADR-0008). Deleting twice changes nothing, so this cleanup needs no job of its own.
+`make up` also starts a worker for each service. The booking service's, `python -m holdfast.bookings.worker`, runs the jobs that the API queues in the `jobs` table, in the same transaction as the change that needs them. The queue itself belongs to the messaging library in `libs/messaging`, which the services share. Once a day it also deletes the refresh tokens of sign-ins that have ended, whose tokens have all expired or been revoked. A sign-in with a live token keeps its used ones, because a used token sent again must still find its sign-in to end it (ADR-0008). Deleting twice changes nothing, so this cleanup needs no job of its own. The worker also settles payments: it receives the payments service's outcomes from the service's own queue, `bookings`, stores each as a job once per message id, as the inbox does (ADR-0015), and runs it under the booking's row lock, where an expiry or a cancellation may race it (ADR-0017).
 
-| Job | Queued when | Runs | Does |
-| --- | --- | --- | --- |
-| `expire_hold` | A booking that costs something is made | When its hold runs out | Expires the booking if it is still held, freeing its slot |
-| `send_reminder` | A booking is confirmed more than a day before it starts | 24 hours before it starts | Emails the booker, unless the booking was cancelled or the booker has left the organisation |
+Every change that another service must hear of writes a message to the `outbox` table in its own transaction, whether the API or one of the worker's jobs makes it, and the worker's relay publishes it to RabbitMQ once RabbitMQ confirms it can take it (ADR-0015). A hold that runs out publishes nothing, since no service needs to know yet. Every event carries the booking's resource, location and times and the booker's email address: everything a service that sends emails needs, since no other service reads the booking service's database. A request that changes nothing, such as a retry or a second cancellation, publishes nothing, and a booker who has left the organisation is sent nothing. An event waits in the outbox until a service takes its type.
 
-A worker claims the most overdue job with `SELECT … FOR UPDATE SKIP LOCKED` and runs it inside that transaction (ADR-0012). A job that succeeds is deleted in the same transaction. A job that raises rolls back its own writes and is due again 30 seconds after the attempt began, then after 1, 2, 4 minutes and so on; after ten failures, about four hours, it is marked `dead` and kept with its last error. A reminder whose send takes longer than a minute is cut off and fails in the same way. If the worker dies, Postgres rolls back its transaction and the job is due again at once. Jobs run in the order they fall due, so an expiry due just after a batch of reminders waits until they have been sent or have failed. Any number of workers can run side by side, since `SKIP LOCKED` hands each job to one of them, and `docker compose stop worker` gives a worker two minutes to finish the job in hand before it exits.
+| Event | Published when | Received by |
+| --- | --- | --- |
+| `bookings.booking_confirmed` | A booking is confirmed: at once if it is free, or when its charge succeeds. It also carries the price and currency | Notifications, which emails the confirmation |
+| `bookings.booking_cancelled` | Someone cancels a booking; a declined charge publishes `bookings.payment_failed` instead | Notifications, which emails the cancellation |
+| `bookings.reminder_due` | A booking's reminder job runs, a day before it starts | Notifications, which emails the reminder unless the booking has started |
+| `bookings.payment_failed` | A booking's charge is declined, unless the booker had cancelled it meanwhile. It also carries the price and currency | Notifications, which emails Payment failed |
+| `bookings.refund_issued` | The payments service reports a booking's refund made. It also carries the amount and currency | Notifications, which emails Refund issued |
+
+The booking service also sends the payments service commands, and gets each outcome back:
+
+| Message | Sent when | Received by |
+| --- | --- | --- |
+| `bookings.charge_booking` | A booker pays for a held booking: once per booking | Payments, which charges the booking's price with the card named |
+| `bookings.refund_booking` | A charge pays for nothing: it landed after the hold ran out or after a cancellation, or the paid booking was cancelled | Payments, which refunds the charge in full |
+| `payments.charge_succeeded`, `payments.charge_declined`, `payments.charge_refunded` | The provider charged, declined or refunded | Bookings, which settles the booking's payment |
+
+The notifications service's worker, `python -m holdfast.notifications.worker`, receives the events from its own queue, `notifications`, which keeps them while the service is down. It stores each one as a job in its own database, once per event id, before acknowledging it, and the job sends the email. Each email's `Message-ID` is made from its kind and the booking's id, such as `<reminder.{booking id}@holdfast>`, so every attempt to send it carries the same one. The service keeps no booking data: only its jobs and the ids of the events it received in the last seven days.
+
+The payments service's worker, `python -m holdfast.payments.worker`, takes two commands from its own queue, `payments`: `bookings.charge_booking`, to charge a booking its price with the card the booker named, and `bookings.refund_booking`, to refund that charge in full. Each command runs as a job that asks the simulated provider, records the answer in the `charges` ledger and publishes the outcome, `payments.charge_succeeded`, `payments.charge_declined` or `payments.charge_refunded`, all in one transaction. The provider is called with the booking's id as its idempotency key, and answers a key it has seen as it did the first time, so a retry after a timeout, a lost answer or a crash finds the charge instead of making a second one (ADR-0012). It keeps its own books, in `provider_charges`, in transactions of its own, as an outside provider would. The card decides the outcome:
+
+| Card | Outcome |
+| --- | --- |
+| `pm_card_ok` | Charged |
+| `pm_card_slow` | Charged, but the first answer comes too late: the attempt times out after 10 seconds, and its retry, due 30 seconds after the attempt began, finds the charge |
+| `pm_card_declined`, or any card the provider does not know | Declined |
+
+`PROVIDER_DELAY_SECONDS` and `PROVIDER_FAILURE_RATE` add slow answers and outages on top, for trying failures out by hand, as with `PROVIDER_FAILURE_RATE=0.5 make up` (see Configuration).
+
+| Service | Job | Queued when | Runs | Does |
+| --- | --- | --- | --- | --- |
+| Bookings | `expire_hold` | A booking that costs something is made | When its hold runs out | Expires the booking if it is still held, freeing its slot |
+| Bookings | `send_reminder` | A booking is confirmed more than a day before it starts | 24 hours before it starts | Publishes `bookings.reminder_due`, unless the booking was cancelled or the booker has left the organisation |
+| Bookings | The outcome's type, such as `payments.charge_succeeded` | An outcome arrives | At once | Settles the booking's payment: confirms the booking, releases it, asks for a refund or records one, and tells the booker. A copy changes nothing, and an outcome only a bug could send fails, as an alarm |
+| Notifications | The event's type | An event arrives | At once | Emails the booker |
+| Payments | `bookings.charge_booking` | The command arrives | At once | Charges the booking through the provider, records the outcome and reports it |
+| Payments | `bookings.refund_booking` | The command arrives | At once | Refunds the booking's charge in full, records it and reports it. A refund of a charge that did not succeed fails, as an alarm, and moves no money |
+
+A worker claims the most overdue job with `SELECT … FOR UPDATE SKIP LOCKED` and runs it inside that transaction (ADR-0012). A job that succeeds is deleted in the same transaction. A job that raises rolls back its own writes and is due again 30 seconds after the attempt began, then after 1, 2, 4 minutes and so on; after ten failures, about four hours, it is marked `dead` and kept with its last error. An email whose send takes longer than a minute is cut off and fails in the same way. If the worker dies, Postgres rolls back its transaction and the job is due again at once. Jobs run in the order they fall due, so an expiry due just after a batch of reminders waits until they have run. Any number of workers can run side by side, since `SKIP LOCKED` hands each job to one of them. `docker compose stop` gives the notifications service's worker two minutes to finish the email in hand, the payments service's 30 seconds to finish its call to the provider, and the booking service's 30 seconds to finish its job or the page of the outbox it is publishing, before they exit.
 
 Bookings confirmed before Phase 5 had no job table to queue their reminders in; migration 0008 queues them for the bookings that still start more than a day after it runs. Bookings that start sooner get no reminder.
 
-To look at dead jobs and run one again:
+To look at a service's dead jobs and run one again, in its database:
 
 ```sql
 SELECT id, kind, payload, attempts, last_error FROM jobs WHERE status = 'dead';
@@ -219,23 +274,40 @@ UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = '<job
 
 ## Testing
 
-`make test` runs three suites; `uv run pytest tests/<suite>` runs one of them.
+`make test` runs the suites of every workspace member: the messaging library's, in `libs/messaging/tests`, each service's, in `services/bookings/tests`, `services/notifications/tests` and `services/payments/tests`, and the failure-injection suite, in `tests/saga`, which runs the three services together. `uv run --all-packages --directory <member folder> pytest tests/<suite>` runs one of a member's suites, and `uv run --all-packages --directory tests/saga pytest` the failure-injection suite.
+
+The contract suites check with Pact that the services agree on the messages between them (ADR-0015). Each receiving service's suite writes its contract with a sender to `pacts/`: an example of every message it takes, with only the fields it reads, which its own handlers must accept; a message it takes without an example fails the suite. The sender's suite produces those messages with its real code, in the envelope the relay sends, and verifies them against every contract in `pacts/` that names it, so an example it has no message for fails it too. `make test` runs `make contracts` first, so every sender verifies the contracts as the receivers' tests now write them. A test that changes a contract rewrites its file, so commit the file with the change: CI fails if the tests leave `pacts/` different from the commit.
+
+The failure-injection suite runs the booking service's API and a worker of each service in one process, against one Postgres holding each service's database, a real RabbitMQ and Mailpit, and breaks them while bookings are paid for, declined and cancelled. The provider loses an answer, answers too slowly, refuses calls, or holds a charge until the hold runs out or the booker cancels. A worker is killed at the moment that hurts most, by cancelling its task, which rolls back what it held as a dying process would; real process kills are proven in the payments and notifications concurrency suites. The link to the broker is cut and restored, and messages arrive twice, or again under a new id long after. Each test then waits until the system has settled, with nothing waiting in an outbox or a queue and no job due soon, and checks that the three services agree on every booking: where it stands, what the payments ledger and the provider's own books hold, and which emails its booker got, with no job failing or dead. Each kind of email arrives once, unless the test killed the notifications worker, which may send one again under its Message-ID, the exception under Guarantees.
 
 | Suite | What it proves |
 | --- | --- |
-| `tests/unit` | Booking rules, holds, availability, pricing, roles, tokens, job retries and reminders, including daylight-saving changes, and the mailer against a stand-in mail server that refuses, hangs up or drags out its replies. Runs in about two seconds without a database. |
-| `tests/integration` | Every endpoint through HTTP against a real Postgres, both when the request succeeds and when it fails. A permission matrix calls every organisation endpoint as an anonymous caller, an outsider, a member, an admin and an owner, and fails if a new endpoint is missing from it. The worker's jobs run here too, with their reminders sent to a real Mailpit; among them are a confirmation that races a hold's expiry, confirmations and cancellations that wait for an expiry in progress, a job that fails at the database, and a job that another worker holds, which is passed over for the most overdue of the rest. The worker's own loop runs here as well: it deletes ended sign-ins, sets its session limit, carries on after an error, and finishes the job in hand when told to stop. A test checks that exactly the inactive booking statuses free their slot. The two migrations that cannot run in one transaction are run again over the leftovers of a failed run, the reminder backfill is replayed over bookings that are unreminded, reminded by a job that has died, cancelled, held, expired, or starting within a day, and migration 0006 is undone over held, expired and confirmed bookings. The seed script runs here too, at a small scale. |
-| `tests/concurrency` | That exactly one of 50 simultaneous requests for a slot wins, that 20 inserts released at the same instant end in one booking and clean conflicts, never deadlocks, and that 50 simultaneous retries with one `Idempotency-Key` make one booking. Four workers racing over 40 jobs run each exactly once, and a worker process killed while it waits on the mail server loses nothing, and its restarted successor sends the reminder exactly once. |
+| `libs/messaging/tests/unit` | The envelope every message travels in: what survives a round trip, and the bodies and data it refuses, so that every envelope it accepts can be stored. The job queue's retry schedule. |
+| `libs/messaging/tests/integration` | The library against a real Postgres and RabbitMQ. The job queue retries a failing job until it dies, undoes only a failing job's own writes, passes over a job another worker holds, fails a kind nobody handles like any other job, and runs a dead job again after the replay statement under Background work. A message in the outbox exists only if its transaction commits and leaves in its envelope once RabbitMQ has it; a relay that loses its commit publishes it again and the receiver drops the copy; messages no queue takes wait without holding back the rest; a broker that stops answering cannot hold a page beyond its timeout; and a confirm that the client gave up on rolls the page back as a lost connection. A message becomes one job however many copies arrive; a delivery stored but never acknowledged comes back and still makes one job; a consumer without its database holds its delivery until it can store it, and hands it back if stopped meanwhile; a consumer whose queue is deleted declares it again; and a delivery that cannot be read, or nests too deeply to be stored, is kept as a dead job, which the worker reads again once requeued after a fix. The worker runs its jobs and daily chores without a broker, keeps running jobs while RabbitMQ is unreachable as its messages wait, connects again after a connection goes silent or an operation is given up on, gives up a connection attempt that hangs, still ends when its task is cancelled, forgets old message ids when it starts, finishes the job in hand when told to stop, carries on after an error, and sets its session limit, never below five publish timeouts. |
+| `libs/messaging/tests/concurrency` | Three workers side by side share an outbox, a queue and a job table: their relays publish each of 200 messages once, counted at the queue, and they handle 200 messages, each delivered twice, exactly once. |
+| `services/bookings/tests/unit` | Booking rules, holds, availability, pricing, roles, tokens and reminders, including daylight-saving changes; every transition of a booking's payment, copies and outcomes only a bug could send included; and what the worker runs. Runs in about two seconds without a database. |
+| `services/bookings/tests/integration` | Every endpoint through HTTP against a real Postgres, both when the request succeeds and when it fails. A permission matrix calls every organisation endpoint as an anonymous caller, an outsider, a member, an admin and an owner, and fails if a new endpoint is missing from it. The worker's jobs run here too, a reminder publishing its event unless the booking was cancelled or its booker has left; among them are a charge's outcome that races a hold's expiry, and payments and cancellations that wait for an expiry in progress. The worker deletes ended sign-ins as soon as it starts. A confirmation and a cancellation each publish their event, once, and holding a booking, a request that changes nothing, or a booker who has left publishes none. Paying asks for one charge however often it is sent, and refuses a booking that is not held, a hold that has run out and a card that is not a token. Each outcome of a charge is settled as the worker settles it: a success confirms a booking whose hold lasts, and is refunded otherwise, whether the expiry ran first or not; a decline frees the slot and tells the booker, even after the hold ran out, but not after they cancelled; a cancelled paid booking is refunded in full, once; a copy changes nothing; an outcome only a bug could send fails its job; a booker who has left still gets their refund, but no email; an outcome that waits on a cancellation or an expiry settles after it, a decline adding no email to a cancellation; and the database refuses a booking whose status and payment disagree. A test checks that exactly the inactive booking statuses free their slot. The two migrations that cannot run in one transaction are run again over the leftovers of a failed run, the reminder backfill is replayed over bookings that are unreminded, reminded by a job that has died, cancelled, held, expired, or starting within a day, migration 0006 is undone over held, expired and confirmed bookings, migration 0009 is undone over jobs of kinds only a newer worker knows, and migrations 0011 and 0012 are undone only once the money in flight has settled, a charge or a refund, even one that starts while the undo waits, and redone over bookings in every status. The seed script runs here too, at a small scale. |
+| `services/bookings/tests/concurrency` | That exactly one of 50 simultaneous requests for a slot wins, that 20 inserts released at the same instant end in one booking and clean conflicts, never deadlocks, and that 50 simultaneous retries with one `Idempotency-Key` make one booking. 50 simultaneous payments for one booking ask for one charge. Four workers racing over 40 reminder jobs run each exactly once, and publish each reminder once; four racing over 40 paid holds, each charge's success falling due with its own booking's expiry, as half the holds run out, leave each booking confirmed, or expired and refunded exactly once. |
+| `services/bookings/tests/contracts` | Its contract with the payments service: an example of each outcome, with the fields it reads, which its handlers take. As the sender, every event and command it publishes, made by its own code against a real Postgres as bookings are confirmed, cancelled, reminded, charged, declined and refunded, matches the notifications and payments services' contracts. |
+| `services/notifications/tests/unit` | The email for each event: the booking on the location's clock, with its zone on a time the clock shows twice, the amount paid, the price of a failed payment and the amount refunded, each in its currency's own unit, and a resource name with line breaks kept on the subject's one line. The mailer against a stand-in mail server that refuses, hangs up or drags out its replies; an address that looks like an encoded word still gets the email itself; and the worker's session limit outlasts the slowest send. |
+| `services/notifications/tests/integration` | Each event, stored as the worker's consumer stores it, is emailed to the booker through a real Mailpit, and a reminder that arrives once its booking has started is dropped. End to end through a real RabbitMQ, a confirmation delivered twice is emailed once. The migrations match the records, and can be undone and applied again. |
+| `services/notifications/tests/concurrency` | A worker process killed while it waits on the mail server loses nothing, and its restarted successor sends the email exactly once. |
+| `services/notifications/tests/contracts` | Its contract with the booking service: an example of each event, with only the fields it reads, which its handlers turn into an email. |
+| `services/payments/tests/unit` | What a charge command must carry, and what the worker runs: both commands, publishing their outcomes, the provider's delay and failure rate from its settings, and a session limit that outlasts the provider's timeout. |
+| `services/payments/tests/integration` | Against a real Postgres. The card decides each outcome; a key the provider has seen gets its first answer, a charge or a decline, and no second charge; a charge is refunded once, and only a charge that succeeded can be; and the settings delay a first answer past a caller's patience, while its retry is answered at once, or refuse calls. Each command is charged or declined, recorded and reported once; a second command for a booking already charged never reaches the provider; a charge or refund attempt that fails before or after the provider acted, a decline whose answer was lost included, is retried under the same key and moves money once; a first answer too slow, from a slow card or a slow provider, times out and its retry finds the charge; a command that breaks the contract fails before the provider is asked; and a refund of a charge that did not succeed fails, as an alarm. End to end through a real RabbitMQ, a command delivered twice charges once and replies once. The migrations match the records, and can be undone and applied again. |
+| `services/payments/tests/concurrency` | Four workers racing over ten copies of one command, with the provider slow to give its first answer so that the copies overlap, charge the booking once, and refund it once. A worker process killed after the provider charged, and before its job committed, leaves one charge and one reply. |
+| `services/payments/tests/contracts` | Its contract with the booking service: an example of each command, with only the fields it reads, which its handlers take. As the sender, each outcome its handlers publish against a real Postgres, for a charge, a decline and a refund through the simulated provider, matches the booking service's contract. |
+| `tests/saga` | The three services together, ending consistent after every failure injected. A paid booking is confirmed, a declined card frees its slot, and a cancelled paid booking is refunded in full; a charge that lands after the hold ran out, or after the booker cancelled, is refunded if it succeeded, and if it was declined the booker hears only what they should. An answer lost or too slow, a provider that refuses calls for a while or until the hold has run out, and a refund refused at first each move money once; a charge job that died is replayed, after the hold ran out, with the statement under Background work, and refunded. The payments worker killed after the provider charged, after it refunded, or after RabbitMQ took its outcome but before it deleted it, and the bookings worker killed after storing an outcome but before acknowledging it, or while settling it, still charge, refund, settle and tell nothing twice. A payment made while the broker is down is refunded once the hold has run out, and an outcome held up by an outage confirms the booking if the broker returns within the hold, and is refunded if not. Every message published twice is acted on once, and money messages delivered again under new ids long after change nothing. 20 simultaneous payments ask for one charge, and 20 racing a cancellation ask for one if any of them comes first and for none if the cancellation does. Three seeded runs of 16 bookings, with two workers of every service, workers killed and restarted, the broker cut and the provider misbehaving, end with every service agreeing. |
 
 ## Performance
 
 Phase 4 measured every hot query against realistic volume and added only the indexes that the numbers justified (ADR-0011). Phase 5 measured the worker's poll for jobs the same way. To reproduce the measurements:
 
 ```bash
-make up                     # a fresh stack, migrated to the latest revision
-make seed                   # three minutes on an idle machine, ten on a busy one
-docker compose stop worker  # its jobs would skew the timings, and can deadlock with the index drops
-make explain                # every query below, before and after its index
+make up                              # a fresh stack, migrated to the latest revision
+make seed                            # three minutes on an idle machine, ten on a busy one
+docker compose stop bookings-worker  # its jobs would skew the timings, and can deadlock with the index drops
+make explain                         # every query below, before and after its index
 ```
 
 `make seed` builds 200 organisations from a fixed random seed, so every run has the same shape: a few large tenants and many small ones, a year of history and the 30 days ahead that the booking horizon allows. It also queues the reminder that each confirmed booking more than a day ahead would have: 34,772 jobs on the day Phase 5 measured. It refuses a database that already holds data. The seeded users are `user-00001@example.com` onwards, all with the password `holdfast-seed-password`.
@@ -289,7 +361,25 @@ The busiest resource has 2,013 bookings, so the last page of its list is about 1
 
 ## Architecture
 
-Holdfast is a modular monolith with strict layers. Each layer may import only the layers below it.
+Holdfast is a uv workspace with one folder per service under `services/`, the libraries they share under `libs/`, and the suite that tests the services together under `tests/`. Each service and library has its own dependencies, settings and tests, and its package in the `holdfast` namespace, such as `holdfast.bookings`; each service also has its own database, migrations and container image. The services share no code but the messaging library, and talk only through RabbitMQ; import-linter forbids each service to import another.
+
+```mermaid
+flowchart LR
+    client([client]) -->|HTTP| api[bookings-api]
+    api --> bookingsdb[(bookings database)]
+    bookingsworker[bookings-worker] --> bookingsdb
+    bookingsworker -->|events and commands from the outbox| rabbitmq{{RabbitMQ}}
+    rabbitmq -->|bookings queue| bookingsworker
+    rabbitmq -->|notifications queue| notificationsworker[notifications-worker]
+    notificationsworker --> notificationsdb[(notifications database)]
+    notificationsworker -->|SMTP| mailserver[mail server]
+    rabbitmq -->|payments queue| paymentsworker[payments-worker]
+    paymentsworker -->|outcomes from its outbox| rabbitmq
+    paymentsworker --> paymentsdb[(payments database)]
+    paymentsworker --> provider[simulated provider]
+```
+
+The booking service is a modular monolith with strict layers: each layer may import only the layers below it.
 
 ```mermaid
 flowchart TD
@@ -300,29 +390,77 @@ flowchart TD
     repositories --> domain
 ```
 
-The API and the worker are two entry points into the same services. import-linter enforces the layers in CI: routers never import repositories, and the domain imports no framework. `core` holds cross-cutting infrastructure: configuration, password hashing, tokens and sending email.
+The API and the worker are two entry points into the same services. import-linter enforces the layers in CI: routers never import repositories, and the domain imports no framework. `core` holds cross-cutting infrastructure: configuration, password hashing and tokens. The notifications service is a worker and little else: it turns each event into an email. So is the payments service: it charges and refunds bookings through the provider when asked, and reports each outcome.
 
 ```text
 holdfast-booking-platform/
-├── src/holdfast/
-│   ├── main.py            # application factory and lifespan
-│   ├── worker.py          # background worker process
-│   ├── api/               # routers, request/response schemas, problem details
-│   ├── services/          # use cases, one transaction each, and the jobs that run later
-│   ├── domain/            # entities and booking rules, free of frameworks
-│   ├── repositories/      # table mappings and all SQL
-│   └── core/              # settings, password hashing, tokens and email
-├── migrations/            # Alembic environment and versioned migrations
-├── scripts/
-│   ├── seed.py            # realistic volume for measuring queries
-│   └── explain.py         # EXPLAIN ANALYZE of the hot queries
+├── services/
+│   ├── bookings/                  # the booking service
+│   │   ├── src/holdfast/bookings/
+│   │   │   ├── main.py            # application factory and lifespan
+│   │   │   ├── worker.py          # background worker process
+│   │   │   ├── api/               # routers, request/response schemas, problem details
+│   │   │   ├── services/          # use cases, one transaction each, their events, jobs and payments
+│   │   │   ├── domain/            # entities and booking rules, free of frameworks
+│   │   │   ├── repositories/      # table mappings and all SQL
+│   │   │   └── core/              # settings, password hashing and tokens
+│   │   ├── migrations/            # Alembic environment and versioned migrations
+│   │   ├── scripts/
+│   │   │   ├── seed.py            # realistic volume for measuring queries
+│   │   │   └── explain.py         # EXPLAIN ANALYZE of the hot queries
+│   │   ├── tests/
+│   │   │   ├── unit/              # domain rules, no database
+│   │   │   ├── integration/       # through HTTP against a real Postgres
+│   │   │   ├── contracts/         # its side of each contract with another service
+│   │   │   └── concurrency/       # racing bookings and racing workers
+│   │   └── pyproject.toml         # the service's dependencies and tool settings
+│   ├── notifications/             # the notifications service
+│   │   ├── src/holdfast/notifications/
+│   │   │   ├── worker.py          # the worker process: events in, emails out
+│   │   │   ├── events.py          # the events it receives, as it reads them
+│   │   │   ├── handlers.py        # what it does with each event
+│   │   │   ├── emails.py          # the email for each event
+│   │   │   ├── mail.py            # sending over SMTP, with a deadline
+│   │   │   ├── records.py         # its tables, all from the messaging library
+│   │   │   └── config.py          # settings
+│   │   ├── migrations/
+│   │   ├── tests/                 # unit, integration, contract and concurrency suites
+│   │   └── pyproject.toml
+│   └── payments/                  # the payments service
+│       ├── src/holdfast/payments/
+│       │   ├── worker.py          # the worker process: commands in, outcomes out
+│       │   ├── messages.py        # the commands it takes and the outcomes it sends
+│       │   ├── handlers.py        # what it does with each command
+│       │   ├── provider.py        # the simulated provider, with books of its own
+│       │   ├── records.py         # its tables: the ledger, the provider's books, the library's
+│       │   └── config.py          # settings
+│       ├── migrations/
+│       ├── tests/                 # unit, integration, contract and concurrency suites
+│       └── pyproject.toml
+├── libs/
+│   └── messaging/                 # the messaging library the services share
+│       ├── src/holdfast/messaging/
+│       │   ├── envelope.py        # the envelope every message travels in
+│       │   ├── records.py         # the library's tables, which each service copies
+│       │   ├── jobs.py            # the job queue: retries, dead jobs, SKIP LOCKED
+│       │   ├── outbox.py          # messages sent with the transaction of their change
+│       │   ├── inbox.py           # messages received once each, as jobs
+│       │   └── worker.py          # the worker process a service runs
+│       ├── tests/                 # unit, integration and concurrency suites
+│       └── pyproject.toml
 ├── tests/
-│   ├── unit/              # domain rules, no database
-│   ├── integration/       # through HTTP against a real Postgres
-│   └── concurrency/       # racing bookings, racing workers, a worker killed mid-job
+│   └── saga/                      # the failure-injection suite: the three services together
+│       ├── conftest.py            # Postgres, RabbitMQ and Mailpit, and a fresh system per test
+│       ├── system.py              # the services running, a booker, and what each service holds
+│       ├── faults.py              # a cut broker, a failing provider, dying workers, copies
+│       ├── invariants.py          # what the services must agree on once settled
+│       ├── test_*.py              # outcomes, provider faults, crashes, outages, copies, chaos
+│       └── pyproject.toml
+├── pacts/                         # the contracts between the services, which their tests write
 ├── compose.yaml
-├── Dockerfile
-└── Makefile
+├── Dockerfile                     # builds the image of any one service
+├── Makefile
+└── pyproject.toml                 # the workspace, shared development tools and lint rules
 ```
 
 ## Architecture decisions
@@ -527,7 +665,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0012: Background jobs run from a Postgres table</strong> (Accepted, 2026-11-12; amended 2026-11-16 and 2026-11-20)</summary>
+<summary><strong>ADR-0012: Background jobs run from a Postgres table</strong> (Accepted, 2026-11-12; amended 2026-11-16, 2026-11-20, 2026-11-25, 2026-11-26 and 2026-11-27)</summary>
 
 **Context.** Phase 5 needs work done later: releasing holds that are not confirmed in time and emailing reminders. A job must exist exactly when the change that needs it commits, since a hold without its expiry job would keep its slot forever. Killing a worker mid-job must lose nothing and duplicate nothing.
 
@@ -537,14 +675,14 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 2. *A Postgres-backed library*, such as Procrastinate. Jobs commit with the change, but the library brings its own schema, migrations and worker model, to keep in step with Alembic.
 3. *A job table and a worker written here.* Jobs are rows written in the change's transaction. A worker claims one with `SELECT … FOR UPDATE SKIP LOCKED` and runs it inside that same transaction, so the job's writes commit together with its removal from the queue.
 
-**Decision.** Option 3. Each job runs in a savepoint within the transaction that claimed it. Success deletes the job. Failure rolls back the job's writes and records the attempt, retrying after 30 seconds and doubling the wait each time; the tenth failure marks the job `dead` and keeps it for inspection. An idle worker polls every second. The worker's sessions set `idle_in_transaction_session_timeout`, so a job whose worker's machine vanished without closing its connection is freed after a minute. *Amended 2026-11-16:* after five minutes. smtplib's timeout bounds each reply of a send, not the whole send, so a reminder sent through a slow mail server could outlast one minute: Postgres would end the session mid-job, the attempt would go unrecorded, and the reminder would be sent again about every minute. The limit is now thirty times the timeout for one reply. *Amended 2026-11-20:* that timeout bounds each wait for data from the server, not each reply, so a server that kept answering slowly could hold a send, and the worker with it, for ever. A send is now cut off after a minute, and the limit is five times that; connecting cannot be cut short, but it times out for each address the host resolves to.
+**Decision.** Option 3. Each job runs in a savepoint within the transaction that claimed it. Success deletes the job. Failure rolls back the job's writes and records the attempt, retrying after 30 seconds and doubling the wait each time; the tenth failure marks the job `dead` and keeps it for inspection. An idle worker polls every second. The worker's sessions set `idle_in_transaction_session_timeout`, so a job whose worker's machine vanished without closing its connection is freed after a minute. *Amended 2026-11-16:* after five minutes. smtplib's timeout bounds each reply of a send, not the whole send, so a reminder sent through a slow mail server could outlast one minute: Postgres would end the session mid-job, the attempt would go unrecorded, and the reminder would be sent again about every minute. The limit is now thirty times the timeout for one reply. *Amended 2026-11-20:* that timeout bounds each wait for data from the server, not each reply, so a server that kept answering slowly could hold a send, and the worker with it, for ever. A send is now cut off after a minute, and the limit is five times that; connecting cannot be cut short, but it times out for each address the host resolves to. *Amended 2026-11-25:* the queue moved into the messaging library, `holdfast.messaging`, so that every service's worker runs the same one. The database no longer checks a job's kind (migration 0009): each worker registers a handler for every kind it runs, and a job of a kind its worker has no handler for fails like any other, so that during a deploy a worker that knows the kind can still run it. Each service's worker declares its slowest job, and the idle limit is five times that, or five times the relay's ten-second publish timeout if that is longer.
 
-**Consequences.** A worker killed at any point loses nothing and applies nothing twice: Postgres rolls back its transaction, releases the lock, and the job is due again at once. The concurrency suite proves this by killing a worker process mid-job. Email is the exception: a worker that dies after the mail server accepted a reminder, but before committing, sends it again, so each reminder carries a stable `Message-ID` that mail clients can deduplicate. *Amended 2026-11-16:* so does any other failure between the server accepting a reminder and the job committing, such as a dropped database connection, or the server's reply to the message arriving after smtplib's timeout. A late reply fails the attempt, so a server that always replies late gets one copy per attempt, up to ten. A failure after that reply, such as an unanswered `QUIT`, does not fail the attempt. Each running job holds a connection and an open transaction, so jobs must stay short; a long job would need a lease instead of a lock. A job that crashes the process itself, rather than raising, rolls back its attempt count with everything else, so it would be retried forever instead of becoming dead. *Amended 2026-11-16:* a send that outlasts even the five-minute limit ends the same way. *Amended 2026-11-20:* a send no longer outlasts it: it is cut off after a minute, or as soon as it connects if connecting took longer.
+**Consequences.** A worker killed at any point loses nothing and applies nothing twice: Postgres rolls back its transaction, releases the lock, and the job is due again at once. The concurrency suite proves this by killing a worker process mid-job. Email is the exception: a worker that dies after the mail server accepted a reminder, but before committing, sends it again, so each reminder carries a stable `Message-ID` that mail clients can deduplicate. *Amended 2026-11-16:* so does any other failure between the server accepting a reminder and the job committing, such as a dropped database connection, or the server's reply to the message arriving after smtplib's timeout. A late reply fails the attempt, so a server that always replies late gets one copy per attempt, up to ten. A failure after that reply, such as an unanswered `QUIT`, does not fail the attempt. Each running job holds a connection and an open transaction, so jobs must stay short; a long job would need a lease instead of a lock. A job that crashes the process itself, rather than raising, rolls back its attempt count with everything else, so it would be retried forever instead of becoming dead. *Amended 2026-11-16:* a send that outlasts even the five-minute limit ends the same way. *Amended 2026-11-20:* a send no longer outlasts it: it is cut off after a minute, or as soon as it connects if connecting took longer. *Amended 2026-11-26:* the notifications service sends every email now, from a job of its own (ADR-0015), so the exception is its alone. The booking service's reminder job publishes an event instead, so all its jobs write only to its own database. *Amended 2026-11-27:* the payments service's jobs call a payment provider, which, like a mail server, acts outside the job's transaction. Each call names the booking's id as its idempotency key, and the provider answers a key it has seen as it did the first time, so a job that fails after the provider acted moves no money when it runs again.
 
 </details>
 
 <details>
-<summary><strong>ADR-0013: Paid bookings are held, and a job queued with each hold expires it</strong> (Accepted, 2026-11-12; amended 2026-11-16)</summary>
+<summary><strong>ADR-0013: Paid bookings are held, and a job queued with each hold expires it</strong> (Accepted, 2026-11-12; amended 2026-11-16, 2026-11-26 and 2026-11-27)</summary>
 
 **Context.** A booking that costs something must keep its slot while the booker pays, but an abandoned one must free the slot after 10 minutes. Payments arrive in Phase 6, so until then something must stand in for them. The exclusion constraint (ADR-0007) blocks every status except `cancelled`.
 
@@ -554,9 +692,9 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 2. *Lazy expiry*: treat a hold past its time as free wherever bookings are read or written. No background work, but every query must repeat the rule, and the exclusion constraint cannot, because its condition cannot depend on the current time.
 3. *One job per hold*, queued in the transaction that creates the booking and due when the hold runs out.
 
-**Decision.** Option 3. A booking with a price starts `held`, with `hold_expires_at` 10 minutes ahead, and a free booking starts `confirmed`. A hold that runs out becomes `expired` rather than `cancelled`, so clients, and Phase 6's refund of a charge that lands too late, can tell a lapsed hold from a cancellation. The new status frees its slot like `cancelled`, so migration 0006 rebuilds the exclusion constraint for `status NOT IN ('cancelled', 'expired')`. The expiry job, confirming and cancelling each lock the booking's row before changing its status, so a hold confirmed at the moment it expires ends up either confirmed or expired, never both. Confirming checks the hold's expiry itself, so a hold whose job is late still cannot be confirmed. `POST …/confirm` stands in for paying until the Phase 6 saga replaces it.
+**Decision.** Option 3. A booking with a price starts `held`, with `hold_expires_at` 10 minutes ahead, and a free booking starts `confirmed`. A hold that runs out becomes `expired` rather than `cancelled`, so clients, and Phase 6's refund of a charge that lands too late, can tell a lapsed hold from a cancellation. The new status frees its slot like `cancelled`, so migration 0006 rebuilds the exclusion constraint for `status NOT IN ('cancelled', 'expired')`. The expiry job, confirming and cancelling each lock the booking's row before changing its status, so a hold confirmed at the moment it expires ends up either confirmed or expired, never both. Confirming checks the hold's expiry itself, so a hold whose job is late still cannot be confirmed. `POST …/confirm` stands in for paying until the Phase 6 saga replaces it. *Amended 2026-11-27:* the saga has replaced it (ADR-0017). `POST …/pay` asks the payments service for the charge, and its outcome confirms the booking or releases it under the same row lock. Its hold still decides: a charge that lands after the hold has run out is refunded, even if the expiry job has not run yet.
 
-**Consequences.** While a worker runs, a hold frees its slot within about a second of running out; with no worker, holds keep their slots, which errs on the side of never double-booking. *Amended 2026-11-16:* that second holds only while the queue is otherwise idle. Jobs run in the order they fall due, so an expiry due just after a batch of reminders waits until they are sent. Postgres can neither change an exclusion constraint's condition nor build one concurrently, so migration 0006 locks the bookings table, reads included, while it rebuilds the constraint: 138 seconds with a warm cache and 274 seconds cold, for a million bookings on a development machine. It must run at a quiet time, and every future status that frees its slot costs the same. A test writes a booking in every status and checks that exactly the inactive ones leave their slot free, so a status added later cannot skip its migration.
+**Consequences.** While a worker runs, a hold frees its slot within about a second of running out; with no worker, holds keep their slots, which errs on the side of never double-booking. *Amended 2026-11-16:* that second holds only while the queue is otherwise idle. Jobs run in the order they fall due, so an expiry due just after a batch of reminders waits until they are sent. *Amended 2026-11-26:* a reminder job now publishes an event rather than sending an email, so a batch of them holds an expiry up by a few milliseconds each. Postgres can neither change an exclusion constraint's condition nor build one concurrently, so migration 0006 locks the bookings table, reads included, while it rebuilds the constraint: 138 seconds with a warm cache and 274 seconds cold, for a million bookings on a development machine. It must run at a quiet time, and every future status that frees its slot costs the same. A test writes a booking in every status and checks that exactly the inactive ones leave their slot free, so a status added later cannot skip its migration.
 
 </details>
 
@@ -574,6 +712,57 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 **Decision.** Option 3, with the header optional. A request first looks for the user's booking with its key: for the same resource and period, it returns that booking with `201`; for a different request, it returns `422 idempotency-key-reused`. The insert's `ON CONFLICT DO NOTHING` now names no constraint, so a concurrent retry that loses the race on the key's unique index inserts nothing and returns the winner's booking instead of a conflict. A request that fails, such as one refused with `409`, writes nothing, so its key stays unused.
 
 **Consequences.** One booking per key, which the concurrency suite proves with 50 simultaneous retries. There is no extra table and no job to expire keys: a key lasts as long as its booking. A retry returns the booking as it is now rather than the original response, so a hold that has expired since shows as expired. Only booking creation accepts a key so far.
+
+</details>
+
+<details>
+<summary><strong>ADR-0015: Messages leave through an outbox and arrive as jobs</strong> (Accepted, 2026-11-26; amended 2026-12-02)</summary>
+
+**Context.** Phase 6 splits the work between services: email moves out of the booking service into a notifications service, and payments follow. Services share no database, so a change in one reaches another as a message. A message must leave exactly when the change it announces commits: one sent before a rollback announces a change that never happened, and one lost to a crash after the commit leaves the other service behind for good. RabbitMQ delivers a message again when a consumer stops before acknowledging it, so a receiver must also cope with copies.
+
+**Options considered.**
+
+1. *Publish to RabbitMQ after the commit.* Simple, but a crash or a broker outage between the commit and the publish loses the message.
+2. *Change data capture*, such as Debezium reading Postgres's write-ahead log into a broker. Nothing is lost, but it brings Kafka Connect and replication slots to run and watch: far more machinery than two services need.
+3. *A transactional outbox and an inbox*, in a library the services share. A message is a row of the sender's `outbox` table, written in the change's transaction. A relay in the sender's worker publishes committed rows with publisher confirms, and deletes each one once RabbitMQ has stored it. The receiver stores each delivery as a job in its own database, once per message id, before acknowledging it.
+
+**Decision.** Option 3, as the library `holdfast.messaging`, with aio-pika as the RabbitMQ client. One direct exchange, `holdfast`, routes each message by its type, such as `bookings.booking_confirmed`, and each receiving service has one durable classic queue, bound to the types it handles. A message travels in an envelope of id, type, time and data; a delivery that is not one is kept as a dead job rather than dropped. A received message runs as a job of the receiving service, so it is retried, and kept once it dies, exactly like the service's own jobs (ADR-0012). The booking service publishes facts about bookings and orchestrates its own work; the notifications service reacts to them, knowing nothing of the booking service but the data its events carry.
+
+**Consequences.** An event is published if, and only if, its change commits, whether the sender's worker or the broker fails. Delivery is at least once: a relay that stops after publishing a row but before deleting it publishes it again, and RabbitMQ redelivers what a consumer did not acknowledge. The inbox drops every copy that arrives within seven days of the first, so a receiver acts on each message once. Messages are not ordered, so a receiver must not rely on one event arriving before another. An event's data is a contract between the services: each receiver declares only the fields it reads and ignores the rest, so a sender may add fields but not rename or remove them. The notifications service keeps no booking data, so an email shows the booking as it was when its event was published. A service that publishes pays with an outbox table and a relay in its worker, and one that receives with a table of received ids and a consumer; a message waits for the relay's next poll, up to a second, before it leaves. *Amended 2026-12-02:* Pact now checks those contracts on every build. Each receiver's tests write an example of every message it takes, with only the fields it reads, which its own handlers must accept; the sender's tests produce each message with the real code, in the envelope the relay sends, and verify it against that example. A sender that renames or removes a field a receiver reads, or changes a message's type, fails its own tests.
+
+</details>
+
+<details>
+<summary><strong>ADR-0016: Payments and notifications are the services extracted, and bookings stays whole</strong> (Accepted, 2026-11-27)</summary>
+
+**Context.** Phase 6 splits two services out of the booking service. A split trades one transaction and calls within one process for a database, a queue, an image and eventual consistency, so it pays only for work that waits on an outside system failing on its own schedule, owns data nobody else reads, and needs nothing but asynchronous messages.
+
+**Options considered.**
+
+1. *A modular monolith,* with email and payments as modules and jobs of the booking service.
+2. *Splitting the booking domain itself,* such as availability or accounts.
+3. *Extracting the two edges that talk to outside systems:* email and payments.
+
+**Decision.** Option 3. The notifications service owns SMTP and keeps no booking data: events in, emails out. The payments service owns the ledger of charges, the provider and, one day, its credentials, and knows a booking only by its id: commands in, outcomes out. Bookings, accounts, organisations and availability stay together: no double-booking and tenant isolation rest on one Postgres transaction, its exclusion constraint and its foreign keys, and splitting off authentication would put a network call in front of every request.
+
+**Consequences.** A slow or failing mail server or payment provider can no longer hold up the API, a hold or its expiry, and each service deploys on its own. The cost is three databases, three images and three workers to run, and a payment that completes after the request that asks for it. The messages between the services become contracts that each side must keep.
+
+</details>
+
+<details>
+<summary><strong>ADR-0017: The booking service orchestrates the payment saga, and notifications follows by choreography</strong> (Accepted, 2026-11-27)</summary>
+
+**Context.** Paying spans two services: payments, which moves money, and bookings, which owns the hold and the slot. It has compensations: a decline releases the hold, and a charge that lands after the hold ran out, or for a booking cancelled meanwhile, is refunded. Which applies depends on the booking's status and hold at the moment the outcome arrives, and on whatever raced it, so the decision needs the booking's row and its lock.
+
+**Options considered.**
+
+1. *Choreography.* Each service reacts to the other's events and nobody owns the flow. Either the refund rule is split between the services, or payments must learn about holds and cancellations.
+2. *Orchestration by the booking service.* It sends commands, and acts on each outcome that comes back.
+3. *A separate orchestrator,* with a saga table and one more service to deploy, for a saga of two steps.
+
+**Decision.** Option 2. The saga's state is the booking's `payment_status`, beside its `status`: `charging`, then `paid`, `declined`, or `refunding` and `refunded`. It changes under the booking's row lock, exactly where an expiry and a cancellation race an outcome. The booking service decides every step; the payments service carries each one out at most once and reports, and knows a booking only by its id. A check in the database keeps a booking with a payment confirmed exactly when it is paid, whatever code writes it, such as an old API instance during a deploy. Notifications stays choreographed: it takes the booking service's events and never sees a command.
+
+**Consequences.** Every decision that depends on the hold is made in one place, under one lock, and tested as one state machine. The payments service can be replaced by a real provider's integration without the booking service changing. The booking service depends on the payments service's two commands and three outcomes, so their shapes are a contract. It never times out a charge itself, since only the provider knows whether money moved: a payments service that is down leaves bookings `charging`, their holds expiring on time, and a charge that lands late is refunded rather than prevented. So an outage longer than a hold ends in a charge and its refund, never in a booking confirmed without its money.
 
 </details>
 

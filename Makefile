@@ -1,38 +1,71 @@
 # Recipes are single commands so they run the same under sh (CI, Git Bash) and cmd.exe.
-.PHONY: install up down migrate seed explain format lint typecheck test check
+# Each member checks its types and tests, and each service and library its import rules, from its
+# own folder, with its own settings, in the environment of the whole workspace: from a member's
+# folder, uv would otherwise install only that member and leave out the shared development tools.
+IN_BOOKINGS = uv run --all-packages --directory services/bookings
+IN_NOTIFICATIONS = uv run --all-packages --directory services/notifications
+IN_PAYMENTS = uv run --all-packages --directory services/payments
+IN_MESSAGING = uv run --all-packages --directory libs/messaging
+IN_SAGA = uv run --all-packages --directory tests/saga
+
+.PHONY: install up down migrate seed explain format imports lint typecheck contracts test check
 
 install:
 	uv sync
 	uv run pre-commit install
 
+# Orphans are containers of services that were renamed or removed: left running, they would
+# keep their ports and block the services that replaced them.
 up:
-	docker compose up --build --detach
+	docker compose up --build --detach --remove-orphans
 
 down:
-	docker compose down
+	docker compose down --remove-orphans
 
 migrate:
-	docker compose run --build --rm migrate
+	docker compose run --build --rm bookings-migrate
+	docker compose run --build --rm notifications-migrate
+	docker compose run --build --rm payments-migrate
 
 seed:
-	uv run python scripts/seed.py
+	$(IN_BOOKINGS) python scripts/seed.py
 
 explain:
-	uv run python scripts/explain.py
+	$(IN_BOOKINGS) python scripts/explain.py
 
 format:
 	uv run ruff format
 	uv run ruff check --fix
 
-lint:
+imports:
+	$(IN_MESSAGING) lint-imports
+	$(IN_BOOKINGS) lint-imports
+	$(IN_NOTIFICATIONS) lint-imports
+	$(IN_PAYMENTS) lint-imports
+
+lint: imports
 	uv run ruff check
 	uv run ruff format --check
-	uv run lint-imports
 
 typecheck:
-	uv run mypy
+	$(IN_MESSAGING) mypy
+	$(IN_BOOKINGS) mypy
+	$(IN_NOTIFICATIONS) mypy
+	$(IN_PAYMENTS) mypy
+	$(IN_SAGA) mypy
 
-test:
-	uv run pytest
+# Every receiving service writes its contracts to pacts/ before any sender's suite verifies them:
+# bookings and payments receive from each other, so no order of the suites alone would do.
+contracts:
+	$(IN_BOOKINGS) pytest tests/contracts/test_payment_outcomes.py
+	$(IN_NOTIFICATIONS) pytest tests/contracts/test_booking_events.py
+	$(IN_PAYMENTS) pytest tests/contracts/test_booking_commands.py
+
+test: contracts
+	$(IN_MESSAGING) pytest
+	$(IN_BOOKINGS) pytest
+	$(IN_NOTIFICATIONS) pytest
+	$(IN_PAYMENTS) pytest
+	$(IN_SAGA) pytest
 
 check: lint typecheck test
