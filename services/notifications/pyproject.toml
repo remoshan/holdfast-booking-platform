@@ -10,6 +10,7 @@ dependencies = [
     "asyncpg>=0.32.0",
     "email-validator>=2.3.0",
     "holdfast-messaging",
+    "holdfast-observability",
     "pydantic>=2.14.2",
     "pydantic-settings>=2.16.2",
     "sqlalchemy[asyncio]>=2.1.6",
@@ -18,6 +19,7 @@ dependencies = [
 
 [tool.uv.sources]
 holdfast-messaging = { workspace = true }
+holdfast-observability = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14"]

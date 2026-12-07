@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from holdfast.messaging import worker as messaging_worker
 from holdfast.messaging.worker import Messaging
+from holdfast.observability.tracing import configure_tracing
 from holdfast.payments.config import WorkerSettings
 from holdfast.payments.handlers import PROVIDER_TIMEOUT, handlers
 from holdfast.payments.provider import Provider
@@ -47,6 +48,7 @@ async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
 
 
 def main() -> None:
+    configure_tracing()
     messaging_worker.main(lambda stopping: run_worker(WorkerSettings(), stopping))
 
 

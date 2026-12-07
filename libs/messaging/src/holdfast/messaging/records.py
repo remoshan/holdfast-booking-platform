@@ -66,6 +66,9 @@ class JobRecord(Base):
     """How many times the job has failed."""
     run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None]
+    # SQL NULL, rather than JSON's null, when the work that queued the job was in no trace.
+    trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    """The W3C Trace Context of the work that queued the job, which running it continues."""
 
 
 class ReceivedMessageRecord(Base):
@@ -89,6 +92,8 @@ class OutboxRecord(Base):
     type: Mapped[str] = mapped_column(String(32))
     data: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    """The W3C Trace Context of the change that sent the message, which publishing it continues."""
 
 
 def add_tables_to(metadata: MetaData, *records: type[Base]) -> None:

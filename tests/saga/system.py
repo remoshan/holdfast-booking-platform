@@ -126,8 +126,8 @@ class Booker:
         self._bookings = f"{self._organisation}/resources/{resource_id}/bookings"
         self._hours = count()
 
-    async def book(self) -> Json:
-        """Book the room's next free hour, for 20.00 EUR."""
+    async def book(self, headers: dict[str, str] | None = None) -> Json:
+        """Book the room's next free hour, for 20.00 EUR, sending any other headers given."""
         hour = next(self._hours)
         hours_a_day = CLOSING_HOUR - OPENING_HOUR
         day = datetime.now(ZoneInfo(TIMEZONE)).date() + timedelta(
@@ -137,6 +137,7 @@ class Booker:
         response = await self._post(
             self._bookings,
             {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()},
+            headers,
         )
         assert response.status_code == 201, response.text
         booking: Json = response.json()
@@ -163,8 +164,10 @@ class Booker:
     def _path(self, booking: Json) -> str:
         return f"{self._organisation}/bookings/{booking['id']}"
 
-    async def _post(self, path: str, body: Json | None = None) -> Response:
-        return await self._api.post(path, json=body, headers=self._headers)
+    async def _post(
+        self, path: str, body: Json | None = None, headers: dict[str, str] | None = None
+    ) -> Response:
+        return await self._api.post(path, json=body, headers={**self._headers, **(headers or {})})
 
 
 class System:

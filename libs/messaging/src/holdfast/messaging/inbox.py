@@ -12,12 +12,19 @@ import logging
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 
-from aio_pika.abc import AbstractChannel, AbstractConnection, AbstractQueue, AbstractQueueIterator
+from aio_pika.abc import (
+    AbstractChannel,
+    AbstractConnection,
+    AbstractIncomingMessage,
+    AbstractQueue,
+    AbstractQueueIterator,
+)
+from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import delete, func
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from holdfast.messaging import jobs
+from holdfast.messaging import jobs, tracing
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.outbox import declare_exchange
 from holdfast.messaging.records import JobRecord, JobStatus, ReceivedMessageRecord
@@ -38,9 +45,9 @@ class UnreadableMessageError(Exception):
 
 
 async def receive(session: AsyncSession, body: bytes, now: datetime) -> None:
-    """Queue the message in a delivery's body as a job due now, unless a copy of it already
-    arrived. Raises UnreadableMessageError, before writing anything, if the body is not an
-    envelope the service can store."""
+    """Queue the message in a delivery's body as a job due now, in the trace in hand, unless a
+    copy of it already arrived. Raises UnreadableMessageError, before writing anything, if the
+    body is not an envelope the service can store."""
     try:
         envelope = Envelope.model_validate_json(body)
         payload = envelope.model_dump(mode="json")
@@ -61,7 +68,8 @@ async def bury(
     session: AsyncSession, body: bytes, error: UnreadableMessageError, now: datetime
 ) -> None:
     """Keep an unreadable delivery as a dead job, with its body and why it could not be read, so
-    it is neither lost nor retried for ever. Requeuing the job reads the body again."""
+    it is neither lost nor retried for ever. Requeuing the job reads the body again, in the trace
+    in hand when it was buried."""
     session.add(
         JobRecord(
             kind=UNREADABLE,
@@ -70,6 +78,7 @@ async def bury(
             attempts=1,
             run_at=now,
             last_error=_storable_text(f"{type(error).__name__}: {error}"),
+            trace_context=tracing.current(),
         )
     )
     await session.flush()
@@ -123,7 +132,7 @@ async def consume(
         closer = asyncio.create_task(_close_when_set(deliveries, stopping, cancelled))
         try:
             async for delivery in deliveries:
-                if not await _store(sessions, delivery.body, stopping):
+                if not await _store(sessions, delivery, stopping):
                     # Told to stop with the database still away: closing the connection hands
                     # the unacknowledged delivery back to RabbitMQ.
                     return
@@ -155,18 +164,36 @@ async def _close_when_set(deliveries: AbstractQueueIterator, *events: asyncio.Ev
 
 
 async def _store(
-    sessions: async_sessionmaker[AsyncSession], body: bytes, stopping: asyncio.Event
+    sessions: async_sessionmaker[AsyncSession],
+    delivery: AbstractIncomingMessage,
+    stopping: asyncio.Event,
 ) -> bool:
     """Store a delivery, retrying while the database is unavailable. Return False if told to stop
-    before it could."""
+    before it could.
+
+    Each attempt is a span in the trace the delivery's headers carry, which the job it queues
+    continues. The span ends after the attempt's transaction does, so an attempt whose commit
+    fails is an error too, and so is a delivery buried as unreadable."""
+    trace_headers = {
+        key: value for key, value in delivery.headers.items() if isinstance(value, str)
+    }
+    attributes = {"messaging.system": "rabbitmq", "messaging.operation.type": "receive"}
+    if delivery.message_id is not None:
+        attributes["messaging.message.id"] = delivery.message_id
     while True:
         try:
-            async with sessions() as session, session.begin():
-                now = datetime.now(UTC)
-                try:
-                    await receive(session, body, now)
-                except UnreadableMessageError as error:
-                    await bury(session, body, error, now)
+            # The relay routes each message by its type.
+            with tracing.span(
+                f"receive {delivery.routing_key}", trace_headers, SpanKind.CONSUMER, attributes
+            ) as span:
+                async with sessions() as session, session.begin():
+                    now = datetime.now(UTC)
+                    try:
+                        await receive(session, delivery.body, now)
+                    except UnreadableMessageError as error:
+                        span.record_exception(error)
+                        span.set_status(StatusCode.ERROR, type(error).__name__)
+                        await bury(session, delivery.body, error, now)
         except Exception:
             logger.exception("A delivery could not be stored; trying again shortly")
             try:

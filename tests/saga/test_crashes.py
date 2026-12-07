@@ -79,7 +79,7 @@ async def test_the_bookings_worker_dies_after_storing_an_outcome_before_acknowle
         monkeypatch,
         inbox,
         "_store",
-        lambda sessions, body, stopping: b'"payments.charge_succeeded"' in body,
+        lambda sessions, delivery, stopping: b'"payments.charge_succeeded"' in delivery.body,
     )
     booking = await booker.book()
     await booker.pay(booking)

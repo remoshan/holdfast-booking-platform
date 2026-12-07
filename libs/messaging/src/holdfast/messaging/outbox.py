@@ -15,10 +15,12 @@ from uuid import UUID
 from aio_pika import DeliveryMode, ExchangeType, Message
 from aio_pika.abc import AbstractChannel, AbstractExchange
 from aio_pika.exceptions import PublishError
+from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from holdfast.messaging import tracing
 from holdfast.messaging.envelope import Envelope, check_type
 from holdfast.messaging.records import OutboxRecord
 
@@ -35,8 +37,14 @@ logger = logging.getLogger(__name__)
 async def publish(session: AsyncSession, message_type: str, data: BaseModel) -> None:
     """Send a message once the caller's transaction commits. It rolls back with the transaction,
     including a failing job's savepoint, so no message ever announces a change that did not
-    happen."""
-    session.add(OutboxRecord(type=check_type(message_type), data=data.model_dump(mode="json")))
+    happen. It continues the trace in hand."""
+    session.add(
+        OutboxRecord(
+            type=check_type(message_type),
+            data=data.model_dump(mode="json"),
+            trace_context=tracing.current(),
+        )
+    )
     await session.flush()
 
 
@@ -108,17 +116,32 @@ def envelope_of(record: OutboxRecord) -> Envelope:
 
 async def _publish(exchange: AbstractExchange, record: OutboxRecord) -> None:
     envelope = envelope_of(record)
-    message = Message(
-        envelope.model_dump_json().encode(),
-        message_id=str(envelope.id),
-        type=envelope.type,
-        content_type="application/json",
-        # Stored on disk by RabbitMQ before it confirms, so a confirmed message survives a restart.
-        delivery_mode=DeliveryMode.PERSISTENT,
-    )
-    await exchange.publish(
-        message,
-        routing_key=envelope.type,
-        mandatory=True,
-        timeout=PUBLISH_TIMEOUT.total_seconds(),
-    )
+    with tracing.span(
+        f"publish {envelope.type}",
+        record.trace_context,
+        SpanKind.PRODUCER,
+        {
+            "messaging.system": "rabbitmq",
+            "messaging.operation.type": "send",
+            "messaging.destination.name": EXCHANGE,
+            "messaging.rabbitmq.destination.routing_key": envelope.type,
+            "messaging.message.id": str(envelope.id),
+        },
+    ):
+        message = Message(
+            envelope.model_dump_json().encode(),
+            message_id=str(envelope.id),
+            type=envelope.type,
+            content_type="application/json",
+            # Stored on disk by RabbitMQ before it confirms, so a confirmed message survives a
+            # restart.
+            delivery_mode=DeliveryMode.PERSISTENT,
+            # This span's context, which receiving the message continues.
+            headers={**(tracing.current() or {})},
+        )
+        await exchange.publish(
+            message,
+            routing_key=envelope.type,
+            mandatory=True,
+            timeout=PUBLISH_TIMEOUT.total_seconds(),
+        )

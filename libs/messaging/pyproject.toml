@@ -8,6 +8,7 @@ requires-python = ">=3.14"
 dependencies = [
     "aio-pika>=10.2.3",
     "asyncpg>=0.32.0",
+    "opentelemetry-api>=1.46.1",
     "pydantic>=2.14.2",
     "sqlalchemy[asyncio]>=2.1.6",
 ]
@@ -44,7 +45,7 @@ layers = [
     "holdfast.messaging.worker",
     "holdfast.messaging.inbox",
     "holdfast.messaging.outbox | holdfast.messaging.jobs",
-    "holdfast.messaging.records | holdfast.messaging.envelope",
+    "holdfast.messaging.records | holdfast.messaging.envelope | holdfast.messaging.tracing",
 ]
 
 [[tool.importlinter.contracts]]

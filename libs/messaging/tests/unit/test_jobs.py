@@ -16,6 +16,7 @@ def _job(attempts: int = 0) -> Job:
         attempts=attempts,
         run_at=NOW,
         last_error=None,
+        trace_context=None,
     )
 
 

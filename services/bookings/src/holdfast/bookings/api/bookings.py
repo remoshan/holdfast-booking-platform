@@ -5,6 +5,7 @@ from typing import Annotated, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request, Response, status
+from opentelemetry import trace
 from pydantic import AwareDatetime, Field, model_validator
 
 from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
@@ -15,6 +16,9 @@ from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.services import bookings as service
 
 router = APIRouter(prefix="/organisations/{organisation_id}", tags=["bookings"])
+
+BOOKING_ID = "holdfast.booking.id"
+"""The span attribute that names the booking a request made, paid for or cancelled."""
 
 IdempotencyKey = Annotated[
     str | None,
@@ -111,6 +115,7 @@ async def book_resource(
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )
+    _tag_the_trace(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -161,6 +166,7 @@ async def pay_for_booking(
     booking = await service.pay_for_booking(
         session, actor_id, organisation_id, booking_id, body.payment_method
     )
+    _tag_the_trace(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -175,4 +181,11 @@ async def cancel_booking(
     payment_status refunding, which becomes refunded once the payments service has made the refund.
     Cancelling a booking that is already cancelled or expired returns it unchanged."""
     booking = await service.cancel_booking(session, actor_id, organisation_id, booking_id)
+    _tag_the_trace(booking)
     return BookingResponse.from_booking(booking)
+
+
+def _tag_the_trace(booking: Booking) -> None:
+    """Name the booking on the request's span, so that every trace the booking set off can be
+    found by its id: its making, its payment and its cancellation, with all they queued and sent."""
+    trace.get_current_span().set_attribute(BOOKING_ID, str(booking.id))

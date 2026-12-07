@@ -11,7 +11,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from fastapi import FastAPI
 from httpx import AsyncClient, Response
-from sqlalchemy import Connection, delete, text, update
+from sqlalchemy import Connection, delete, select, text, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -211,7 +211,9 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
         )
 
     await asyncio.to_thread(command.downgrade, alembic_config, "0008")
-    kinds_kept = [job.kind for job in await stored_jobs()]
+    # The kinds alone: the table lacks columns that later migrations added to the record.
+    async with app.state.sessions() as session:
+        kinds_kept = list(await session.scalars(select(JobRecord.kind)))
     engine = create_async_engine(database_url)
     try:
         with pytest.raises(IntegrityError):
@@ -355,8 +357,11 @@ async def test_undoing_the_payment_migrations_waits_for_money_in_flight(
         await settle("charge_succeeded", booking)
         await client.post(f"/organisations/{organisation['id']}/bookings/{booking['id']}/cancel")
 
-    with pytest.raises(RuntimeError, match="in flight: 1"):
+    with pytest.raises(RuntimeError, match=r"in flight: 1\. Run `alembic upgrade head`"):
         await asyncio.to_thread(command.downgrade, alembic_config, "0010")
+    # The refused undo leaves the database at 0011, without the trace columns the code writes,
+    # so the money settles once the later migrations are applied again, as the refusal says.
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
     await settle(settled_by, booking)
     await asyncio.to_thread(command.downgrade, alembic_config, "0010")
 

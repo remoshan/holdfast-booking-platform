@@ -6,6 +6,7 @@ IN_BOOKINGS = uv run --all-packages --directory services/bookings
 IN_NOTIFICATIONS = uv run --all-packages --directory services/notifications
 IN_PAYMENTS = uv run --all-packages --directory services/payments
 IN_MESSAGING = uv run --all-packages --directory libs/messaging
+IN_OBSERVABILITY = uv run --all-packages --directory libs/observability
 IN_SAGA = uv run --all-packages --directory tests/saga
 
 .PHONY: install up down migrate seed explain format imports lint typecheck contracts test check
@@ -39,6 +40,7 @@ format:
 
 imports:
 	$(IN_MESSAGING) lint-imports
+	$(IN_OBSERVABILITY) lint-imports
 	$(IN_BOOKINGS) lint-imports
 	$(IN_NOTIFICATIONS) lint-imports
 	$(IN_PAYMENTS) lint-imports
@@ -49,6 +51,7 @@ lint: imports
 
 typecheck:
 	$(IN_MESSAGING) mypy
+	$(IN_OBSERVABILITY) mypy
 	$(IN_BOOKINGS) mypy
 	$(IN_NOTIFICATIONS) mypy
 	$(IN_PAYMENTS) mypy
@@ -63,6 +66,7 @@ contracts:
 
 test: contracts
 	$(IN_MESSAGING) pytest
+	$(IN_OBSERVABILITY) pytest
 	$(IN_BOOKINGS) pytest
 	$(IN_NOTIFICATIONS) pytest
 	$(IN_PAYMENTS) pytest

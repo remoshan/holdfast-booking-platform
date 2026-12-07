@@ -56,9 +56,12 @@ def downgrade() -> None:
         sa.text("SELECT count(*) FROM bookings WHERE payment_status IN ('charging', 'refunding')")
     )
     if in_flight:
+        # The migrations after this one are undone by now, and the code still serving may need
+        # them, as from 0013 it needs the trace columns, to settle that money.
         raise RuntimeError(
-            f"Bookings with a charge or a refund in flight: {in_flight}. Undo this migration"
-            " once they have settled."
+            f"Bookings with a charge or a refund in flight: {in_flight}. Run `alembic upgrade"
+            " head` to apply the later migrations again, so that the services can settle them,"
+            " then undo this migration once they have."
         )
     op.drop_table("received_messages")
     op.drop_column("bookings", "payment_status")

@@ -1,0 +1,53 @@
+[project]
+name = "holdfast-observability"
+version = "0.1.0"
+description = "Holdfast's observability library: how every service process sends its traces to the tracing backend its environment names."
+license = "MIT"
+authors = [{ name = "Francis Remoshan" }]
+requires-python = ">=3.14"
+dependencies = [
+    "opentelemetry-api>=1.46.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# One part of the holdfast namespace package, like every service.
+module-name = "holdfast.observability"
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+mypy_path = ["src"]
+explicit_package_bases = true
+
+[tool.importlinter]
+# The other parts of the holdfast namespace are roots too, so that the contract can name them.
+root_packages = [
+    "holdfast.observability",
+    "holdfast.messaging",
+    "holdfast.bookings",
+    "holdfast.notifications",
+    "holdfast.payments",
+]
+
+[[tool.importlinter.contracts]]
+name = "The library knows nothing of the services that use it, nor of their messaging"
+type = "forbidden"
+source_modules = ["holdfast.observability"]
+forbidden_modules = [
+    "holdfast.messaging",
+    "holdfast.bookings",
+    "holdfast.notifications",
+    "holdfast.payments",
+]
+
+[tool.pytest]
+strict = true
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+filterwarnings = ["error"]

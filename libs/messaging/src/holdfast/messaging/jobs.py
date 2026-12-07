@@ -14,10 +14,13 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from holdfast.messaging import tracing
 from holdfast.messaging.records import JobRecord, JobStatus
+from holdfast.messaging.tracing import TraceContext
 
 MAX_ATTEMPTS = 10
 FIRST_RETRY_DELAY = timedelta(seconds=30)
@@ -42,6 +45,8 @@ class Job:
     """How many times the job has failed."""
     run_at: datetime
     last_error: str | None
+    trace_context: TraceContext | None
+    """The trace of the work that queued the job, which each attempt continues."""
 
     def fail(self, error: str, now: datetime) -> Job:
         """Record a failed attempt: retry after a delay that doubles each time, or give up once
@@ -55,9 +60,17 @@ class Job:
 
 async def enqueue(session: AsyncSession, kind: str, payload: Payload, run_at: datetime) -> None:
     """Queue a job to run at `run_at`. It commits, or rolls back, with the caller's transaction,
-    so a job exists exactly when the change that asked for it does."""
+    so a job exists exactly when the change that asked for it does, and it continues the trace
+    in hand."""
     session.add(
-        JobRecord(kind=kind, payload=payload, status=JobStatus.QUEUED, attempts=0, run_at=run_at)
+        JobRecord(
+            kind=kind,
+            payload=payload,
+            status=JobStatus.QUEUED,
+            attempts=0,
+            run_at=run_at,
+            trace_context=tracing.current(),
+        )
     )
     await session.flush()
 
@@ -90,21 +103,36 @@ async def run_next_job(
         job = await claim_next(session, now)
         if job is None:
             return False
-        try:
-            # A failing job rolls back to this savepoint, undoing only its own writes, and its
-            # failure is recorded in the transaction that still holds it.
-            async with session.begin_nested():
-                handler = handlers.get(job.kind)
-                if handler is None:
-                    raise LookupError(f"No handler runs jobs of kind {job.kind!r}.")
-                await handler(session, job.payload, now)
-        except Exception as error:
-            failed = job.fail(f"{type(error).__name__}: {error}", now)
-            await _save_failure(session, failed)
-            _log_failure(failed, error)
-        else:
-            await session.execute(delete(JobRecord).where(JobRecord.id == job.id))
-            logger.info("Job %s (%s) succeeded", job.id, job.kind)
+        # Each attempt is a span of its own, in the trace of the work that queued the job.
+        with tracing.span(
+            f"run {job.kind}",
+            job.trace_context,
+            SpanKind.INTERNAL,
+            {"holdfast.job.id": str(job.id), "holdfast.job.attempt": job.attempts + 1},
+        ) as span:
+            failure: tuple[Job, Exception] | None = None
+            try:
+                # A failing job rolls back to this savepoint, undoing only its own writes, and
+                # its failure is recorded in the transaction that still holds it.
+                async with session.begin_nested():
+                    handler = handlers.get(job.kind)
+                    if handler is None:
+                        raise LookupError(f"No handler runs jobs of kind {job.kind!r}.")
+                    await handler(session, job.payload, now)
+            except Exception as error:
+                span.record_exception(error)
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                failure = (job.fail(f"{type(error).__name__}: {error}", now), error)
+                await _save_failure(session, failure[0])
+            else:
+                await session.execute(delete(JobRecord).where(JobRecord.id == job.id))
+            # Committed within the span, so that an attempt whose commit fails is an error in its
+            # trace, and logged after, so that no log tells of an attempt that never committed.
+            await session.commit()
+            if failure is None:
+                logger.info("Job %s (%s) succeeded", job.id, job.kind)
+            else:
+                _log_failure(*failure)
     return True
 
 
@@ -142,4 +170,5 @@ def _to_job(record: JobRecord) -> Job:
         attempts=record.attempts,
         run_at=record.run_at,
         last_error=record.last_error,
+        trace_context=record.trace_context,
     )

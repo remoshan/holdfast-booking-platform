@@ -33,6 +33,11 @@ x-payments-database-url: &payments-database-url
 x-rabbitmq-url: &rabbitmq-url
   RABBITMQ_URL: amqp://holdfast:holdfast@rabbitmq:5672/
 
+# Where every process sends its traces. Each also names itself, with OTEL_SERVICE_NAME, so a trace
+# shows which process each of its steps ran in.
+x-tracing: &tracing
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
 services:
   # Each service has a database of its own, which no other service reads.
   bookings-database:
@@ -102,6 +107,13 @@ services:
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
 
+  # Collects the services' traces, in memory; follow one in its web interface on this machine.
+  # No service waits for it: a process that cannot reach it drops its spans and carries on.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686"
+
   bookings-migrate:
     <<: *bookings-image
     command: ["alembic", "upgrade", "head"]
@@ -115,7 +127,8 @@ services:
     <<: *bookings-image
     command: ["uvicorn", "holdfast.bookings.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      <<: *bookings-database-url
+      <<: [*bookings-database-url, *tracing]
+      OTEL_SERVICE_NAME: bookings-api
       # Local development only. Every deployed environment sets its own random secret.
       JWT_SECRET: local-development-secret-never-used-anywhere-else
     # This machine only: seeded accounts share a published password.
@@ -132,7 +145,8 @@ services:
     # `docker compose stop` lets the work in hand finish.
     stop_grace_period: 30s
     environment:
-      <<: [*bookings-database-url, *rabbitmq-url]
+      <<: [*bookings-database-url, *rabbitmq-url, *tracing]
+      OTEL_SERVICE_NAME: bookings-worker
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
@@ -157,7 +171,8 @@ services:
     # that `docker compose stop` lets the job in hand finish.
     stop_grace_period: 2m
     environment:
-      <<: [*notifications-database-url, *rabbitmq-url]
+      <<: [*notifications-database-url, *rabbitmq-url, *tracing]
+      OTEL_SERVICE_NAME: notifications-worker
       SMTP_HOST: mailpit
       SMTP_PORT: 1025
       MAIL_FROM: "Holdfast <bookings@example.com>"
@@ -186,7 +201,8 @@ services:
     # `docker compose stop` lets the job in hand finish.
     stop_grace_period: 30s
     environment:
-      <<: [*payments-database-url, *rabbitmq-url]
+      <<: [*payments-database-url, *rabbitmq-url, *tracing]
+      OTEL_SERVICE_NAME: payments-worker
       # For trying failures out by hand: set them in the shell that runs `make up`.
       PROVIDER_DELAY_SECONDS: ${PROVIDER_DELAY_SECONDS:-0}
       PROVIDER_FAILURE_RATE: ${PROVIDER_FAILURE_RATE:-0}
