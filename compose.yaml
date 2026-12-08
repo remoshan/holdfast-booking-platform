@@ -125,7 +125,7 @@ services:
 
   bookings-api:
     <<: *bookings-image
-    command: ["uvicorn", "holdfast.bookings.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["python", "-m", "holdfast.bookings.server"]
     environment:
       <<: [*bookings-database-url, *tracing]
       OTEL_SERVICE_NAME: bookings-api

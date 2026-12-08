@@ -12,6 +12,7 @@ from holdfast.messaging.worker import Messaging
 from holdfast.notifications.config import WorkerSettings
 from holdfast.notifications.handlers import handlers
 from holdfast.notifications.mail import SEND_DEADLINE_SECONDS, Mailer
+from holdfast.observability.logs import configure_logging
 from holdfast.observability.tracing import configure_tracing
 
 QUEUE = "notifications"
@@ -36,6 +37,7 @@ async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
 
 
 def main() -> None:
+    configure_logging()
     configure_tracing()
     messaging_worker.main(lambda stopping: run_worker(WorkerSettings(), stopping))
 

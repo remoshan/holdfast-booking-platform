@@ -1,0 +1,100 @@
+"""How a service process logs: a line of JSON on standard output for each record, naming the trace
+and span it was written in."""
+
+import json
+import logging
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from types import TracebackType
+
+from opentelemetry import trace
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+
+from holdfast.observability.logs import SERVICE, JsonFormatter
+
+IN_A_SPAN = SpanContext(
+    trace_id=0x0AF7651916CD43DD8448EB211C80319C,
+    span_id=0xB7AD6B7169203331,
+    is_remote=False,
+    trace_flags=TraceFlags(TraceFlags.SAMPLED),
+)
+WRITTEN_AT = datetime(2026, 12, 8, 9, 30, tzinfo=UTC)
+
+
+def test_a_line_written_in_a_span_names_its_trace_and_span() -> None:
+    record = _record("Job %s (%s) succeeded", "01a2", "bookings.charge_booking")
+
+    with trace.use_span(NonRecordingSpan(IN_A_SPAN)):
+        line = JsonFormatter("payments-worker").format(record)
+
+    assert json.loads(line) == {
+        "time": "2026-12-08T09:30:00+00:00",
+        "level": "INFO",
+        "logger": "holdfast.test",
+        "message": "Job 01a2 (bookings.charge_booking) succeeded",
+        "service": "payments-worker",
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "span_id": "b7ad6b7169203331",
+    }
+
+
+def test_a_line_written_outside_any_trace_names_none() -> None:
+    line = JsonFormatter().format(_record("The worker is running"))
+
+    assert set(json.loads(line)) == {"time", "level", "logger", "message"}
+
+
+def test_an_exception_is_written_with_its_traceback_on_the_same_line() -> None:
+    try:
+        raise ValueError("The test failed this job.")
+    except ValueError:
+        record = _record("Job failed", exc_info=sys.exc_info())
+
+    line = JsonFormatter().format(record)
+
+    assert "\n" not in line
+    assert json.loads(line)["exception"].endswith("ValueError: The test failed this job.")
+
+
+def test_a_process_writes_a_line_of_json_for_each_record_to_standard_output() -> None:
+    """In a process of its own, since setting up logs replaces the handlers of the process."""
+    script = (
+        "import logging\n"
+        "from holdfast.observability.logs import configure_logging\n"
+        # Made before the logs are set up, as a module's logger is when the module is imported.
+        "early = logging.getLogger('holdfast.messaging.jobs')\n"
+        "configure_logging()\n"
+        "early.info('Job 01a2 (expire_hold) succeeded')\n"
+        "logging.getLogger('uvicorn.access').info('GET /users/me 401')\n"
+        "logging.getLogger('holdfast.test').debug('Below INFO, so never written.')\n"
+    )
+
+    # This interpreter, running the script above.
+    process = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        env={**os.environ, SERVICE: "bookings-api"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    written = [json.loads(line) for line in process.stdout.splitlines()]
+    assert [(line["service"], line["logger"], line["message"]) for line in written] == [
+        ("bookings-api", "holdfast.messaging.jobs", "Job 01a2 (expire_hold) succeeded"),
+        ("bookings-api", "uvicorn.access", "GET /users/me 401"),
+    ]
+    assert process.stderr == ""
+
+
+def _record(
+    message: str,
+    *args: object,
+    exc_info: tuple[type[BaseException], BaseException, TracebackType]
+    | tuple[None, None, None]
+    | None = None,
+) -> logging.LogRecord:
+    record = logging.LogRecord("holdfast.test", logging.INFO, __file__, 1, message, args, exc_info)
+    record.created = WRITTEN_AT.timestamp()
+    return record

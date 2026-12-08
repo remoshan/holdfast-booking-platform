@@ -3,6 +3,7 @@ receiving it and running the job continue that trace, whenever and wherever they
 trace travels, and a step that fails, cancelled ones included, is an error in it."""
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -280,13 +281,18 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
             event.listen(session.sync_session, "before_commit", _fail_the_commit)
 
     monkeypatch.setattr(inbox, "receive", fails_to_commit_once)
+    written = _SpanOfEachRecord()
+    logging.getLogger(inbox.__name__).addHandler(written)
     with tracer.start_as_current_span("publisher") as publisher:
         headers = tracing.current()
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
     await _bind(rabbitmq_url, queue, "test.ping")
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
-    await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
+    try:
+        await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
+    finally:
+        logging.getLogger(inbox.__name__).removeHandler(written)
 
     attempts = _named(spans(), "receive test.ping")
     assert [attempt.status.status_code for attempt in attempts] == [
@@ -295,6 +301,21 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     ]
     assert all(_is_child(attempt, publisher.get_span_context()) for attempt in attempts)
     assert len(await stored_jobs()) == 1
+    # The failure is logged in the span of the attempt that failed, so its line names the trace.
+    assert written.records == [
+        ("A delivery could not be stored; trying again shortly", attempts[0].context)
+    ]
+
+
+class _SpanOfEachRecord(logging.Handler):
+    """Notes the span in hand as each record is written, the span a JSON log line names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[tuple[str, SpanContext | None]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append((record.getMessage(), trace.get_current_span().get_span_context()))
 
 
 def _fail_the_commit(session: Session) -> None:

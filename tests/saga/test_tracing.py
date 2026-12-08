@@ -1,17 +1,20 @@
 """A booking traced end to end through the three services. Paying for it, the command to charge it,
 the charge, its outcome, the confirmation and the email that tells its booker are spans of one
 trace, each the child of the span that caused it; and a hold that runs out is part of the trace of
-the request that made the booking, which names it. No request continues a trace its client names."""
+the request that made the booking, which names it. No request continues a trace its client names,
+and the API's lines about a booking or an unexpected error name the trace of their request."""
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterator
 
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.trace import SpanContext, SpanKind, StatusCode
 
+from holdfast.bookings.services import bookings as booking_service
 from system import Booker, System
 
 pytestmark = pytest.mark.anyio
@@ -54,6 +57,29 @@ def spans() -> Spans:
         return list(RECORDED.get_finished_spans())
 
     return finished
+
+
+class SpanOfEachRecord(logging.Handler):
+    """Notes the span in hand as each record is written, the span a JSON log line names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[tuple[str, SpanContext | None]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append((record.getMessage(), trace.get_current_span().get_span_context()))
+
+
+@pytest.fixture
+def api_records() -> Iterator[SpanOfEachRecord]:
+    """The records the API's routes write, each with the span in hand as it was written."""
+    api = logging.getLogger("holdfast.bookings.api")
+    written, level = SpanOfEachRecord(), api.level
+    api.setLevel(logging.INFO)
+    api.addHandler(written)
+    yield written
+    api.removeHandler(written)
+    api.setLevel(level)
 
 
 async def test_paying_for_a_booking_is_one_trace_from_the_request_to_the_email(
@@ -110,6 +136,36 @@ async def test_a_request_continues_no_trace_that_its_client_names(
     assert f"{_trace_id(request):032x}" != CLIENT_TRACE_ID
     assert request.context is not None
     assert not request.context.trace_state
+
+
+async def test_the_line_about_a_booking_names_the_trace_of_its_request(
+    booker: Booker, spans: Spans, api_records: SpanOfEachRecord
+) -> None:
+    booking = await booker.book()
+
+    [request] = _requests_about(spans(), booking)
+    assert api_records.records == [(f"Booking {booking['id']} is held", request.get_span_context())]
+
+
+async def test_an_unexpected_error_is_logged_in_the_trace_of_its_request(
+    booker: Booker, spans: Spans, api_records: SpanOfEachRecord, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booking = await booker.book()
+
+    async def fails(*_: object) -> None:
+        raise RuntimeError("The test broke cancelling.")
+
+    monkeypatch.setattr(booking_service, "cancel_booking", fails)
+    # The test's client raises what the application raised, after its problem response.
+    with pytest.raises(RuntimeError):
+        await booker.ask_to_cancel(booking)
+
+    [request] = [
+        span for span in spans() if span.kind is SpanKind.SERVER and span.name.endswith("/cancel")
+    ]
+    assert ("An unexpected error ended the request", request.get_span_context()) in (
+        api_records.records
+    )
 
 
 def _requests_about(spans: list[ReadableSpan], booking: dict[str, str]) -> list[ReadableSpan]:

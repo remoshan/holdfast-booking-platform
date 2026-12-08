@@ -1,5 +1,6 @@
 """Every error leaves the API as an RFC 9457 problem details document."""
 
+import logging
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -24,6 +25,8 @@ from holdfast.bookings.domain.errors import (
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 _DOCUMENTATION_URL = "https://github.com/remoshan/holdfast-booking-platform#"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +127,10 @@ def _domain_problem(status_code: int, problem_type: ProblemType | None) -> Probl
     return handle
 
 
-async def _unexpected_problem(request: Request, _: Exception) -> Response:
-    # The traceback goes to the server log; the client learns nothing about the internals.
+async def _unexpected_problem(request: Request, error: Exception) -> Response:
+    # The traceback goes to the log, from within the request's span, so that its line names the
+    # request's trace; the client learns nothing about the internals.
+    logger.error("An unexpected error ended the request", exc_info=error)
     return _problem_response(
         request, status.HTTP_500_INTERNAL_SERVER_ERROR, "An unexpected error occurred."
     )

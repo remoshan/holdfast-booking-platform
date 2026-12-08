@@ -181,11 +181,11 @@ async def _store(
     if delivery.message_id is not None:
         attributes["messaging.message.id"] = delivery.message_id
     while True:
-        try:
-            # The relay routes each message by its type.
-            with tracing.span(
-                f"receive {delivery.routing_key}", trace_headers, SpanKind.CONSUMER, attributes
-            ) as span:
+        # The relay routes each message by its type.
+        with tracing.span(
+            f"receive {delivery.routing_key}", trace_headers, SpanKind.CONSUMER, attributes
+        ) as span:
+            try:
                 async with sessions() as session, session.begin():
                     now = datetime.now(UTC)
                     try:
@@ -194,16 +194,19 @@ async def _store(
                         span.record_exception(error)
                         span.set_status(StatusCode.ERROR, type(error).__name__)
                         await bury(session, delivery.body, error, now)
-        except Exception:
-            logger.exception("A delivery could not be stored; trying again shortly")
-            try:
-                async with asyncio.timeout(STORE_RETRY_INTERVAL.total_seconds()):
-                    await stopping.wait()
-            except TimeoutError:
-                continue
-            return False
-        else:
-            return True
+            except Exception as error:
+                span.record_exception(error)
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                # Within the span, so that the line names the trace of the delivery.
+                logger.exception("A delivery could not be stored; trying again shortly")
+            else:
+                return True
+        try:
+            async with asyncio.timeout(STORE_RETRY_INTERVAL.total_seconds()):
+                await stopping.wait()
+        except TimeoutError:
+            continue
+        return False
 
 
 def _storable_text(text: str) -> str:

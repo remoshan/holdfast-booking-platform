@@ -122,8 +122,8 @@ async def run_worker(
 
 
 def main(run: Callable[[asyncio.Event], Awaitable[None]]) -> None:
-    """Run a worker until SIGINT or SIGTERM, then let it finish what it holds and exit."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    """Run a worker until SIGINT or SIGTERM, then let it finish what it holds and exit. The
+    service sets up its logs and traces first."""
     asyncio.run(_run_until_stopped(run))
 
 

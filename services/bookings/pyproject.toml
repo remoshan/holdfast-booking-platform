@@ -61,7 +61,7 @@ include_external_packages = true
 name = "Layers only import the layers below them"
 type = "layers"
 layers = [
-    "holdfast.bookings.main | holdfast.bookings.worker",
+    "holdfast.bookings.main | holdfast.bookings.server | holdfast.bookings.worker",
     "holdfast.bookings.api",
     "holdfast.bookings.services",
     "holdfast.bookings.repositories",

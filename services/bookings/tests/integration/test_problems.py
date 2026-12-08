@@ -54,7 +54,9 @@ async def test_openapi_documents_errors_as_problem_details(client: AsyncClient) 
     assert "422" not in responses  # FastAPI's own validation error format is never returned
 
 
-async def test_unexpected_errors_hide_their_details() -> None:
+async def test_an_unexpected_error_is_logged_with_its_traceback_and_hidden_from_the_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     app = create_app(
         ApiSettings(
             database_url="postgresql+asyncpg://unused@localhost/unused",
@@ -74,3 +76,6 @@ async def test_unexpected_errors_hide_their_details() -> None:
     assert response.headers["Content-Type"] == PROBLEM_MEDIA_TYPE
     assert response.json()["detail"] == "An unexpected error occurred."
     assert "password" not in response.text
+    [logged] = [record for record in caplog.records if record.name.startswith("holdfast")]
+    assert logged.exc_info is not None
+    assert isinstance(logged.exc_info[1], RuntimeError)

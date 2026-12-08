@@ -1,7 +1,7 @@
 [project]
 name = "holdfast-observability"
 version = "0.1.0"
-description = "Holdfast's observability library: how every service process sends its traces to the tracing backend its environment names."
+description = "Holdfast's observability library: how every service process sends its traces to the backend its environment names, and writes its logs as lines of JSON that name their trace."
 license = "MIT"
 authors = [{ name = "Francis Remoshan" }]
 requires-python = ">=3.14"
