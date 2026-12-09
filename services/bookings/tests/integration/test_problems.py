@@ -61,6 +61,7 @@ async def test_an_unexpected_error_is_logged_with_its_traceback_and_hidden_from_
         ApiSettings(
             database_url="postgresql+asyncpg://unused@localhost/unused",
             jwt_secret="a-secret-used-only-by-the-test-suite",
+            redis_url="redis://unused:6379/0",
         )
     )
 

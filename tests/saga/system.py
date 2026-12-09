@@ -1,6 +1,7 @@
 """The system under test: the booking service's API and a worker of each service, run together in
-this process against real Postgres, RabbitMQ and Mailpit; a booker who drives it through the API;
-and what each service ends up holding, read straight from its database and from the mail catcher."""
+this process against real Postgres, RabbitMQ, Redis and Mailpit; a booker who drives it through
+the API; and what each service ends up holding, read straight from its database and from the mail
+catcher."""
 
 import asyncio
 from collections import defaultdict
@@ -17,6 +18,7 @@ import aio_pika
 from aio_pika.abc import AbstractConnection
 from aio_pika.exceptions import ChannelNotFoundEntity
 from httpx import ASGITransport, AsyncClient, Response
+from redis.asyncio import Redis
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -74,7 +76,7 @@ PUBLISHERS = (Service.BOOKINGS, Service.PAYMENTS)
 
 @dataclass(frozen=True, slots=True)
 class Infrastructure:
-    """Where the services' databases, the broker and the mail catcher listen."""
+    """Where the services' databases, the broker, the mail catcher and the API's Redis listen."""
 
     database_urls: Mapping[Service, str]
     rabbitmq_host: str
@@ -82,6 +84,7 @@ class Infrastructure:
     smtp_host: str
     smtp_port: int
     mail_api_url: str
+    redis_url: str
 
     @property
     def rabbitmq_url(self) -> str:
@@ -397,8 +400,8 @@ class System:
 
     async def shut_down(self) -> None:
         """Stop every worker as a signal would, kill any still busy after a moment, then empty
-        every database, every queue and the mail catcher for the next test. A worker that failed
-        is reported once the next test has a clean start."""
+        every database, every queue, the mail catcher and the API's rate limits for the next test.
+        A worker that failed is reported once the next test has a clean start."""
         self._stopping.set()
         workers = [worker for workers in self._workers.values() for worker in workers]
         outcomes: list[BaseException | None] = []
@@ -422,6 +425,8 @@ class System:
             await channel.queue_delete(queue)
         await channel.close()
         (await self._mail.delete("/api/v1/messages")).raise_for_status()
+        async with Redis.from_url(self.infrastructure.redis_url) as redis:
+            await redis.flushdb()
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
@@ -474,7 +479,9 @@ async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
     for the next test."""
     app = create_app(
         ApiSettings(
-            database_url=infrastructure.database_urls[Service.BOOKINGS], jwt_secret=JWT_SECRET
+            database_url=infrastructure.database_urls[Service.BOOKINGS],
+            jwt_secret=JWT_SECRET,
+            redis_url=infrastructure.redis_url,
         )
     )
     async with (

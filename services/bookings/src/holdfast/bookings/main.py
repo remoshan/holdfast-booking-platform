@@ -1,5 +1,5 @@
-"""Application factory: builds the FastAPI app, traces its requests and owns the database engine's
-lifetime."""
+"""Application factory: builds the FastAPI app, traces its requests and owns the lifetime of its
+database engine and its rate limiter."""
 
 import asyncio
 from collections.abc import AsyncIterator, MutableMapping
@@ -23,6 +23,7 @@ from holdfast.bookings.api import (
 )
 from holdfast.bookings.api.errors import PROBLEM_HANDLERS, PROBLEM_RESPONSES
 from holdfast.bookings.core.config import ApiSettings
+from holdfast.bookings.core.rate_limits import RateLimiter
 from holdfast.observability.tracing import NoPropagation, configure_tracing
 
 
@@ -39,7 +40,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         engine = create_async_engine(str(settings.database_url))
         app.state.engine = engine
         app.state.sessions = async_sessionmaker(engine)
+        rate_limiter = RateLimiter(str(settings.redis_url), settings.jwt_secret.get_secret_value())
+        app.state.rate_limiter = rate_limiter
         yield
+        await rate_limiter.close()
         await engine.dispose()
         if tracer_provider is not None:
             # Now, while uvicorn shuts down: unless it runs as PID 1, the signal it raises again

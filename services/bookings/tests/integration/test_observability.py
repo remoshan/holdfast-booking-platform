@@ -50,7 +50,11 @@ async def test_the_api_sends_its_last_spans_as_it_shuts_down(
 
     monkeypatch.setattr(main, "configure_tracing", Provider)
     app = main.create_app(
-        ApiSettings(database_url=database_url, jwt_secret="a-secret-for-this-test-alone-0123")
+        ApiSettings(
+            database_url=database_url,
+            jwt_secret="a-secret-for-this-test-alone-0123",
+            redis_url="redis://127.0.0.1:1/0",
+        )
     )
     async with app.router.lifespan_context(app):
         assert flushes == []

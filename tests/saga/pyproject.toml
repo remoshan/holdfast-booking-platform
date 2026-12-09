@@ -13,6 +13,7 @@ dependencies = [
     "holdfast-messaging",
     "holdfast-notifications",
     "holdfast-payments",
+    "redis>=8.2.0",
     "sqlalchemy[asyncio]>=2.1.6",
 ]
 

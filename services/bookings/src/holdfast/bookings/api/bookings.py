@@ -9,7 +9,8 @@ from fastapi import APIRouter, Header, Request, Response, status
 from opentelemetry import trace
 from pydantic import AwareDatetime, Field, model_validator
 
-from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import RequestSchema, ResponseSchema
 from holdfast.bookings.domain.bookings import Booking, BookingStatus, PaymentStatus
@@ -108,12 +109,15 @@ async def book_resource(
     body: BookingRequest,
     actor_id: CurrentUserId,
     session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
     request: Request,
     response: Response,
     idempotency_key: IdempotencyKey = None,
 ) -> BookingResponse:
     """Book the resource for the caller. A booking that costs something is held for 10 minutes
-    and must be paid for within them, or it expires and frees the slot."""
+    and must be paid for within them, or it expires and frees the slot. Too many booking
+    requests by one member are refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_MEMBER, str(actor_id))
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )

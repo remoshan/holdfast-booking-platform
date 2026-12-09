@@ -2,10 +2,11 @@
 
 from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Request, Response, status
 from pydantic import BaseModel, Field, StringConstraints
 
-from holdfast.bookings.api.dependencies import AppSettings, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, AppSettings, DatabaseSession
 from holdfast.bookings.api.schemas import Email, RequestSchema
 from holdfast.bookings.api.users import UserResponse
 from holdfast.bookings.services import auth as service
@@ -47,14 +48,35 @@ class TokenResponse(BaseModel):
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-async def register(body: RegistrationRequest, session: DatabaseSession) -> UserResponse:
+async def register(
+    body: RegistrationRequest,
+    session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
+    request: Request,
+) -> UserResponse:
+    """Create an account. Too many registrations from one client are refused with 429 until
+    the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.REGISTRATION_PER_CLIENT, rate_limits.client_address(request)
+    )
     return UserResponse.model_validate(await service.register(session, body.email, body.password))
 
 
 @router.post("/login")
 async def log_in(
-    body: LoginRequest, session: DatabaseSession, settings: AppSettings, response: Response
+    body: LoginRequest,
+    session: DatabaseSession,
+    settings: AppSettings,
+    rate_limiter: AppRateLimiter,
+    request: Request,
+    response: Response,
 ) -> TokenResponse:
+    """Exchange an email and password for tokens. Too many attempts, for one email address or
+    from one client, are refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.LOGIN_PER_CLIENT, rate_limits.client_address(request)
+    )
+    await rate_limits.stay_within(rate_limiter, rate_limits.LOGIN_PER_EMAIL, body.email)
     tokens = await service.log_in(
         session, body.email, body.password, settings.jwt_secret.get_secret_value()
     )

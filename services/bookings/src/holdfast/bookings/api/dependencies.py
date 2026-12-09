@@ -9,6 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.bookings.core.config import ApiSettings
+from holdfast.bookings.core.rate_limits import RateLimiter
 from holdfast.bookings.core.security import read_access_token
 from holdfast.bookings.domain.errors import AuthenticationError
 
@@ -27,8 +28,14 @@ def _settings(request: Request) -> ApiSettings:
     return settings
 
 
+def _rate_limiter(request: Request) -> RateLimiter:
+    rate_limiter: RateLimiter = request.app.state.rate_limiter
+    return rate_limiter
+
+
 DatabaseSession = Annotated[AsyncSession, Depends(_session)]
 AppSettings = Annotated[ApiSettings, Depends(_settings)]
+AppRateLimiter = Annotated[RateLimiter, Depends(_rate_limiter)]
 
 
 def _current_user_id(

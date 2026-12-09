@@ -107,6 +107,12 @@ services:
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
 
+  # Counts the API's requests against its rate limits. The counts are short-lived, so it keeps
+  # them in memory only. Only the API reaches it, inside Compose.
+  redis:
+    image: redis:8.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
   # Collects the services' traces, in memory; follow one in its web interface on this machine.
   # No service waits for it: a process that cannot reach it drops its spans and carries on.
   jaeger:
@@ -131,12 +137,17 @@ services:
       OTEL_SERVICE_NAME: bookings-api
       # Local development only. Every deployed environment sets its own random secret.
       JWT_SECRET: local-development-secret-never-used-anywhere-else
+      REDIS_URL: redis://redis:6379/0
     # This machine only: seeded accounts share a published password.
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
+      # Started, not healthy: the API starts without Redis. While Redis is away, registering
+      # and logging in are refused with 503, and booking goes on unlimited.
+      redis:
+        condition: service_started
 
   bookings-worker:
     <<: *bookings-image

@@ -1,5 +1,6 @@
 """Fixtures for the suites that run against Postgres: a disposable database migrated to head and
-emptied after every test, signed-in clients, and factories for the entities most tests need."""
+emptied after every test, a Redis for the rate limits, emptied likewise, signed-in clients, and
+factories for the entities most tests need."""
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -16,11 +17,13 @@ from alembic.config import Config
 from argon2 import PasswordHasher, profiles
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
+from redis.asyncio import Redis
 from sqlalchemy import Connection, inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 
-from holdfast.bookings.core import security
+from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.main import create_app
 from holdfast.bookings.repositories.records import Base
@@ -33,6 +36,7 @@ from holdfast.messaging.records import JobRecord, OutboxRecord
 WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
 """What the worker runs: the service's own jobs, and the payments service's outcomes."""
 POSTGRES_IMAGE = "postgres:18-alpine"
+REDIS_IMAGE = "redis:8.4-alpine"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
 PASSWORD = "correct horse battery staple"
@@ -53,12 +57,26 @@ def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(security, "_password_hasher", cheapest)
 
 
+@pytest.fixture(autouse=True)
+def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
+    connection through Docker on a busy machine can take longer, which would fail a test for
+    the machine's sake, so the suite gives Redis a few seconds."""
+    monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
+
+
 @pytest.fixture(scope="session")
 def database_url() -> Iterator[str]:
     with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
         url = postgres.get_connection_url()
         command.upgrade(_alembic_config(url), "head")
         yield url
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    with RedisContainer(REDIS_IMAGE) as redis:
+        yield f"redis://{redis.get_container_host_ip()}:{redis.get_exposed_port(redis.port)}/0"
 
 
 @pytest.fixture
@@ -90,12 +108,17 @@ def _client(app: FastAPI, headers: dict[str, str] | None = None) -> AsyncClient:
 
 
 @pytest.fixture
-async def app(database_url: str) -> AsyncIterator[FastAPI]:
-    app = create_app(ApiSettings(database_url=database_url, jwt_secret=JWT_SECRET))
+async def app(database_url: str, redis_url: str) -> AsyncIterator[FastAPI]:
+    app = create_app(
+        ApiSettings(database_url=database_url, jwt_secret=JWT_SECRET, redis_url=redis_url)
+    )
     async with app.router.lifespan_context(app):
         yield app
         async with app.state.engine.begin() as connection:
             await connection.run_sync(_empty_all_tables)
+    # So that the requests of one test count against no limit in the next.
+    async with Redis.from_url(redis_url) as redis:
+        await redis.flushdb()
 
 
 def _empty_all_tables(connection: Connection) -> None:
@@ -206,8 +229,13 @@ async def anonymous_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 @pytest.fixture
 async def client_without_database() -> AsyncIterator[AsyncClient]:
     # Nothing listens on port 1, so every connection attempt fails.
-    unreachable = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast"
-    app = create_app(ApiSettings(database_url=unreachable, jwt_secret=JWT_SECRET))
+    app = create_app(
+        ApiSettings(
+            database_url="postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast",
+            jwt_secret=JWT_SECRET,
+            redis_url="redis://127.0.0.1:1/0",
+        )
+    )
     async with app.router.lifespan_context(app), _client(app) as client:
         yield client
 

@@ -1,7 +1,7 @@
 """Settings for each process, read from environment variables. Each process gets only what it
 needs, so the worker never holds the key that signs access tokens."""
 
-from pydantic import AmqpDsn, Field, PostgresDsn, SecretStr
+from pydantic import AmqpDsn, Field, PostgresDsn, RedisDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,8 @@ class DatabaseSettings(BaseSettings):
 class ApiSettings(DatabaseSettings):
     jwt_secret: SecretStr = Field(min_length=32)
     """Key that signs access tokens: at least 32 random characters, different per environment."""
+    redis_url: RedisDsn
+    """Where the API counts requests against its rate limits, e.g. redis://host:6379/0."""
 
 
 class WorkerSettings(DatabaseSettings):

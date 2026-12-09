@@ -1,7 +1,7 @@
 """Fixtures for the failure-injection suite: for the whole run, one Postgres holding a database for
-each service, migrated by the service's own migrations, a RabbitMQ broker and a Mailpit mail
-catcher; and for each test, the system itself, started fresh and emptied afterwards, with a booker
-to drive it."""
+each service, migrated by the service's own migrations, a RabbitMQ broker, a Mailpit mail
+catcher and a Redis for the API's rate limits; and for each test, the system itself, started
+fresh and emptied afterwards, with a booker to drive it."""
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator
@@ -15,11 +15,12 @@ from argon2 import PasswordHasher, profiles
 from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
 from faults import ProviderFaults
-from holdfast.bookings.core import security
+from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.domain import bookings
 from holdfast.messaging import inbox, jobs, worker
 from system import Booker, Infrastructure, Service, System, running
@@ -28,6 +29,7 @@ SERVICES_FOLDER = Path(__file__).parents[2] / "services"
 POSTGRES_IMAGE = "postgres:18-alpine"
 RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
 MAILPIT_IMAGE = "axllent/mailpit:v1.33"
+REDIS_IMAGE = "redis:8.4-alpine"
 RABBITMQ_PORT, SMTP_PORT, MAIL_API_PORT = 5672, 1025, 8025
 QUICK = timedelta(seconds=0.05)
 SHORT_HOLD = timedelta(seconds=1)
@@ -47,6 +49,14 @@ def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Argon2's production settings make each sign-up take a noticeable moment, by design."""
     cheapest = PasswordHasher.from_parameters(profiles.CHEAPEST)
     monkeypatch.setattr(security, "_password_hasher", cheapest)
+
+
+@pytest.fixture(autouse=True)
+def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
+    connection through Docker on a busy machine can take longer, which would fail a test for
+    the machine's sake, so the suite gives Redis a few seconds."""
+    monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
 
 
 @pytest.fixture(autouse=True)
@@ -118,8 +128,17 @@ def mailpit() -> Iterator[DockerContainer]:
 
 
 @pytest.fixture(scope="session")
+def redis() -> Iterator[RedisContainer]:
+    with RedisContainer(REDIS_IMAGE) as container:
+        yield container
+
+
+@pytest.fixture(scope="session")
 def infrastructure(
-    database_urls: dict[Service, str], rabbitmq: DockerContainer, mailpit: DockerContainer
+    database_urls: dict[Service, str],
+    rabbitmq: DockerContainer,
+    mailpit: DockerContainer,
+    redis: RedisContainer,
 ) -> Infrastructure:
     mail_host = mailpit.get_container_host_ip()
     return Infrastructure(
@@ -129,6 +148,7 @@ def infrastructure(
         smtp_host=mail_host,
         smtp_port=int(mailpit.get_exposed_port(SMTP_PORT)),
         mail_api_url=f"http://{mail_host}:{mailpit.get_exposed_port(MAIL_API_PORT)}",
+        redis_url=f"redis://{redis.get_container_host_ip()}:{redis.get_exposed_port(redis.port)}/0",
     )
 
 
