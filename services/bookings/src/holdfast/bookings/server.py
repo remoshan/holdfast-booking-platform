@@ -22,6 +22,8 @@ def main() -> None:
         # can start in a copy of an earlier one's, and lines written outside its span would name
         # the earlier request's trace.
         reset_contextvars=True,
+        # Naming the server tells an attacker which flaws to try first, and a client nothing.
+        server_header=False,
     )
 
 

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, Request, Response, status
+from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, Field, StringConstraints
 
 from holdfast.bookings.api import rate_limits
@@ -69,7 +69,6 @@ async def log_in(
     settings: AppSettings,
     rate_limiter: AppRateLimiter,
     request: Request,
-    response: Response,
 ) -> TokenResponse:
     """Exchange an email and password for tokens. Too many attempts, for one email address or
     from one client, are refused with 429 until the seconds in Retry-After have passed."""
@@ -80,19 +79,17 @@ async def log_in(
     tokens = await service.log_in(
         session, body.email, body.password, settings.jwt_secret.get_secret_value()
     )
-    _forbid_caching(response)
     return TokenResponse.from_tokens(tokens)
 
 
 @router.post("/refresh")
 async def refresh(
-    body: RefreshTokenRequest, session: DatabaseSession, settings: AppSettings, response: Response
+    body: RefreshTokenRequest, session: DatabaseSession, settings: AppSettings
 ) -> TokenResponse:
     """Exchange a refresh token for new tokens. Sending a used one again logs that sign-in out."""
     tokens = await service.refresh(
         session, body.refresh_token, settings.jwt_secret.get_secret_value()
     )
-    _forbid_caching(response)
     return TokenResponse.from_tokens(tokens)
 
 
@@ -100,8 +97,3 @@ async def refresh(
 async def log_out(body: RefreshTokenRequest, session: DatabaseSession) -> None:
     """End the sign-in this refresh token belongs to. Issued access tokens expire on their own."""
     await service.log_out(session, body.refresh_token)
-
-
-def _forbid_caching(response: Response) -> None:
-    # RFC 6749 section 5.1: responses that carry tokens must not be stored by any cache.
-    response.headers["Cache-Control"] = "no-store"

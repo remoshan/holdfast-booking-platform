@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
+from holdfast.bookings.api.security_headers import SECURITY_HEADERS
 from holdfast.bookings.domain.errors import (
     AuthenticationError,
     BookingConflictError,
@@ -131,8 +132,13 @@ async def _unexpected_problem(request: Request, error: Exception) -> Response:
     # The traceback goes to the log, from within the request's span, so that its line names the
     # request's trace; the client learns nothing about the internals.
     logger.error("An unexpected error ended the request", exc_info=error)
+    # Starlette sends this response from outside the app's middleware, so it carries the
+    # security headers itself.
     return _problem_response(
-        request, status.HTTP_500_INTERNAL_SERVER_ERROR, "An unexpected error occurred."
+        request,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        "An unexpected error occurred.",
+        headers=SECURITY_HEADERS,
     )
 
 

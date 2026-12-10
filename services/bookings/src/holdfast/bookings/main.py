@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from holdfast.bookings.api import (
     auth,
     bookings,
+    documentation,
     health,
     locations,
     memberships,
@@ -22,6 +23,7 @@ from holdfast.bookings.api import (
     users,
 )
 from holdfast.bookings.api.errors import PROBLEM_HANDLERS, PROBLEM_RESPONSES
+from holdfast.bookings.api.security_headers import SecurityHeaders
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.rate_limits import RateLimiter
 from holdfast.observability.tracing import NoPropagation, configure_tracing
@@ -61,10 +63,16 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         # sends continues. Its spans for each step inside a request, such as resolving
         # dependencies, would only crowd the trace.
         telemetry={"operation_spans": False, "exclude": _is_a_health_check},
+        # FastAPI's own pages are off: the documentation router serves Swagger UI under a content
+        # security policy of its own, and ReDoc would load more code from elsewhere.
+        docs_url=None,
+        redoc_url=None,
     )
+    app.add_middleware(SecurityHeaders)
     app.state.settings = settings
     for router in (
         health.router,
+        documentation.router,
         auth.router,
         users.router,
         organisations.router,
