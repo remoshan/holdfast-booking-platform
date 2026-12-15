@@ -26,7 +26,7 @@ async def run_migrations_online() -> None:
     database_url = context.config.attributes.get("database_url") or str(
         DatabaseSettings().database_url
     )
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(database_url, hide_parameters=True)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(run_migrations)

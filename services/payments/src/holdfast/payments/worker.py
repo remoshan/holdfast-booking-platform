@@ -23,7 +23,7 @@ QUEUE = "payments"
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
     # The provider keeps its books apart from the jobs' transactions, on an engine of its own.
-    provider_engine = create_async_engine(str(settings.database_url))
+    provider_engine = create_async_engine(str(settings.database_url), hide_parameters=True)
     provider = Provider(
         async_sessionmaker(provider_engine),
         delay=timedelta(seconds=settings.provider_delay_seconds),

@@ -125,6 +125,30 @@ async def test_the_worker_carries_on_after_an_error(
     assert calls >= 2
 
 
+async def test_a_failed_statement_leaves_its_values_out_of_the_job_and_its_log_line(
+    database_url: str,
+    sessions: Sessions,
+    stored_jobs: StoredJobs,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A job's last_error, kept as long as the job, and its log line hold the statement but not
+    the values it carried, such as a booker's email."""
+    # In a variable, since the traceback in the log quotes the line that runs the statement.
+    email = "booker@example.com"
+
+    async def fail_with_a_value(session: AsyncSession, *_: Any) -> None:
+        await session.execute(text("INSERT INTO no_such_table VALUES (:email)"), {"email": email})
+
+    await _queue(sessions, "local")
+
+    async with running(_worker(database_url, {"local": fail_with_a_value})):
+        await eventually(lambda: _failed_once(stored_jobs))
+
+    [job] = await stored_jobs()
+    assert "no_such_table" in (job.last_error or "")
+    assert "booker@example.com" not in (job.last_error or "") + caplog.text
+
+
 @pytest.mark.parametrize(
     ("longest_job", "limit_ms"),
     [
@@ -310,6 +334,10 @@ def _worker(
         )
 
     return run
+
+
+async def _failed_once(stored_jobs: StoredJobs) -> bool:
+    return any(job.attempts for job in await stored_jobs())
 
 
 async def _queue(sessions: Sessions, kind: str) -> None:

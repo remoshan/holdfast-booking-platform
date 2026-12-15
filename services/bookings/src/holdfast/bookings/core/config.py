@@ -8,7 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class DatabaseSettings(BaseSettings):
     """What every process needs, migrations included."""
 
-    model_config = SettingsConfigDict(frozen=True)
+    # A value the settings refuse never reaches the error, and so the log: some are secrets.
+    model_config = SettingsConfigDict(frozen=True, hide_input_in_errors=True)
 
     database_url: PostgresDsn
     """SQLAlchemy URL using the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db."""

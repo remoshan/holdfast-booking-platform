@@ -4,6 +4,7 @@ database engine and its rate limiter."""
 import asyncio
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from importlib import metadata
 from typing import Any
 
@@ -22,6 +23,7 @@ from holdfast.bookings.api import (
     resources,
     users,
 )
+from holdfast.bookings.api.body_limit import BodyLimit
 from holdfast.bookings.api.errors import PROBLEM_HANDLERS, PROBLEM_RESPONSES
 from holdfast.bookings.api.security_headers import SecurityHeaders
 from holdfast.bookings.core.config import ApiSettings
@@ -39,7 +41,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        engine = create_async_engine(str(settings.database_url))
+        engine = create_async_engine(
+            str(settings.database_url),
+            # A statement's error never carries the values bound to it, such as password hashes.
+            hide_parameters=True,
+            # While the database is away, stuck or slow, a request fails within seconds as a 503
+            # its client can retry, instead of waiting minutes for a 500.
+            pool_timeout=DATABASE_WAIT.total_seconds(),
+            connect_args={
+                "timeout": DATABASE_WAIT.total_seconds(),
+                # For a server fallen silent: a little longer than it would take to cancel.
+                "command_timeout": (STATEMENT_TIMEOUT + DATABASE_WAIT).total_seconds(),
+                "server_settings": {
+                    "statement_timeout": f"{STATEMENT_TIMEOUT // timedelta(milliseconds=1)}ms"
+                },
+            },
+        )
         app.state.engine = engine
         app.state.sessions = async_sessionmaker(engine)
         rate_limiter = RateLimiter(str(settings.redis_url), settings.jwt_secret.get_secret_value())
@@ -68,6 +85,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
+    app.add_middleware(BodyLimit, max_size=MAX_BODY_SIZE)
+    # Added last, so it is outermost and adds its headers to the body limit's 413s too.
     app.add_middleware(SecurityHeaders)
     app.state.settings = settings
     for router in (
@@ -83,6 +102,16 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     ):
         app.include_router(router)
     return app
+
+
+MAX_BODY_SIZE = 16 * 1024
+"""The largest request body the API reads, in bytes. The largest real one, a location with a week
+of opening hours, is about a kilobyte; without a limit, a client could make the API buffer
+gigabytes before anything checks them."""
+DATABASE_WAIT = timedelta(seconds=5)
+"""How long a request waits to connect to the database, or for one of the pool's connections."""
+STATEMENT_TIMEOUT = timedelta(seconds=10)
+"""How long Postgres lets one of the API's statements run, waiting for locks included."""
 
 
 def _is_a_health_check(scope: MutableMapping[str, Any]) -> bool:

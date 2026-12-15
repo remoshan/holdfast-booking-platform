@@ -82,6 +82,8 @@ async def run_worker(
     limit = idle_in_transaction_limit(longest_job)
     engine = create_async_engine(
         database_url,
+        # A statement's error, and so a job's last_error, never carries the values bound to it.
+        hide_parameters=True,
         connect_args={
             "server_settings": {
                 "idle_in_transaction_session_timeout": f"{int(limit.total_seconds())}s"

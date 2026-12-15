@@ -1,28 +1,43 @@
 """Locations: an organisation's sites, each with a time zone and weekly opening hours."""
 
+import contextlib
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request, Response, status
-from pydantic import Field, StringConstraints
+from pydantic import Field, PlainValidator, StringConstraints
 
 from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
-from holdfast.bookings.api.schemas import Name, RequestSchema, ResponseSchema
+from holdfast.bookings.api.schemas import Name, OneLine, RequestSchema, ResponseSchema
 from holdfast.bookings.domain.locations import LocationDetails, OpeningHours, Weekday
 from holdfast.bookings.services import locations as service
 
 router = APIRouter(prefix="/organisations/{organisation_id}/locations", tags=["locations"])
 
-Address = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+Address = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300), OneLine
+]
+
+
+def _time_zone(name: object) -> ZoneInfo:
+    """An IANA time zone. Unlike pydantic's own type, it never repeats the input in its error, as
+    a problem never does (ADR-0004)."""
+    if isinstance(name, str):
+        with contextlib.suppress(KeyError, ValueError, OSError):
+            return ZoneInfo(name)
+    raise ValueError("Must be an IANA time zone, such as Europe/London.")
+
+
+TimeZone = Annotated[ZoneInfo, PlainValidator(_time_zone, json_schema_input_type=str)]
 
 
 class LocationRequest(RequestSchema):
     name: Name
     address: Address
-    timezone: ZoneInfo = Field(
+    timezone: TimeZone = Field(
         description="IANA time zone, such as Europe/London. Opening hours use its local time."
     )
     opening_hours: dict[Weekday, OpeningHours] = Field(

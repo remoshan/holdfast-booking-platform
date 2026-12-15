@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -120,9 +121,30 @@ async def test_reusing_a_refresh_token_ends_the_whole_sign_in(
 
 
 async def test_unknown_refresh_token_is_rejected(anonymous_client: AsyncClient) -> None:
-    response = await anonymous_client.post("/auth/refresh", json={"refresh_token": "made-up"})
+    response = await anonymous_client.post("/auth/refresh", json={"refresh_token": "A" * 43})
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.parametrize(
+    "refresh_token",
+    ["made-up", "A" * 42 + chr(0), chr(0xD800) * 43],
+    ids=["too short", "NUL", "lone surrogate"],
+)
+async def test_a_refresh_token_no_sign_in_could_have_is_invalid_input(
+    anonymous_client: AsyncClient, refresh_token: str
+) -> None:
+    """Refused for its shape, so that nothing tries to hash a lone surrogate, which cannot be
+    encoded, and fail with a 500."""
+    response = await anonymous_client.post(
+        "/auth/refresh",
+        # json.dumps escapes a lone surrogate, which httpx's own encoding cannot carry.
+        content=json.dumps({"refresh_token": refresh_token}),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert [error["pointer"] for error in response.json()["errors"]] == ["#/refresh_token"]
 
 
 async def test_log_out_ends_the_sign_in(anonymous_client: AsyncClient, user: Json) -> None:

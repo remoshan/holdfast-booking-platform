@@ -1,7 +1,7 @@
 """Bookings: claims on a resource for a period of time."""
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Self
 from uuid import UUID
 
@@ -37,14 +37,26 @@ IdempotencyKey = Annotated[
 ]
 
 
+# Every instant a day or more inside the calendar's ends can be placed in UTC, and in any time
+# zone a location has, none of which is a day away from UTC; nearer the ends, one cannot.
+_EARLIEST = datetime.min.replace(tzinfo=UTC) + timedelta(days=1)
+_LATEST = datetime.max.replace(tzinfo=UTC) - timedelta(days=1)
+
+
 class BookingRequest(RequestSchema):
     start: AwareDatetime
     end: AwareDatetime
 
     @model_validator(mode="after")
-    def check_end_after_start(self) -> Self:
+    def check_period(self) -> Self:
         if self.end <= self.start:
             raise ValueError("end must be later than start.")
+        try:
+            period = self.to_period()
+        except OverflowError:
+            period = None
+        if period is None or period.start < _EARLIEST or period.end > _LATEST:
+            raise ValueError("start and end must fall between the years 1 and 9999.")
         return self
 
     def to_period(self) -> Period:

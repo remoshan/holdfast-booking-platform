@@ -577,3 +577,31 @@ async def _write_booking(
             price=0,
             hold_expires_at=held_until,
         )
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("0001-01-01T00:00:00+05:00", "0001-01-01T01:00:00+05:00"),
+        ("0001-01-01T03:00:00Z", "0001-01-01T04:00:00Z"),
+        ("9999-12-31T22:00:00Z", "9999-12-31T23:00:00Z"),
+    ],
+    ids=[
+        "before year 1 in UTC",
+        "within a day of year 1 in UTC",
+        "after year 9999 on the location's clock",
+    ],
+)
+async def test_a_booking_at_either_end_of_the_calendar_is_invalid_input(
+    client: AsyncClient, organisation: Json, resource: Json, start: str, end: str
+) -> None:
+    """Instants that cannot be placed in UTC, or that some location's clock could not show."""
+    response = await client.post(
+        f"/organisations/{organisation['id']}/resources/{resource['id']}/bookings",
+        json={"start": start, "end": end},
+    )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json()["errors"] == [
+        {"detail": "start and end must fall between the years 1 and 9999.", "pointer": "#"}
+    ]

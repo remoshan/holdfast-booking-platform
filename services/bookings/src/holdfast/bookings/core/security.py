@@ -29,8 +29,13 @@ async def verify_password(password_hash: str | None, password: str) -> bool:
 
     Answering faster for emails that have no account would reveal which emails do.
     """
+    return await asyncio.to_thread(_verify, password_hash, password)
+
+
+def _verify(password_hash: str | None, password: str) -> bool:
+    # In the worker thread, so that making the unused hash, the first time, is too.
     try:
-        await asyncio.to_thread(_password_hasher.verify, password_hash or _unused_hash(), password)
+        _password_hasher.verify(password_hash or _unused_hash(), password)
     except VerificationError:
         return False
     return password_hash is not None

@@ -1,8 +1,10 @@
+import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
+from holdfast.bookings.core import security
 from holdfast.bookings.core.security import (
     hash_password,
     hash_refresh_token,
@@ -59,3 +61,22 @@ async def test_a_password_matches_only_its_own_hash() -> None:
 @pytest.mark.anyio
 async def test_a_missing_hash_never_matches() -> None:
     assert not await verify_password(None, PASSWORD)
+
+
+@pytest.mark.anyio
+async def test_the_hash_for_unknown_emails_is_made_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Argon2 takes long enough to stall every request, so even making the hash that unknown
+    emails are checked against, the first time, happens in the worker thread."""
+    unused_hash = await hash_password("a password that belongs to no account")
+    threads: list[threading.Thread] = []
+
+    def record_thread() -> str:
+        threads.append(threading.current_thread())
+        return unused_hash
+
+    monkeypatch.setattr(security, "_unused_hash", record_thread)
+
+    assert not await verify_password(None, PASSWORD)
+    assert [thread is threading.main_thread() for thread in threads] == [False]

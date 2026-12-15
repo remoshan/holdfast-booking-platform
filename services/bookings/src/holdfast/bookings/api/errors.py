@@ -10,6 +10,8 @@ from fastapi import Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException
 
 from holdfast.bookings.api.security_headers import SECURITY_HEADERS
@@ -55,6 +57,11 @@ _DOMAIN_PROBLEMS: Mapping[type[DomainError], tuple[int, ProblemType | None]] = {
     InvalidBookingError: (status.HTTP_422_UNPROCESSABLE_CONTENT, INVALID_BOOKING),
     IdempotencyKeyReusedError: (status.HTTP_422_UNPROCESSABLE_CONTENT, IDEMPOTENCY_KEY_REUSED),
 }
+
+_UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "53", "57"})
+"""Postgres error classes that say the database could not serve a request, not that the request
+was wrong: connection exceptions, insufficient resources such as too many connections, and
+operator intervention, a statement cancelled at its statement_timeout among them."""
 
 type ProblemHandler = Callable[[Request, Any], Coroutine[Any, Any, Response]]
 
@@ -103,7 +110,7 @@ def _problem_response(
     )
 
 
-async def _http_problem(request: Request, error: HTTPException) -> Response:
+async def http_problem(request: Request, error: HTTPException) -> Response:
     return _problem_response(request, error.status_code, str(error.detail), headers=error.headers)
 
 
@@ -142,6 +149,33 @@ async def _unexpected_problem(request: Request, error: Exception) -> Response:
     )
 
 
+async def _database_problem(request: Request, error: Exception) -> Response:
+    """While the database is away, overloaded or too slow, a request fails as a 503 its client can
+    retry, logged in one line. Any other database error is a bug, and goes on as it is, to the
+    500 handler and the request's span. An OSError here comes from the database's connection:
+    the one other service a request reaches is Redis, whose errors the rate limiter handles."""
+    if not _database_unavailable(error):
+        raise error
+    # With its type, since a timeout's message is empty.
+    logger.warning("The database could not serve the request (%s): %s", type(error).__name__, error)
+    return _problem_response(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "Unavailable for a moment. Try again once the seconds in Retry-After have passed.",
+        headers={"Retry-After": "5"},
+    )
+
+
+def _database_unavailable(error: Exception) -> bool:
+    if isinstance(error, OSError | PoolTimeoutError):
+        return True
+    if isinstance(error, DBAPIError):
+        # SQLAlchemy marks the error of a connection that has gone as invalidating it.
+        sqlstate = getattr(error.orig, "sqlstate", None) or ""
+        return error.connection_invalidated or sqlstate[:2] in _UNAVAILABLE_SQLSTATE_CLASSES
+    return False
+
+
 def _field_error(error: Mapping[str, Any]) -> dict[str, str]:
     """Point at the invalid input: a JSON pointer into the body, or a parameter or header name."""
     source, *path = error["loc"]
@@ -158,11 +192,13 @@ def _escape(part: object) -> str:
 
 
 PROBLEM_HANDLERS: dict[int | type[Exception], ProblemHandler] = {
-    HTTPException: _http_problem,
+    HTTPException: http_problem,
     RequestValidationError: _validation_problem,
     **{
         error_type: _domain_problem(status_code, problem_type)
         for error_type, (status_code, problem_type) in _DOMAIN_PROBLEMS.items()
     },
+    OSError: _database_problem,
+    SQLAlchemyError: _database_problem,
     Exception: _unexpected_problem,
 }

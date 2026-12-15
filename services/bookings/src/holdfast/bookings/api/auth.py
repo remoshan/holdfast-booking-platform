@@ -28,8 +28,12 @@ class LoginRequest(RequestSchema):
     password: Annotated[str, StringConstraints(max_length=128)]
 
 
+# What new_refresh_token makes: 43 URL-safe characters.
+RefreshToken = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
 class RefreshTokenRequest(RequestSchema):
-    refresh_token: str
+    refresh_token: RefreshToken
 
 
 class TokenResponse(BaseModel):
