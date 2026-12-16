@@ -21,6 +21,13 @@ async def add(
     await session.flush()
 
 
+async def family_of(session: AsyncSession, token_hash: str) -> UUID | None:
+    family_id: UUID | None = await session.scalar(
+        select(RefreshTokenRecord.family_id).where(RefreshTokenRecord.token_hash == token_hash)
+    )
+    return family_id
+
+
 async def consume(
     session: AsyncSession, token_hash: str, now: datetime
 ) -> RefreshTokenFamily | None:

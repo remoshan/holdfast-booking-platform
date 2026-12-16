@@ -1,9 +1,11 @@
-"""How often a client may try to register or log in, and a member book, before the API answers
-429 Too Many Requests, with Retry-After saying how many seconds to wait.
+"""How often a client may register or log in, a sign-in refresh its tokens, and a client or a user
+add members or create organisations, locations and resources, or a member book, before the API
+answers 429 Too Many Requests, with Retry-After saying how many seconds to wait.
 
-The limits on registering and logging in guard passwords and the work of hashing them, so they
-fail securely: while Redis cannot count, those requests are refused with 503. The limit on booking
-guards resources against floods, so booking goes on unlimited instead."""
+The limits on registering, logging in and adding members guard passwords, the work of hashing
+them, and which emails have accounts, so they fail securely: while Redis cannot count, those
+requests are refused with 503. The others guard the database and resources against floods, so
+those requests go on unlimited instead."""
 
 import ipaddress
 import math
@@ -26,6 +28,36 @@ BOOKING_PER_MEMBER = RateLimit(
     "booking-member", hits=20, window=timedelta(minutes=1), fails_open=True
 )
 """Stops one member flooding resources with bookings, and so with holds."""
+MEMBER_ADDITION_PER_CLIENT = RateLimit(
+    "member-addition-client", hits=100, window=timedelta(hours=1), fails_open=False
+)
+"""Slows one client checking which emails have accounts by adding them as members, since an email
+without one is refused with 404, however many accounts the client registers to do it."""
+MEMBER_ADDITION_PER_USER = RateLimit(
+    "member-addition-user", hits=50, window=timedelta(hours=1), fails_open=False
+)
+"""The same for one account, however many clients it uses."""
+ORGANISATION_CREATION_PER_CLIENT = RateLimit(
+    "organisation-creation-client", hits=30, window=timedelta(days=1), fails_open=True
+)
+"""Stops one client creating organisations, each a tenant with a slug of its own, by the
+thousand, however many accounts it registers to do it."""
+ORGANISATION_CREATION_PER_USER = RateLimit(
+    "organisation-creation-user", hits=10, window=timedelta(days=1), fails_open=True
+)
+"""The same for one account, however many clients it uses."""
+SETUP_PER_CLIENT = RateLimit("setup-client", hits=1000, window=timedelta(hours=1), fails_open=True)
+"""Stops one client filling the database with locations and resources, which count together,
+however many accounts it registers to do it."""
+SETUP_PER_USER = RateLimit("setup-user", hits=500, window=timedelta(hours=1), fails_open=True)
+"""The same for one account, however many clients it uses. An hour is enough to set up even a
+large site."""
+REFRESH_PER_SIGN_IN = RateLimit(
+    "refresh-sign-in", hits=10, window=timedelta(minutes=1), fails_open=True
+)
+"""Slows one sign-in turning its refresh token over in a loop, each turn a row the sign-in keeps
+while it lasts; a client needs new tokens every 15 minutes, so ten a minute is room to spare. It
+counts per sign-in rather than per client, so that no one else behind an address can use it up."""
 
 UNCOUNTED_RETRY_AFTER = timedelta(seconds=5)
 """How long a request refused because Redis could not count it is asked to wait."""

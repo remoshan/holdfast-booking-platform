@@ -63,6 +63,12 @@ async def refresh(session: AsyncSession, refresh_token: str, secret: str) -> Iss
     raise AuthenticationError("The refresh token is invalid, expired or already used.")
 
 
+async def sign_in_of(session: AsyncSession, refresh_token: str) -> UUID | None:
+    """The sign-in a refresh token belongs to, used or not, or None if it belongs to none."""
+    async with session.begin():
+        return await refresh_tokens.family_of(session, hash_refresh_token(refresh_token))
+
+
 async def log_out(session: AsyncSession, refresh_token: str) -> None:
     async with session.begin():
         await refresh_tokens.revoke_family_of(

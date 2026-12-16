@@ -144,8 +144,8 @@ services:
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
-      # Started, not healthy: the API starts without Redis. While Redis is away, registering
-      # and logging in are refused with 503, and booking goes on unlimited.
+      # Started, not healthy: the API starts without Redis. While Redis is away, registering,
+      # logging in and adding members are refused with 503, and the rest goes on unlimited.
       redis:
         condition: service_started
 

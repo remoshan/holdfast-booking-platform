@@ -88,9 +88,18 @@ async def log_in(
 
 @router.post("/refresh")
 async def refresh(
-    body: RefreshTokenRequest, session: DatabaseSession, settings: AppSettings
+    body: RefreshTokenRequest,
+    session: DatabaseSession,
+    settings: AppSettings,
+    rate_limiter: AppRateLimiter,
 ) -> TokenResponse:
-    """Exchange a refresh token for new tokens. Sending a used one again logs that sign-in out."""
+    """Exchange a refresh token for new tokens. Sending a used one again logs that sign-in out.
+    Too many refreshes of one sign-in are refused with 429 until the seconds in Retry-After have
+    passed."""
+    # A token no sign-in has goes on to be refused, without counting against anyone.
+    sign_in = await service.sign_in_of(session, body.refresh_token)
+    if sign_in is not None:
+        await rate_limits.stay_within(rate_limiter, rate_limits.REFRESH_PER_SIGN_IN, str(sign_in))
     tokens = await service.refresh(
         session, body.refresh_token, settings.jwt_secret.get_secret_value()
     )

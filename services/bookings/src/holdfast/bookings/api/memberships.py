@@ -6,7 +6,8 @@ from uuid import UUID
 from fastapi import APIRouter, Request, Response, status
 from pydantic import Field
 
-from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import Email, RequestSchema, ResponseSchema
 from holdfast.bookings.domain.memberships import Role
@@ -37,9 +38,16 @@ async def add_member(
     body: NewMemberRequest,
     actor_id: CurrentUserId,
     session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
     request: Request,
     response: Response,
 ) -> MemberResponse:
+    """Add an existing account to the organisation. Too many additions from one client, or by one
+    user, are refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.MEMBER_ADDITION_PER_CLIENT, rate_limits.client_address(request)
+    )
+    await rate_limits.stay_within(rate_limiter, rate_limits.MEMBER_ADDITION_PER_USER, str(actor_id))
     member = await service.add_member(session, actor_id, organisation_id, body.email, body.role)
     response.headers["Location"] = str(
         request.url_for("get_member", organisation_id=organisation_id, user_id=member.user_id)

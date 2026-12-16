@@ -1,7 +1,8 @@
 """Rate limits: too many attempts to register or log in from one client, or to log in to one
-account, and too many booking requests by one member, are refused with 429 and Retry-After until
-their window ends; and while Redis cannot count, logging in and registering are refused with 503,
-and booking goes on unlimited."""
+account, too many refreshes of one sign-in, too many member additions, organisations, locations
+and resources from one client or by one user, and too many booking requests by one member, are
+refused with 429 and Retry-After until their window ends; and while Redis cannot count, logging
+in, registering and adding members are refused with 503, and the rest goes on unlimited."""
 
 import asyncio
 import hashlib
@@ -115,6 +116,180 @@ async def test_too_many_booking_requests_by_one_member_are_refused(
     assert by_another_member.status_code == 201
 
 
+async def test_too_many_member_additions_by_one_user_are_refused(
+    client: AsyncClient,
+    organisation: Json,
+    create_user: Callable[..., Awaitable[Json]],
+    add_member: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every addition counts, whether the email has an account or not, so that adding is no
+    quicker a way to find out which ones do; and another admin's additions count apart."""
+    admin = await add_member(organisation["id"], "admin")
+    newcomer = await create_user("bea@example.com")
+    _limit_to_two(monkeypatch, "MEMBER_ADDITION_PER_USER")
+    members = f"/organisations/{organisation['id']}/members"
+
+    responses = [
+        await client.post(members, json={"email": email, "role": "member"})
+        for email in (newcomer["email"], "nobody@example.com", "someone@example.com")
+    ]
+    by_another_admin = await client.post(
+        members, json={"email": "someone@example.com", "role": "member"}, headers=admin["headers"]
+    )
+
+    assert [response.status_code for response in responses] == [201, 404, 429]
+    assert by_another_admin.status_code == 404
+
+
+async def test_too_many_member_additions_from_one_client_are_refused_whoever_adds(
+    client: AsyncClient,
+    organisation: Json,
+    add_member: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """However many accounts one client registers, adding members is no quicker a way to find out
+    which emails have accounts."""
+    admin = await add_member(organisation["id"], "admin")
+    _limit_to_two(monkeypatch, "MEMBER_ADDITION_PER_CLIENT")
+
+    responses = [
+        await client.post(
+            f"/organisations/{organisation['id']}/members",
+            json={"email": "nobody@example.com", "role": "member"},
+            headers=headers,
+        )
+        for headers in (None, admin["headers"], None)
+    ]
+
+    assert [response.status_code for response in responses] == [404, 404, 429]
+
+
+async def test_too_many_organisations_by_one_user_are_refused(
+    client: AsyncClient,
+    create_user: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every attempt counts, and another user's count apart."""
+    other = await create_user("bea@example.com")
+    _limit_to_two(monkeypatch, "ORGANISATION_CREATION_PER_USER")
+
+    responses = [
+        await client.post("/organisations", json=_organisation(slug))
+        for slug in ("acme-one", "acme-one", "acme-two")
+    ]
+    by_another_user = await client.post(
+        "/organisations", json=_organisation("acme-two"), headers=other["headers"]
+    )
+
+    assert [response.status_code for response in responses] == [201, 409, 429]
+    assert by_another_user.status_code == 201
+
+
+async def test_too_many_organisations_from_one_client_are_refused_whoever_creates_them(
+    client: AsyncClient,
+    create_user: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = await create_user("bea@example.com")
+    _limit_to_two(monkeypatch, "ORGANISATION_CREATION_PER_CLIENT")
+
+    responses = [
+        await client.post("/organisations", json=_organisation(slug), headers=headers)
+        for slug, headers in (("acme-one", None), ("acme-two", other["headers"]), ("acme-3", None))
+    ]
+
+    assert [response.status_code for response in responses] == [201, 201, 429]
+
+
+async def test_too_many_locations_and_resources_by_one_user_are_refused(
+    client: AsyncClient,
+    organisation: Json,
+    location: Json,
+    location_request: Json,
+    resource_request: Json,
+    add_member: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Locations and resources count together; a refused one is not made; and another admin's
+    count apart."""
+    admin = await add_member(organisation["id"], "admin")
+    _limit_to_two(monkeypatch, "SETUP_PER_USER")
+    locations = f"/organisations/{organisation['id']}/locations"
+
+    responses = [
+        await client.post(locations, json=location_request),
+        await client.post(f"{locations}/{location['id']}/resources", json=resource_request),
+        await client.post(locations, json=location_request),
+    ]
+    made = (await client.get(locations)).json()["items"]
+    by_another_admin = await client.post(locations, json=location_request, headers=admin["headers"])
+
+    assert [response.status_code for response in responses] == [201, 201, 429]
+    assert len(made) == 2
+    assert by_another_admin.status_code == 201
+
+
+async def test_too_many_locations_and_resources_from_one_client_are_refused_whoever_creates_them(
+    client: AsyncClient,
+    organisation: Json,
+    location: Json,
+    location_request: Json,
+    resource_request: Json,
+    add_member: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin = await add_member(organisation["id"], "admin")
+    _limit_to_two(monkeypatch, "SETUP_PER_CLIENT")
+    locations = f"/organisations/{organisation['id']}/locations"
+
+    responses = [
+        await client.post(locations, json=location_request),
+        await client.post(
+            f"{locations}/{location['id']}/resources",
+            json=resource_request,
+            headers=admin["headers"],
+        ),
+        await client.post(locations, json=location_request),
+    ]
+
+    assert [response.status_code for response in responses] == [201, 201, 429]
+
+
+async def test_too_many_refreshes_of_one_sign_in_are_refused(
+    anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counted per sign-in, so that another sign-in, even the same user's from the same client,
+    refreshes on; and a refused token stays unused, to be exchanged in the next window."""
+    credentials = {"email": user["email"], "password": PASSWORD}
+    other_sign_in = (await anonymous_client.post("/auth/login", json=credentials)).json()
+    _limit_to_two(monkeypatch, "REFRESH_PER_SIGN_IN")
+    refresh_token = user["refresh_token"]
+
+    statuses = []
+    for _ in range(3):
+        response = await anonymous_client.post(
+            "/auth/refresh", json={"refresh_token": refresh_token}
+        )
+        statuses.append(response.status_code)
+        refresh_token = response.json().get("refresh_token", refresh_token)
+    by_another_sign_in = await anonymous_client.post(
+        "/auth/refresh", json={"refresh_token": other_sign_in["refresh_token"]}
+    )
+    monkeypatch.setattr(
+        rate_limits,
+        "REFRESH_PER_SIGN_IN",
+        replace(rate_limits.REFRESH_PER_SIGN_IN, name="test-the-next-window"),
+    )
+    in_the_next_window = await anonymous_client.post(
+        "/auth/refresh", json={"refresh_token": refresh_token}
+    )
+
+    assert statuses == [200, 200, 429]
+    assert by_another_sign_in.status_code == 200
+    assert in_the_next_window.status_code == 200
+
+
 async def test_a_window_starts_at_its_first_hit_and_ends_on_time_however_many_hits_follow(
     app: FastAPI,
 ) -> None:
@@ -151,15 +326,17 @@ async def test_redis_holds_no_email_address_and_no_client_address(
     assert not [key for key in keys for giveaway in giveaways if giveaway in key]
 
 
-async def test_while_redis_cannot_count_logging_in_and_registering_are_refused_and_booking_goes_on(
+async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_and_the_rest_do_not(
     database_url: str,
     user: Json,
     organisation: Json,
     resource: Json,
+    location_request: Json,
     at: Callable[..., str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Password guessing must not speed up while Redis is away, and booking must not stop."""
+    """Neither password guessing nor checking which emails have accounts may speed up while Redis
+    is away, and booking, setting up and staying signed in must not stop."""
     # Nothing listens on port 1, so every connection attempt fails at once.
     app = create_app(
         ApiSettings(
@@ -177,12 +354,37 @@ async def test_while_redis_cannot_count_logging_in_and_registering_are_refused_a
             json={"start": at("09:00"), "end": at("10:00")},
             headers=user["headers"],
         )
+        adding_a_member = await client.post(
+            f"/organisations/{organisation['id']}/members",
+            json={"email": "bea@example.com", "role": "member"},
+            headers=user["headers"],
+        )
+        creating = await client.post(
+            "/organisations",
+            json={"name": "Beta", "slug": "beta", "currency": "EUR"},
+            headers=user["headers"],
+        )
+        setting_up = await client.post(
+            f"/organisations/{organisation['id']}/locations",
+            json=location_request,
+            headers=user["headers"],
+        )
+        refreshing = await client.post(
+            "/auth/refresh", json={"refresh_token": user["refresh_token"]}
+        )
 
-    assert [response.status_code for response in (logging_in, registering)] == [503, 503]
+    refused = (logging_in, registering, adding_a_member)
+    assert [response.status_code for response in refused] == [503, 503, 503]
     assert logging_in.headers["Retry-After"] == "5"
-    assert booking.status_code == 201
+    let_through = (booking, creating, setting_up, refreshing)
+    assert [response.status_code for response in let_through] == [201, 201, 201, 200]
     assert "count a hit on the login-client limit; refusing it" in caplog.text
     assert "count a hit on the booking-member limit; letting it through" in caplog.text
+    assert "count a hit on the member-addition-client limit; refusing it" in caplog.text
+
+
+def _organisation(slug: str) -> Json:
+    return {"name": "Acme", "slug": slug, "currency": "EUR"}
 
 
 def _limit_to_two(monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
