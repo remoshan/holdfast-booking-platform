@@ -2,7 +2,8 @@
 
 Anonymous callers get 401 and outsiders 404, so outsiders learn nothing about the organisation.
 Members whose role is too low get 403, except for other people's bookings, which a plain member
-is told do not exist. A test fails when an endpoint is added without an entry in the matrix.
+is told do not exist; and the organisation's only owner may not leave it. A test fails when an
+endpoint is added without an entry in the matrix.
 """
 
 from collections.abc import Awaitable, Callable
@@ -32,6 +33,8 @@ class Endpoint:
     success: int
     body: str | None = None
     denied: int = status.HTTP_403_FORBIDDEN
+    for_the_only_owner: int | None = None
+    """What the owner, the organisation's only one, gets instead of success, if anything else."""
 
     def __str__(self) -> str:
         return f"{self.method} {self.path}"
@@ -46,6 +49,13 @@ ENDPOINTS = (
     Endpoint("GET", ORGANISATION + "/members/{user_id}", "admin", 200),
     Endpoint("PUT", ORGANISATION + "/members/{user_id}", "owner", 200, body="promotion"),
     Endpoint("DELETE", ORGANISATION + "/members/{user_id}", "admin", 204),
+    Endpoint(
+        "DELETE",
+        ORGANISATION + "/members/me",
+        "member",
+        204,
+        for_the_only_owner=status.HTTP_409_CONFLICT,
+    ),
     Endpoint("POST", ORGANISATION + "/locations", "admin", 201, body="location"),
     Endpoint("GET", ORGANISATION + "/locations", "member", 200),
     Endpoint("GET", ORGANISATION + "/locations/{location_id}", "member", 200),
@@ -94,6 +104,8 @@ def _expected_status(endpoint: Endpoint, caller: str) -> int:
         return status.HTTP_401_UNAUTHORIZED
     if caller == "outsider":
         return status.HTTP_404_NOT_FOUND
+    if caller == "owner" and endpoint.for_the_only_owner is not None:
+        return endpoint.for_the_only_owner
     if ROLE_RANKS[caller] < ROLE_RANKS[endpoint.minimum_role]:
         return endpoint.denied
     return endpoint.success

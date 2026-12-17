@@ -68,6 +68,16 @@ async def list_members(
     )
 
 
+# Before the routes for /{user_id}, which would take "me" for a user id and refuse it.
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+async def leave_organisation(
+    organisation_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
+) -> None:
+    """Leave the organisation, whatever your role. Its last owner cannot: they must make someone
+    else an owner first, or delete the organisation."""
+    await service.leave(session, actor_id, organisation_id)
+
+
 @router.get("/{user_id}")
 async def get_member(
     organisation_id: UUID, user_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
