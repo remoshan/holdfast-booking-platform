@@ -6,10 +6,12 @@ as skewed as real use. Organisations, locations and resources are written throug
 repositories, exactly as the API writes them. The high-volume tables are bulk loaded: users and
 memberships in multi-row inserts, bookings and refresh tokens through COPY, and the reminder jobs
 that the confirmed bookings ahead would have queued in one INSERT ... SELECT. Postgres checks every
-constraint, the exclusion constraint included, and the booking rules hold because every period is
-built with the domain's own code. Run it on an empty database migrated to the latest revision,
-such as a fresh `make up`. `make seed` runs it from the repository root; from this service's
-folder:
+constraint, the exclusion constraint included, and the rules on a booking's period hold because
+every period is built with the domain's own code. The cap on a member's upcoming bookings does not:
+the seed predates it, and its busiest bookers hold more than 30 in a large organisation, so the
+API refuses them another there until enough of theirs have ended. Run it on an empty database
+migrated to the latest revision, such as a fresh `make up`. `make seed` runs it from the
+repository root; from this service's folder:
 
     uv run python scripts/seed.py [--organisations 200] [--history-days 365] [--database-url URL]
 """

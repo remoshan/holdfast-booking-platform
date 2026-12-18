@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum, auto
 from uuid import UUID
 
-from holdfast.bookings.domain.errors import ConflictError, InvalidBookingError
+from holdfast.bookings.domain.errors import ConflictError, InvalidBookingError, TooManyBookingsError
 from holdfast.bookings.domain.locations import Location
 from holdfast.bookings.domain.periods import GRID_MINUTES, Period, is_on_grid
 
@@ -14,6 +14,9 @@ BOOKING_HORIZON_DAYS = 30
 """Bookings can start at most this many days after today, in the location's calendar."""
 HOLD_DURATION = timedelta(minutes=10)
 """How long a booking that costs something holds its slot while the booker pays for it."""
+MAX_UPCOMING_BOOKINGS = 30
+"""How many active bookings that have not ended one member may hold in one organisation: about one
+a day across the booking horizon, so that no one can claim most of its calendar."""
 
 
 class BookingStatus(StrEnum):
@@ -150,6 +153,16 @@ def hold_expiry(price: int, now: datetime) -> datetime | None:
 
 def last_bookable_day(location: Location, now: datetime) -> date:
     return now.astimezone(location.timezone).date() + timedelta(days=BOOKING_HORIZON_DAYS)
+
+
+def check_booking_cap(upcoming: int) -> None:
+    """Raise TooManyBookingsError if a member who already holds `upcoming` active bookings that
+    have not ended, in one organisation, may not book another there."""
+    if upcoming >= MAX_UPCOMING_BOOKINGS:
+        raise TooManyBookingsError(
+            f"You have {upcoming} upcoming bookings here, and anyone may have at most"
+            f" {MAX_UPCOMING_BOOKINGS}. Cancel one, or book again once one has ended."
+        )
 
 
 def check_booking_rules(period: Period, location: Location, now: datetime) -> None:

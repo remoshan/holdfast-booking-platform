@@ -1,12 +1,25 @@
-"""The concurrency suite races many booking requests by one member at the same moment, more than
-the booking rate limit lets through, so here the limit lets every one of them through."""
+"""The concurrency suite sends 50 retries of one booking as one member at the same moment, more
+than the booking rate limit lets through, and books 40 slots as one member, more than the cap on
+upcoming bookings allows, so here neither stops them. Races that must reach the database together
+come from members of their own, whose bookings do not take turns on one member's lock."""
 
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
 
 from holdfast.bookings.api import rate_limits
+from holdfast.bookings.core.security import issue_access_token
+from holdfast.bookings.domain import bookings
+from holdfast.bookings.domain.memberships import Role
+from holdfast.bookings.repositories import memberships, users
+
+type Json = dict[str, Any]
 
 
 @pytest.fixture(autouse=True)
@@ -14,3 +27,26 @@ def unlimited_booking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         rate_limits, "BOOKING_PER_MEMBER", replace(rate_limits.BOOKING_PER_MEMBER, hits=sys.maxsize)
     )
+    monkeypatch.setattr(bookings, "MAX_UPCOMING_BOOKINGS", sys.maxsize)
+
+
+@pytest.fixture
+def members(app: FastAPI, organisation: Json) -> Callable[[int], Awaitable[list[dict[str, str]]]]:
+    """Make plain members of the organisation straight in the database, each with the header that
+    signs them in: as many as a race needs, past the limits on registering and adding members."""
+
+    async def members(count: int) -> list[dict[str, str]]:
+        secret = app.state.settings.jwt_secret.get_secret_value()
+        now = datetime.now(UTC)
+        async with app.state.sessions() as session, session.begin():
+            made = [
+                await users.add(session, f"racer-{uuid4().hex}@example.com", "no password")
+                for _ in range(count)
+            ]
+            for user in made:
+                await memberships.add(session, UUID(organisation["id"]), user, Role.MEMBER)
+        return [
+            {"Authorization": f"Bearer {issue_access_token(user.id, secret, now)}"} for user in made
+        ]
+
+    return members

@@ -24,6 +24,7 @@ from holdfast.bookings.domain.errors import (
     InvalidBookingError,
     NotFoundError,
     PermissionDeniedError,
+    TooManyBookingsError,
 )
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
@@ -43,6 +44,9 @@ class ProblemType:
 VALIDATION_ERROR = ProblemType(f"{_DOCUMENTATION_URL}validation-error", "Invalid request")
 INVALID_BOOKING = ProblemType(f"{_DOCUMENTATION_URL}invalid-booking", "Booking rule broken")
 BOOKING_CONFLICT = ProblemType(f"{_DOCUMENTATION_URL}booking-conflict", "Resource already booked")
+TOO_MANY_BOOKINGS = ProblemType(
+    f"{_DOCUMENTATION_URL}too-many-bookings", "Too many upcoming bookings"
+)
 IDEMPOTENCY_KEY_REUSED = ProblemType(
     f"{_DOCUMENTATION_URL}idempotency-key-reused", "Idempotency key reused"
 )
@@ -54,6 +58,7 @@ _DOMAIN_PROBLEMS: Mapping[type[DomainError], tuple[int, ProblemType | None]] = {
     NotFoundError: (status.HTTP_404_NOT_FOUND, None),
     ConflictError: (status.HTTP_409_CONFLICT, None),
     BookingConflictError: (status.HTTP_409_CONFLICT, BOOKING_CONFLICT),
+    TooManyBookingsError: (status.HTTP_409_CONFLICT, TOO_MANY_BOOKINGS),
     InvalidBookingError: (status.HTTP_422_UNPROCESSABLE_CONTENT, INVALID_BOOKING),
     IdempotencyKeyReusedError: (status.HTTP_422_UNPROCESSABLE_CONTENT, IDEMPOTENCY_KEY_REUSED),
 }

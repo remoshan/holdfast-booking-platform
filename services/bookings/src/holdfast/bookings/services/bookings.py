@@ -9,6 +9,7 @@ from holdfast.bookings.domain.bookings import (
     Booking,
     BookingStatus,
     PaymentStatus,
+    check_booking_cap,
     check_booking_rules,
     hold_expiry,
     price_for,
@@ -42,6 +43,9 @@ async def book_resource(
     """
     async with session.begin():
         await require_membership(session, organisation_id, actor_id)
+        # Held until the booking commits, so that the member's next booking in the organisation
+        # counts this one, and a retry finds the booking that its first attempt made.
+        await bookings.lock_bookings_of(session, organisation_id, actor_id)
         earlier = await _booking_made_earlier(
             session, actor_id, idempotency_key, organisation_id, resource_id, period
         )
@@ -51,6 +55,7 @@ async def book_resource(
         location = await locations.get(session, organisation_id, resource.location_id)
         now = datetime.now(UTC)
         check_booking_rules(period, location, now)
+        check_booking_cap(await bookings.count_upcoming(session, organisation_id, actor_id, now))
         price = price_for(period, resource.hourly_price)
         try:
             booking = await bookings.add(
@@ -64,13 +69,13 @@ async def book_resource(
                 idempotency_key,
             )
         except BookingConflictError:
-            # The clash may be with a concurrent request that sent the same key and won.
-            earlier = await _booking_made_earlier(
+            # Retries in this organisation take turns on the member's lock, so the lookup above
+            # found their booking. The same key sent at the same moment for another organisation
+            # can still win the key's unique index: that is a reused key, not a taken slot.
+            await _booking_made_earlier(
                 session, actor_id, idempotency_key, organisation_id, resource_id, period
             )
-            if earlier is None:
-                raise
-            return earlier
+            raise
         if booking.status is BookingStatus.HELD:
             await jobs.schedule_hold_expiry(session, booking)
         else:

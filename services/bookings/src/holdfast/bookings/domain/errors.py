@@ -32,5 +32,9 @@ class BookingConflictError(ConflictError):
     """The requested period overlaps an active booking of the same resource."""
 
 
+class TooManyBookingsError(ConflictError):
+    """The member already holds as many upcoming bookings in the organisation as anyone may."""
+
+
 class IdempotencyKeyReusedError(DomainError):
     """An idempotency key that already made a booking came with a different booking request."""

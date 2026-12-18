@@ -9,11 +9,16 @@ from holdfast.bookings.domain.bookings import (
     Booking,
     BookingStatus,
     PaymentStatus,
+    check_booking_cap,
     check_booking_rules,
     hold_expiry,
     price_for,
 )
-from holdfast.bookings.domain.errors import ConflictError, InvalidBookingError
+from holdfast.bookings.domain.errors import (
+    ConflictError,
+    InvalidBookingError,
+    TooManyBookingsError,
+)
 from holdfast.bookings.domain.locations import Location
 from holdfast.bookings.domain.periods import Period
 
@@ -368,3 +373,11 @@ def test_cancelling_an_expired_booking_changes_nothing(local_period: LocalPeriod
     expired = _booking(local_period(TUESDAY, "09:00", "10:00"), BookingStatus.EXPIRED)
 
     assert expired.cancel(NOW) == expired
+
+
+def test_a_member_may_hold_thirty_upcoming_bookings_in_an_organisation() -> None:
+    """The cap, written out, so that raising it fails the test."""
+    check_booking_cap(29)
+
+    with pytest.raises(TooManyBookingsError):
+        check_booking_cap(30)
