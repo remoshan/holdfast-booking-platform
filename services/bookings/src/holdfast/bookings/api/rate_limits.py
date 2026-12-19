@@ -9,6 +9,7 @@ while Redis cannot count, those requests are refused with 503. The others guard 
 and resources against floods, so those requests go on unlimited instead."""
 
 import ipaddress
+import logging
 import math
 from datetime import timedelta
 
@@ -68,6 +69,8 @@ counts per sign-in rather than per client, so that no one else behind an address
 UNCOUNTED_RETRY_AFTER = timedelta(seconds=5)
 """How long a request refused because Redis could not count it is asked to wait."""
 
+logger = logging.getLogger(__name__)
+
 
 async def stay_within(rate_limiter: RateLimiter, limit: RateLimit, key: str) -> None:
     """Count a request against the limit, and refuse it with 429 if its key is over the limit, or
@@ -81,6 +84,8 @@ async def stay_within(rate_limiter: RateLimiter, limit: RateLimit, key: str) -> 
             headers={"Retry-After": _seconds(UNCOUNTED_RETRY_AFTER)},
         ) from error
     if wait is not None:
+        # The limit's name, not the key, which may be an email address.
+        logger.warning("A request over the %s limit was refused", limit.name)
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many requests. Try again once the seconds in Retry-After have passed.",

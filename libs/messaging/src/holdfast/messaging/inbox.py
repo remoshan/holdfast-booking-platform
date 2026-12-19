@@ -11,6 +11,7 @@ import asyncio
 import logging
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from aio_pika.abc import (
     AbstractChannel,
@@ -66,22 +67,22 @@ async def receive(session: AsyncSession, body: bytes, now: datetime) -> None:
 
 async def bury(
     session: AsyncSession, body: bytes, error: UnreadableMessageError, now: datetime
-) -> None:
+) -> UUID:
     """Keep an unreadable delivery as a dead job, with its body and why it could not be read, so
-    it is neither lost nor retried for ever. Requeuing the job reads the body again, in the trace
-    in hand when it was buried."""
-    session.add(
-        JobRecord(
-            kind=UNREADABLE,
-            payload={"body": _storable_text(body.decode(errors="replace"))},
-            status=JobStatus.DEAD,
-            attempts=1,
-            run_at=now,
-            last_error=_storable_text(f"{type(error).__name__}: {error}"),
-            trace_context=tracing.current(),
-        )
+    it is neither lost nor retried for ever, and return the job's id. Requeuing the job reads the
+    body again, in the trace in hand when it was buried."""
+    job = JobRecord(
+        kind=UNREADABLE,
+        payload={"body": _storable_text(body.decode(errors="replace"))},
+        status=JobStatus.DEAD,
+        attempts=1,
+        run_at=now,
+        last_error=_storable_text(f"{type(error).__name__}: {error}"),
+        trace_context=tracing.current(),
     )
+    session.add(job)
     await session.flush()
+    return job.id
 
 
 async def receive_again(session: AsyncSession, payload: jobs.Payload, now: datetime) -> None:
@@ -173,7 +174,8 @@ async def _store(
 
     Each attempt is a span in the trace the delivery's headers carry, which the job it queues
     continues. The span ends after the attempt's transaction does, so an attempt whose commit
-    fails is an error too, and so is a delivery buried as unreadable."""
+    fails is an error too, and so is a delivery buried as unreadable, which is logged at ERROR
+    once its job is stored."""
     trace_headers = {
         key: value for key, value in delivery.headers.items() if isinstance(value, str)
     }
@@ -181,6 +183,7 @@ async def _store(
     if delivery.message_id is not None:
         attributes["messaging.message.id"] = delivery.message_id
     while True:
+        buried: UUID | None = None
         # The relay routes each message by its type.
         with tracing.span(
             f"receive {delivery.routing_key}", trace_headers, SpanKind.CONSUMER, attributes
@@ -193,13 +196,23 @@ async def _store(
                     except UnreadableMessageError as error:
                         span.record_exception(error)
                         span.set_status(StatusCode.ERROR, type(error).__name__)
-                        await bury(session, delivery.body, error, now)
+                        buried = await bury(session, delivery.body, error, now)
             except Exception as error:
                 span.record_exception(error)
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 # Within the span, so that the line names the trace of the delivery.
                 logger.exception("A delivery could not be stored; trying again shortly")
             else:
+                if buried is not None:
+                    # Neither the body nor the error, which quotes it: a forged delivery can
+                    # hold anything. The job keeps both.
+                    logger.error(
+                        "An unreadable delivery (routing key %s, message id %s) was kept as dead "
+                        "job %s",
+                        delivery.routing_key,
+                        delivery.message_id,
+                        buried,
+                    )
                 return True
         try:
             async with asyncio.timeout(STORE_RETRY_INTERVAL.total_seconds()):

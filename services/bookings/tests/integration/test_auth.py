@@ -361,7 +361,11 @@ async def test_a_token_minted_while_its_sign_in_was_being_ended_is_refused(
 
 
 async def test_a_login_checked_against_a_password_changed_meanwhile_fails(
-    app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI,
+    anonymous_client: AsyncClient,
+    user: Json,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Checking takes a while, outside any transaction, and the password may change meanwhile:
     then the login fails, rather than start a sign-in that the change did not end."""
@@ -379,10 +383,18 @@ async def test_a_login_checked_against_a_password_changed_meanwhile_fails(
     )
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert (
+        f"Login failed for user {user['id']}: the password hash changed as it was checked"
+        in caplog.messages
+    )
 
 
 async def test_a_change_checked_against_a_password_changed_meanwhile_fails(
-    app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI,
+    anonymous_client: AsyncClient,
+    user: Json,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The change that committed first stands, rather than be overwritten by one that checked the
     password it replaced."""
@@ -405,3 +417,7 @@ async def test_a_change_checked_against_a_password_changed_meanwhile_fails(
 
     assert response.status_code == status.HTTP_403_FORBIDDEN
     assert stored == "the first change's hash"
+    assert (
+        f"Password change refused for user {user['id']}: the password hash changed as it was "
+        "checked" in caplog.messages
+    )

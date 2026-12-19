@@ -24,6 +24,7 @@ from holdfast.bookings.api import (
     users,
 )
 from holdfast.bookings.api.body_limit import BodyLimit
+from holdfast.bookings.api.client_in_logs import ClientInLogs
 from holdfast.bookings.api.errors import PROBLEM_HANDLERS, PROBLEM_RESPONSES
 from holdfast.bookings.api.security_headers import SecurityHeaders
 from holdfast.bookings.core.config import ApiSettings
@@ -86,8 +87,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         redoc_url=None,
     )
     app.add_middleware(BodyLimit, max_size=MAX_BODY_SIZE)
-    # Added last, so it is outermost and adds its headers to the body limit's 413s too.
+    # Outside the body limit, so that it adds its headers to the body limit's 413s too.
     app.add_middleware(SecurityHeaders)
+    # Added last, so it is outermost and every line of every request names its client.
+    app.add_middleware(ClientInLogs)
     app.state.settings = settings
     for router in (
         health.router,

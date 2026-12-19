@@ -1,6 +1,7 @@
 """How a service process logs: one JSON object per line on standard output, each naming the trace
 and span it was written in, so that the lines of a request's work, in every service, can be found
-by its trace id, and the trace itself in Jaeger.
+by its trace id, and the trace itself in Jaeger; and, in the API, the client whose request it was
+written for.
 
 The process names itself with the standard OTEL_SERVICE_NAME variable, as its spans do."""
 
@@ -8,17 +9,23 @@ import json
 import logging
 import logging.config
 import os
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
 from opentelemetry import trace
 
 SERVICE = "OTEL_SERVICE_NAME"
+CLIENT: ContextVar[str] = ContextVar("client")
+"""The address of the client whose request is being served, which every line written meanwhile
+names. The API sets it as each request starts; uvicorn runs each request in a context of its own,
+so the value ends with its request."""
 
 
 class JsonFormatter(logging.Formatter):
     """A record as one line of JSON: when, how severe, which logger, the message, the service, the
-    trace and span it was written in, if any, and the traceback of its exception, if any."""
+    client whose request it was written for, the trace and span it was written in, and the
+    traceback of its exception, each of the last three if any."""
 
     def __init__(self, service: str | None = None) -> None:
         super().__init__()
@@ -33,6 +40,9 @@ class JsonFormatter(logging.Formatter):
         }
         if self._service:
             line["service"] = self._service
+        client = CLIENT.get(None)
+        if client is not None:
+            line["client"] = client
         # Formatted where it was logged, so the span in hand is the one the record was written in.
         span = trace.get_current_span().get_span_context()
         if span.is_valid:

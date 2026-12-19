@@ -36,8 +36,10 @@ async def test_too_many_logins_for_one_email_are_refused_until_the_window_ends(
     anonymous_client: AsyncClient,
     create_user: Callable[..., Awaitable[Json]],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The right password is refused as well, so that a refusal tells a guesser nothing."""
+    """The right password is refused as well, so that a refusal tells a guesser nothing. The
+    refusal is logged by the limit's name, not by the email address it counts."""
     await create_user("ada@example.com")
     _limit_to_two(monkeypatch, "LOGIN_PER_EMAIL")
 
@@ -51,6 +53,8 @@ async def test_too_many_logins_for_one_email_are_refused_until_the_window_ends(
     assert refused.headers["Content-Type"] == "application/problem+json"
     assert refused.json()["type"] == "about:blank"
     assert another_email.status_code == 401
+    assert "A request over the test-LOGIN_PER_EMAIL limit was refused" in caplog.messages
+    assert "ada@example.com" not in caplog.text
 
 
 async def test_too_many_logins_from_one_client_are_refused_whatever_the_email(

@@ -7,7 +7,7 @@ from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from holdfast.bookings.domain.users import RefreshTokenFamily
+from holdfast.bookings.domain.users import RefreshTokenFamily, StoredRefreshToken
 from holdfast.bookings.repositories.records import RefreshTokenRecord
 
 
@@ -104,15 +104,27 @@ async def revoke_all_of(session: AsyncSession, user_id: UUID, now: datetime) -> 
     )
 
 
-async def revoke_family_of(session: AsyncSession, token_hash: str, now: datetime) -> None:
-    """Revoke every token in the given token's family. Unknown tokens change nothing."""
-    family_id = (
-        select(RefreshTokenRecord.family_id)
-        .where(RefreshTokenRecord.token_hash == token_hash)
-        .scalar_subquery()
-    )
+async def revoke_family_of(
+    session: AsyncSession, token_hash: str, now: datetime
+) -> StoredRefreshToken | None:
+    """Revoke every token in the given token's family, and return the token, or None if it is
+    unknown, which changes nothing."""
+    token = (
+        await session.execute(
+            select(
+                RefreshTokenRecord.family_id,
+                RefreshTokenRecord.user_id,
+                RefreshTokenRecord.used_at.is_not(None).label("used"),
+            ).where(RefreshTokenRecord.token_hash == token_hash)
+        )
+    ).one_or_none()
+    if token is None:
+        return None
     await session.execute(
         update(RefreshTokenRecord)
-        .where(RefreshTokenRecord.family_id == family_id, RefreshTokenRecord.revoked_at.is_(None))
+        .where(
+            RefreshTokenRecord.family_id == token.family_id, RefreshTokenRecord.revoked_at.is_(None)
+        )
         .values(revoked_at=now)
     )
+    return StoredRefreshToken(token.family_id, token.user_id, token.used)

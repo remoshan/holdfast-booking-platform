@@ -20,3 +20,13 @@ class RefreshTokenFamily:
     user_id: UUID
     ends_at: datetime
     """When the sign-in ends, however often it is refreshed: its tokens all expire then."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredRefreshToken:
+    """A refresh token as stored: the sign-in it belongs to, whose that is, and whether the token
+    has been exchanged."""
+
+    family_id: UUID
+    user_id: UUID
+    used: bool

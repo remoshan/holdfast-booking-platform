@@ -1,6 +1,7 @@
 """How a service process logs: a line of JSON on standard output for each record, naming the trace
-and span it was written in."""
+and span it was written in, and the client whose request it was written for."""
 
+import contextvars
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ from types import TracebackType
 from opentelemetry import trace
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
-from holdfast.observability.logs import SERVICE, JsonFormatter
+from holdfast.observability.logs import CLIENT, SERVICE, JsonFormatter
 
 IN_A_SPAN = SpanContext(
     trace_id=0x0AF7651916CD43DD8448EB211C80319C,
@@ -44,6 +45,16 @@ def test_a_line_written_outside_any_trace_names_none() -> None:
     line = JsonFormatter().format(_record("The worker is running"))
 
     assert set(json.loads(line)) == {"time", "level", "logger", "message"}
+
+
+def test_a_line_written_while_a_request_is_served_names_its_client() -> None:
+    def written_for_a_request() -> str:
+        CLIENT.set("203.0.113.7")
+        return JsonFormatter().format(_record("Login failed"))
+
+    line = contextvars.copy_context().run(written_for_a_request)
+
+    assert json.loads(line)["client"] == "203.0.113.7"
 
 
 def test_an_exception_is_written_with_its_traceback_on_the_same_line() -> None:

@@ -5,6 +5,7 @@ consumer whose queue is deleted declares it again, and an unreadable delivery is
 that can be read again after a fix."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -196,13 +197,19 @@ async def test_an_envelope_too_deep_to_store_is_buried_and_the_next_message_is_r
 
 
 async def test_an_unreadable_delivery_is_kept_as_a_dead_job_and_not_delivered_again(
-    database_url: str, rabbitmq_url: str, queue: str, stored_jobs: StoredJobs
+    database_url: str,
+    rabbitmq_url: str,
+    queue: str,
+    stored_jobs: StoredJobs,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """It is logged at ERROR, so that alerting sees it, though without its body, which a forged
+    delivery could fill with anything."""
     handled: list[Payload] = []
     await _bind(rabbitmq_url, queue)
 
     async with running(_consumer(database_url, rabbitmq_url, queue, handled)):
-        await _deliver(rabbitmq_url, b"not an envelope")
+        await _deliver(rabbitmq_url, b"not an envelope", message_id="message-1")
         await eventually(lambda: _has_jobs(stored_jobs))
 
     [buried] = await stored_jobs()
@@ -214,6 +221,13 @@ async def test_an_unreadable_delivery_is_kept_as_a_dead_job_and_not_delivered_ag
     assert (buried.last_error or "").startswith("UnreadableMessageError: ")
     assert handled == []
     assert await _no_messages_left(rabbitmq_url, queue)
+    assert [
+        record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
+    ] == [
+        "An unreadable delivery (routing key test.ping, message id message-1) was kept as dead "
+        f"job {buried.id}"
+    ]
+    assert "not an envelope" not in caplog.text
 
 
 async def test_a_buried_delivery_that_can_be_read_after_a_fix_is_received_once_requeued(
@@ -289,10 +303,10 @@ async def _bind(rabbitmq_url: str, queue: str) -> None:
         await declare_queue(await connection.channel(), queue, ["test.ping"])
 
 
-async def _deliver(rabbitmq_url: str, body: bytes) -> None:
+async def _deliver(rabbitmq_url: str, body: bytes, message_id: str | None = None) -> None:
     async with await aio_pika.connect(rabbitmq_url) as connection:
         exchange = await declare_exchange(await connection.channel())
-        await exchange.publish(Message(body), routing_key="test.ping")
+        await exchange.publish(Message(body, message_id=message_id), routing_key="test.ping")
 
 
 async def _no_messages_left(rabbitmq_url: str, queue: str) -> bool:

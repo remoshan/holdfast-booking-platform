@@ -1,6 +1,12 @@
 """Use cases for accounts: registering, logging in, refreshing tokens, logging out, changing the
-password and logging out everywhere."""
+password and logging out everywhere.
 
+They log the security events among them: each registration, login, failed or not, logout, used
+refresh token sent again, password change, refused or not, and logging out everywhere. The lines
+name users and sign-ins by id, never an email address or a password, and the API adds the
+client of the request to each."""
+
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid7
@@ -18,8 +24,14 @@ from holdfast.bookings.core.security import (
     verify_password,
 )
 from holdfast.bookings.domain.errors import AuthenticationError, PermissionDeniedError
-from holdfast.bookings.domain.users import User
+from holdfast.bookings.domain.users import StoredRefreshToken, User
 from holdfast.bookings.repositories import refresh_tokens, users
+
+LOGIN_FAILED = "The email or password is incorrect."
+"""What every failed login answers, whatever failed, so that none tells whether an account has
+the email."""
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +44,9 @@ class IssuedTokens:
 async def register(session: AsyncSession, email: str, password: str) -> User:
     password_hash = await hash_password(password)
     async with session.begin():
-        return await users.add(session, email, password_hash)
+        user = await users.add(session, email, password_hash)
+    logger.info("User %s registered", user.id)
+    return user
 
 
 async def log_in(session: AsyncSession, email: str, password: str, secret: str) -> IssuedTokens:
@@ -40,19 +54,32 @@ async def log_in(session: AsyncSession, email: str, password: str, secret: str) 
         credentials = await users.find_credentials(session, email)
     # Hashing takes a noticeable fraction of a second, so it runs without holding a connection.
     password_hash = credentials[1] if credentials else None
-    if not await verify_password(password_hash, password) or credentials is None:
-        raise AuthenticationError("The email or password is incorrect.")
+    verified = await verify_password(password_hash, password)
+    if credentials is None:
+        logger.warning("Login failed: no account has the email given")
+        raise AuthenticationError(LOGIN_FAILED)
     user, password_hash = credentials
+    if not verified:
+        logger.warning("Login failed for user %s: wrong password", user.id)
+        raise AuthenticationError(LOGIN_FAILED)
     upgraded_hash = await hash_password(password) if password_needs_rehash(password_hash) else None
     async with session.begin():
         # The password may have changed while it was checked: then this login fails. A change
         # that comes later waits for this lock, then ends the sign-in this login starts.
         if await users.lock_password_hash(session, user.id) != password_hash:
-            raise AuthenticationError("The email or password is incorrect.")
+            logger.warning(
+                "Login failed for user %s: the password hash changed as it was checked", user.id
+            )
+            raise AuthenticationError(LOGIN_FAILED)
         if upgraded_hash is not None:
             await users.update_password_hash(session, user.id, upgraded_hash)
         now = datetime.now(UTC)
-        return await _issue_tokens(session, user.id, uuid7(), secret, now, now + SIGN_IN_LIFETIME)
+        sign_in_id = uuid7()
+        tokens = await _issue_tokens(
+            session, user.id, sign_in_id, secret, now, now + SIGN_IN_LIFETIME
+        )
+    logger.info("User %s logged in, starting sign-in %s", user.id, sign_in_id)
+    return tokens
 
 
 async def refresh(session: AsyncSession, refresh_token: str, secret: str) -> IssuedTokens:
@@ -68,7 +95,11 @@ async def refresh(session: AsyncSession, refresh_token: str, secret: str) -> Iss
             )
         # A spent token sent again means it was copied: end every token of that sign-in. The
         # revocation must commit, so the error is raised only after the transaction.
-        await refresh_tokens.revoke_family_of(session, token_hash, now)
+        refused = await refresh_tokens.revoke_family_of(session, token_hash, now)
+    # Only a token already exchanged shows a copy. The one a client holds when its sign-in
+    # expires or is ended never was, and is refused without a line.
+    if refused is not None and refused.used:
+        _log_reuse(refused)
     raise AuthenticationError("The refresh token is invalid, expired or already used.")
 
 
@@ -80,9 +111,17 @@ async def sign_in_of(session: AsyncSession, refresh_token: str) -> UUID | None:
 
 async def log_out(session: AsyncSession, refresh_token: str) -> None:
     async with session.begin():
-        await refresh_tokens.revoke_family_of(
+        token = await refresh_tokens.revoke_family_of(
             session, hash_refresh_token(refresh_token), datetime.now(UTC)
         )
+    if token is None:
+        return
+    if token.used:
+        # A client holds only the latest token of its sign-in, so an earlier one is a copy, or
+        # raced a refresh of the client's own. The sign-in ends all the same.
+        _log_reuse(token)
+    else:
+        logger.info("User %s logged out of sign-in %s", token.user_id, token.family_id)
 
 
 async def change_password(
@@ -94,19 +133,26 @@ async def change_password(
         password_hash = await users.password_hash_of(session, user_id)
     # Hashing takes a noticeable fraction of a second, so it runs without holding a connection.
     if not await verify_password(password_hash, current_password):
+        logger.warning("Password change refused for user %s: wrong current password", user_id)
         raise PermissionDeniedError("The current password is wrong.")
     new_hash = await hash_password(new_password)
     async with session.begin():
         # Another change may have committed while this one checked the password.
         if await users.lock_password_hash(session, user_id) != password_hash:
+            logger.warning(
+                "Password change refused for user %s: the password hash changed as it was checked",
+                user_id,
+            )
             raise PermissionDeniedError("The current password is wrong.")
         await users.update_password_hash(session, user_id, new_hash)
         await refresh_tokens.revoke_all_of(session, user_id, datetime.now(UTC))
+    logger.info("User %s changed their password, ending every sign-in of theirs", user_id)
 
 
 async def log_out_everywhere(session: AsyncSession, user_id: UUID) -> None:
     async with session.begin():
         await refresh_tokens.revoke_all_of(session, user_id, datetime.now(UTC))
+    logger.info("User %s logged out everywhere", user_id)
 
 
 async def purge_ended_sign_ins(session: AsyncSession) -> None:
@@ -132,4 +178,12 @@ async def _issue_tokens(
         access_token=issue_access_token(user_id, secret, now),
         refresh_token=refresh_token,
         access_token_lifetime=ACCESS_TOKEN_LIFETIME,
+    )
+
+
+def _log_reuse(token: StoredRefreshToken) -> None:
+    logger.warning(
+        "A used refresh token was sent again: sign-in %s of user %s is ended",
+        token.family_id,
+        token.user_id,
     )
