@@ -1,11 +1,12 @@
-"""How often a client may register or log in, a sign-in refresh its tokens, and a client or a user
-add members or create organisations, locations and resources, or a member book, before the API
-answers 429 Too Many Requests, with Retry-After saying how many seconds to wait.
+"""How often a client may register or log in, a user change their password, a sign-in refresh its
+tokens, a client or a user add members or create organisations, locations and resources, or a
+member book, before the API answers 429 Too Many Requests, with Retry-After saying how many
+seconds to wait.
 
-The limits on registering, logging in and adding members guard passwords, the work of hashing
-them, and which emails have accounts, so they fail securely: while Redis cannot count, those
-requests are refused with 503. The others guard the database and resources against floods, so
-those requests go on unlimited instead."""
+The limits on registering, logging in, changing the password and adding members guard
+passwords, the work of hashing them, and which emails have accounts, so they fail securely:
+while Redis cannot count, those requests are refused with 503. The others guard the database
+and resources against floods, so those requests go on unlimited instead."""
 
 import ipaddress
 import math
@@ -28,6 +29,11 @@ BOOKING_PER_MEMBER = RateLimit(
     "booking-member", hits=20, window=timedelta(minutes=1), fails_open=True
 )
 """Stops one member flooding resources with bookings, and so with holds."""
+PASSWORD_CHANGE_PER_USER = RateLimit(
+    "password-change-user", hits=10, window=timedelta(minutes=15), fails_open=False
+)
+"""Slows guessing an account's current password with an access token taken from it, which a
+change would need to lock its owner out."""
 MEMBER_ADDITION_PER_CLIENT = RateLimit(
     "member-addition-client", hits=100, window=timedelta(hours=1), fails_open=False
 )

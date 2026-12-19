@@ -1,21 +1,26 @@
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI, status
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
-from holdfast.bookings.core.security import hash_refresh_token
+from holdfast.bookings.core.security import SIGN_IN_LIFETIME, hash_refresh_token, verify_password
+from holdfast.bookings.repositories import users
 from holdfast.bookings.repositories.records import RefreshTokenRecord
 from holdfast.bookings.services import auth
 
 pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
+type Factory = Callable[..., Awaitable[Json]]
 
 PASSWORD = "correct horse battery staple"
+NEW_PASSWORD = "a brand new passphrase"
 
 
 async def test_register(anonymous_client: AsyncClient) -> None:
@@ -212,3 +217,191 @@ async def _expire_refresh_tokens(app: FastAPI, *tokens: str) -> None:
 async def _stored_token_hashes(app: FastAPI) -> set[str]:
     async with app.state.sessions() as session:
         return set(await session.scalars(select(RefreshTokenRecord.token_hash)))
+
+
+async def test_changing_the_password_ends_every_sign_in(
+    anonymous_client: AsyncClient, user: Json
+) -> None:
+    """Whoever else knew the old password is signed out too. Access tokens already issued last
+    out their 15 minutes (ADR-0008)."""
+    credentials = {"email": user["email"], "password": PASSWORD}
+    other_sign_in = (await anonymous_client.post("/auth/login", json=credentials)).json()
+
+    changed = await anonymous_client.post(
+        "/auth/password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=user["headers"],
+    )
+    refreshed = [
+        await anonymous_client.post("/auth/refresh", json={"refresh_token": token})
+        for token in (user["refresh_token"], other_sign_in["refresh_token"])
+    ]
+    with_the_old = await anonymous_client.post("/auth/login", json=credentials)
+    with_the_new = await anonymous_client.post(
+        "/auth/login", json=credentials | {"password": NEW_PASSWORD}
+    )
+    still_signed_in = await anonymous_client.get("/users/me", headers=user["headers"])
+
+    assert changed.status_code == status.HTTP_204_NO_CONTENT
+    assert [response.status_code for response in refreshed] == [401, 401]
+    assert (with_the_old.status_code, with_the_new.status_code) == (401, 200)
+    assert still_signed_in.status_code == status.HTTP_200_OK
+
+
+async def test_a_wrong_current_password_changes_nothing(
+    anonymous_client: AsyncClient, user: Json
+) -> None:
+    refused = await anonymous_client.post(
+        "/auth/password",
+        json={"current_password": "not the password at all", "new_password": NEW_PASSWORD},
+        headers=user["headers"],
+    )
+    refreshed = await anonymous_client.post(
+        "/auth/refresh", json={"refresh_token": user["refresh_token"]}
+    )
+    logged_in = await anonymous_client.post(
+        "/auth/login", json={"email": user["email"], "password": PASSWORD}
+    )
+
+    assert refused.status_code == status.HTTP_403_FORBIDDEN
+    assert (refreshed.status_code, logged_in.status_code) == (200, 200)
+
+
+async def test_a_new_password_must_meet_the_policy(
+    anonymous_client: AsyncClient, user: Json
+) -> None:
+    response = await anonymous_client.post(
+        "/auth/password",
+        json={"current_password": PASSWORD, "new_password": "too short"},
+        headers=user["headers"],
+    )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert [error["pointer"] for error in response.json()["errors"]] == ["#/new_password"]
+
+
+async def test_logging_out_everywhere_ends_every_sign_in_but_no_one_elses(
+    anonymous_client: AsyncClient, user: Json, create_user: Factory
+) -> None:
+    other_sign_in = (
+        await anonymous_client.post(
+            "/auth/login", json={"email": user["email"], "password": PASSWORD}
+        )
+    ).json()
+    someone_else = await create_user("bea@example.com")
+
+    response = await anonymous_client.post("/auth/logout-all", headers=user["headers"])
+    refreshed = [
+        await anonymous_client.post("/auth/refresh", json={"refresh_token": token})
+        for token in (
+            user["refresh_token"],
+            other_sign_in["refresh_token"],
+            someone_else["refresh_token"],
+        )
+    ]
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert [response.status_code for response in refreshed] == [401, 401, 200]
+
+
+async def test_a_sign_in_ends_30_days_after_logging_in_however_often_it_is_refreshed(
+    app: FastAPI, anonymous_client: AsyncClient
+) -> None:
+    """Every refresh token of a sign-in expires when its first did: refreshing never prolongs it,
+    so a sign-in ends, and its used tokens stop piling up."""
+    await anonymous_client.post(
+        "/auth/register", json={"email": "ada@example.com", "password": PASSWORD}
+    )
+    before = datetime.now(UTC)
+    first = (
+        await anonymous_client.post(
+            "/auth/login", json={"email": "ada@example.com", "password": PASSWORD}
+        )
+    ).json()["refresh_token"]
+    after = datetime.now(UTC)
+    second = (await anonymous_client.post("/auth/refresh", json={"refresh_token": first})).json()[
+        "refresh_token"
+    ]
+
+    async with app.state.sessions() as session:
+        expiries = {
+            token: await session.scalar(
+                select(RefreshTokenRecord.expires_at).where(
+                    RefreshTokenRecord.token_hash == hash_refresh_token(token)
+                )
+            )
+            for token in (first, second)
+        }
+
+    assert timedelta(days=30) == SIGN_IN_LIFETIME
+    assert before + SIGN_IN_LIFETIME <= expiries[first] <= after + SIGN_IN_LIFETIME
+    assert expiries[second] == expiries[first]
+
+
+async def test_a_token_minted_while_its_sign_in_was_being_ended_is_refused(
+    app: FastAPI, anonymous_client: AsyncClient, user: Json
+) -> None:
+    """A refresh that commits while a revocation runs inserts a token that the revoking UPDATE
+    cannot see, though it revokes the token the refresh replaced. That left behind, the new token
+    is refused all the same, since its sign-in has a revoked token."""
+    replaced = user["refresh_token"]
+    minted = (
+        await anonymous_client.post("/auth/refresh", json={"refresh_token": replaced})
+    ).json()["refresh_token"]
+    async with app.state.sessions() as session, session.begin():
+        await session.execute(
+            update(RefreshTokenRecord)
+            .where(RefreshTokenRecord.token_hash == hash_refresh_token(replaced))
+            .values(revoked_at=datetime.now(UTC))
+        )
+
+    response = await anonymous_client.post("/auth/refresh", json={"refresh_token": minted})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+async def test_a_login_checked_against_a_password_changed_meanwhile_fails(
+    app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checking takes a while, outside any transaction, and the password may change meanwhile:
+    then the login fails, rather than start a sign-in that the change did not end."""
+
+    async def verify_while_the_password_changes(password_hash: str | None, password: str) -> bool:
+        verified = await verify_password(password_hash, password)
+        async with app.state.sessions() as session, session.begin():
+            await users.update_password_hash(session, UUID(user["id"]), "the change's hash")
+        return verified
+
+    monkeypatch.setattr(auth, "verify_password", verify_while_the_password_changes)
+
+    response = await anonymous_client.post(
+        "/auth/login", json={"email": user["email"], "password": PASSWORD}
+    )
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+async def test_a_change_checked_against_a_password_changed_meanwhile_fails(
+    app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The change that committed first stands, rather than be overwritten by one that checked the
+    password it replaced."""
+
+    async def verify_while_the_password_changes(password_hash: str | None, password: str) -> bool:
+        verified = await verify_password(password_hash, password)
+        async with app.state.sessions() as session, session.begin():
+            await users.update_password_hash(session, UUID(user["id"]), "the first change's hash")
+        return verified
+
+    monkeypatch.setattr(auth, "verify_password", verify_while_the_password_changes)
+
+    response = await anonymous_client.post(
+        "/auth/password",
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+        headers=user["headers"],
+    )
+    async with app.state.sessions() as session:
+        stored = await users.password_hash_of(session, UUID(user["id"]))
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert stored == "the first change's hash"

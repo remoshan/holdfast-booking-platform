@@ -12,7 +12,8 @@ class AuthenticationError(DomainError):
 
 
 class PermissionDeniedError(DomainError):
-    """The caller belongs to the organisation, but their role does not allow the action."""
+    """The caller is known but may not do this: their role in the organisation is too low, or the
+    current password they gave is wrong."""
 
 
 class NotFoundError(DomainError):

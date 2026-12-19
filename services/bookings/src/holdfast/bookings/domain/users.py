@@ -18,3 +18,5 @@ class RefreshTokenFamily:
 
     id: UUID
     user_id: UUID
+    ends_at: datetime
+    """When the sign-in ends, however often it is refreshed: its tokens all expire then."""

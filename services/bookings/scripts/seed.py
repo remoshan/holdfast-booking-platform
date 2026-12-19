@@ -46,7 +46,7 @@ from sqlalchemy.schema import AddConstraint, CreateIndex, DropConstraint, DropIn
 
 from holdfast.bookings.core.security import (
     ACCESS_TOKEN_LIFETIME,
-    REFRESH_TOKEN_LIFETIME,
+    SIGN_IN_LIFETIME,
     hash_password,
     hash_refresh_token,
 )
@@ -435,7 +435,7 @@ def _refresh_tokens(
             continue
         for _ in range(rng.randint(1, 2 * SIGN_INS_PER_ACTIVE_USER - 1)):
             family_id = uuid7()
-            signed_in_at = now - REFRESH_TOKEN_LIFETIME * rng.random()
+            signed_in_at = now - SIGN_IN_LIFETIME * rng.random()
             refreshes = round(rng.expovariate(1 / MEAN_REFRESHES))
             issued = [signed_in_at + ACCESS_TOKEN_LIFETIME * n for n in range(refreshes + 1)]
             issued = [moment for moment in issued if moment <= now]
@@ -446,7 +446,7 @@ def _refresh_tokens(
                     user_id,
                     family_id,
                     hash_refresh_token(rng.randbytes(32).hex()),
-                    issued_at + REFRESH_TOKEN_LIFETIME,
+                    signed_in_at + SIGN_IN_LIFETIME,
                     next_issued_at,
                     revoked_at,
                     issued_at,

@@ -92,6 +92,8 @@ PUBLIC_ENDPOINTS = {
     ("POST", "/auth/logout"),
 }
 ENDPOINTS_OUTSIDE_ORGANISATIONS = {
+    ("POST", "/auth/password"),
+    ("POST", "/auth/logout-all"),
     ("GET", "/users/me"),
     ("GET", "/users/me/bookings"),
     ("POST", "/organisations"),

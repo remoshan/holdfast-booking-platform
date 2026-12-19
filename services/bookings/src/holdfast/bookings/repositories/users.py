@@ -39,6 +39,26 @@ async def find_credentials(session: AsyncSession, email: str) -> tuple[User, str
     return None if record is None else (_to_user(record), record.password_hash)
 
 
+async def password_hash_of(session: AsyncSession, user_id: UUID) -> str:
+    password_hash: str | None = await session.scalar(
+        select(UserRecord.password_hash).where(UserRecord.id == user_id)
+    )
+    if password_hash is None:
+        raise NotFoundError("User", user_id)
+    return password_hash
+
+
+async def lock_password_hash(session: AsyncSession, user_id: UUID) -> str | None:
+    """The user's password hash, locked until the transaction ends, so that changing it waits;
+    signing in, which only refers to the user, does not."""
+    password_hash: str | None = await session.scalar(
+        select(UserRecord.password_hash)
+        .where(UserRecord.id == user_id)
+        .with_for_update(key_share=True)
+    )
+    return password_hash
+
+
 async def update_password_hash(session: AsyncSession, user_id: UUID, password_hash: str) -> None:
     await session.execute(
         update(UserRecord).where(UserRecord.id == user_id).values(password_hash=password_hash)

@@ -25,6 +25,7 @@ def test_the_limits_are_the_ones_the_readme_lists() -> None:
         "LOGIN_PER_CLIENT": ("login-client", 30, timedelta(minutes=1), False),
         "REGISTRATION_PER_CLIENT": ("registration-client", 20, timedelta(hours=1), False),
         "BOOKING_PER_MEMBER": ("booking-member", 20, timedelta(minutes=1), True),
+        "PASSWORD_CHANGE_PER_USER": ("password-change-user", 10, timedelta(minutes=15), False),
         "MEMBER_ADDITION_PER_CLIENT": ("member-addition-client", 100, timedelta(hours=1), False),
         "MEMBER_ADDITION_PER_USER": ("member-addition-user", 50, timedelta(hours=1), False),
         "ORGANISATION_CREATION_PER_CLIENT": (

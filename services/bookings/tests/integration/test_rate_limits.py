@@ -1,8 +1,9 @@
 """Rate limits: too many attempts to register or log in from one client, or to log in to one
-account, too many refreshes of one sign-in, too many member additions, organisations, locations
-and resources from one client or by one user, and too many booking requests by one member, are
-refused with 429 and Retry-After until their window ends; and while Redis cannot count, logging
-in, registering and adding members are refused with 503, and the rest goes on unlimited."""
+account or change its password, too many refreshes of one sign-in, too many member additions,
+organisations, locations and resources from one client or by one user, and too many booking
+requests by one member, are refused with 429 and Retry-After until their window ends; and while
+Redis cannot count, the limits that guard accounts refuse with 503, and the rest let requests
+through unlimited."""
 
 import asyncio
 import hashlib
@@ -114,6 +115,25 @@ async def test_too_many_booking_requests_by_one_member_are_refused(
 
     assert [response.status_code for response in responses] == [201, 409, 429]
     assert by_another_member.status_code == 201
+
+
+async def test_too_many_password_changes_for_one_account_are_refused(
+    anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every attempt counts, so that an access token taken from an account cannot be used to
+    guess its current password quickly."""
+    _limit_to_two(monkeypatch, "PASSWORD_CHANGE_PER_USER")
+
+    responses = [
+        await anonymous_client.post(
+            "/auth/password",
+            json={"current_password": WRONG_PASSWORD, "new_password": "a brand new passphrase"},
+            headers=user["headers"],
+        )
+        for _ in range(3)
+    ]
+
+    assert [response.status_code for response in responses] == [403, 403, 429]
 
 
 async def test_too_many_member_additions_by_one_user_are_refused(

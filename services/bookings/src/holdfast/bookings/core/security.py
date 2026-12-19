@@ -12,7 +12,9 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
 ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
-REFRESH_TOKEN_LIFETIME = timedelta(days=30)
+SIGN_IN_LIFETIME = timedelta(days=30)
+"""How long a sign-in lasts from logging in, however often it is refreshed: every refresh token of
+it expires then, and its user logs in again."""
 _SIGNING_ALGORITHM = "HS256"
 
 # Argon2id is deliberately slow to compute, so hashing runs in a worker thread rather than

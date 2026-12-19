@@ -1,4 +1,5 @@
-"""Accounts and tokens: register, log in, refresh and log out."""
+"""Accounts and tokens: register, log in, refresh, log out, change the password and log out
+everywhere."""
 
 from typing import Annotated, Literal, Self
 
@@ -6,7 +7,12 @@ from fastapi import APIRouter, Request, status
 from pydantic import BaseModel, Field, StringConstraints
 
 from holdfast.bookings.api import rate_limits
-from holdfast.bookings.api.dependencies import AppRateLimiter, AppSettings, DatabaseSession
+from holdfast.bookings.api.dependencies import (
+    AppRateLimiter,
+    AppSettings,
+    CurrentUserId,
+    DatabaseSession,
+)
 from holdfast.bookings.api.schemas import Email, RequestSchema
 from holdfast.bookings.api.users import UserResponse
 from holdfast.bookings.services import auth as service
@@ -34,6 +40,11 @@ RefreshToken = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
 class RefreshTokenRequest(RequestSchema):
     refresh_token: RefreshToken
+
+
+class PasswordChangeRequest(RequestSchema):
+    current_password: Annotated[str, StringConstraints(max_length=128)]
+    new_password: NewPassword
 
 
 class TokenResponse(BaseModel):
@@ -110,3 +121,24 @@ async def refresh(
 async def log_out(body: RefreshTokenRequest, session: DatabaseSession) -> None:
     """End the sign-in this refresh token belongs to. Issued access tokens expire on their own."""
     await service.log_out(session, body.refresh_token)
+
+
+@router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
+async def change_password(
+    body: PasswordChangeRequest,
+    actor_id: CurrentUserId,
+    session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
+) -> None:
+    """Change your password, given the current one. Every sign-in of yours ends, this one too, so
+    each client logs in again; access tokens already issued last out their 15 minutes. Too many
+    attempts for one account are refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(rate_limiter, rate_limits.PASSWORD_CHANGE_PER_USER, str(actor_id))
+    await service.change_password(session, actor_id, body.current_password, body.new_password)
+
+
+@router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT)
+async def log_out_everywhere(actor_id: CurrentUserId, session: DatabaseSession) -> None:
+    """End every sign-in of yours, on every device. Access tokens already issued last out their 15
+    minutes."""
+    await service.log_out_everywhere(session, actor_id)
