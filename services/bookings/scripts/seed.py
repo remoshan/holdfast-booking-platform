@@ -48,7 +48,7 @@ from holdfast.bookings.core.security import (
     ACCESS_TOKEN_LIFETIME,
     SIGN_IN_LIFETIME,
     hash_password,
-    hash_refresh_token,
+    hash_random_token,
 )
 from holdfast.bookings.domain.bookings import BOOKING_HORIZON_DAYS, BookingStatus, price_for
 from holdfast.bookings.domain.locations import Location, LocationDetails, OpeningHours, Weekday
@@ -290,7 +290,13 @@ async def _add_organisations(
             sites.append(site)
     password_hash = await hash_password(PASSWORD)
     users = [
-        {"id": user_id, "email": f"user-{number:05}@example.com", "password_hash": password_hash}
+        {
+            "id": user_id,
+            "email": f"user-{number:05}@example.com",
+            "password_hash": password_hash,
+            # Made-up addresses that no one could open a link in: they book at once.
+            "email_verified_at": now,
+        }
         for number, user_id in enumerate(user_ids, start=1)
     ]
     await session.execute(insert(UserRecord), users)
@@ -445,7 +451,7 @@ def _refresh_tokens(
                 yield (
                     user_id,
                     family_id,
-                    hash_refresh_token(rng.randbytes(32).hex()),
+                    hash_random_token(rng.randbytes(32).hex()),
                     signed_in_at + SIGN_IN_LIFETIME,
                     next_issued_at,
                     revoked_at,

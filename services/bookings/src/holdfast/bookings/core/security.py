@@ -15,6 +15,9 @@ ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
 SIGN_IN_LIFETIME = timedelta(days=30)
 """How long a sign-in lasts from logging in, however often it is refreshed: every refresh token of
 it expires then, and its user logs in again."""
+VERIFICATION_LINK_LIFETIME = timedelta(days=2)
+"""How long a link to verify an email address works, so that someone who finds the email the
+next day can still use it."""
 _SIGNING_ALGORITHM = "HS256"
 
 # Argon2id is deliberately slow to compute, so hashing runs in a worker thread rather than
@@ -73,14 +76,16 @@ def read_access_token(token: str, secret: str) -> UUID | None:
         return None
 
 
-def new_refresh_token() -> str:
+def new_random_token() -> str:
+    """A refresh token, or the token in an email verification link: 256 random bits, as 43
+    URL-safe characters."""
     return secrets.token_urlsafe(32)
 
 
-def hash_refresh_token(token: str) -> str:
+def hash_random_token(token: str) -> str:
     """Only this hash is stored, so a leaked database holds no usable tokens.
 
-    A refresh token is 256 random bits and cannot be guessed, so unlike a password it needs
-    no slow hash.
+    A random token is 256 bits and cannot be guessed, so unlike a password it needs no slow
+    hash.
     """
     return hashlib.sha256(token.encode()).hexdigest()

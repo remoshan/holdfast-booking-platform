@@ -87,6 +87,7 @@ ENDPOINTS = (
 PUBLIC_ENDPOINTS = {
     ("GET", "/health"),
     ("POST", "/auth/register"),
+    ("GET", "/auth/verify-email"),
     ("POST", "/auth/login"),
     ("POST", "/auth/refresh"),
     ("POST", "/auth/logout"),
@@ -94,6 +95,7 @@ PUBLIC_ENDPOINTS = {
 ENDPOINTS_OUTSIDE_ORGANISATIONS = {
     ("POST", "/auth/password"),
     ("POST", "/auth/logout-all"),
+    ("POST", "/auth/verification-email"),
     ("GET", "/users/me"),
     ("GET", "/users/me/bookings"),
     ("POST", "/organisations"),

@@ -12,12 +12,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import update
 
 from holdfast.bookings.api import rate_limits
 from holdfast.bookings.core.security import issue_access_token
 from holdfast.bookings.domain import bookings
 from holdfast.bookings.domain.memberships import Role
 from holdfast.bookings.repositories import memberships, users
+from holdfast.bookings.repositories.records import UserRecord
 
 type Json = dict[str, Any]
 
@@ -43,6 +45,12 @@ def members(app: FastAPI, organisation: Json) -> Callable[[int], Awaitable[list[
                 await users.add(session, f"racer-{uuid4().hex}@example.com", "no password")
                 for _ in range(count)
             ]
+            # Verified at once: no one could open a link sent to these addresses.
+            await session.execute(
+                update(UserRecord)
+                .where(UserRecord.id.in_([user.id for user in made]))
+                .values(email_verified_at=now)
+            )
             for user in made:
                 await memberships.add(session, UUID(organisation["id"]), user, Role.MEMBER)
         return [

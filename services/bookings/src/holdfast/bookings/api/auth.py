@@ -1,9 +1,10 @@
-"""Accounts and tokens: register, log in, refresh, log out, change the password and log out
-everywhere."""
+"""Accounts and tokens: register, verify the email address, log in, refresh, log out, change the
+password and log out everywhere."""
 
 from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 from holdfast.bookings.api import rate_limits
@@ -34,7 +35,7 @@ class LoginRequest(RequestSchema):
     password: Annotated[str, StringConstraints(max_length=128)]
 
 
-# What new_refresh_token makes: 43 URL-safe characters.
+# What new_random_token makes: 43 URL-safe characters.
 RefreshToken = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
 
@@ -66,15 +67,49 @@ class TokenResponse(BaseModel):
 async def register(
     body: RegistrationRequest,
     session: DatabaseSession,
+    settings: AppSettings,
     rate_limiter: AppRateLimiter,
     request: Request,
 ) -> UserResponse:
-    """Create an account. Too many registrations from one client are refused with 429 until
+    """Create an account, and email its address a link to verify it: the account can book only
+    once the link is opened. Too many registrations from one client are refused with 429 until
     the seconds in Retry-After have passed."""
     await rate_limits.stay_within(
         rate_limiter, rate_limits.REGISTRATION_PER_CLIENT, rate_limits.client_address(request)
     )
-    return UserResponse.model_validate(await service.register(session, body.email, body.password))
+    user = await service.register(session, body.email, body.password, str(settings.public_url))
+    return UserResponse.model_validate(user)
+
+
+@router.get(
+    "/verify-email",
+    response_class=PlainTextResponse,
+    responses={200: {"description": "The address is verified."}},
+)
+async def verify_email(
+    token: Annotated[str, Query(max_length=64)], session: DatabaseSession
+) -> str:
+    """Verify your email address: the link emailed to you opens this. A link works for 48 hours,
+    and only the latest one sent; opening it again does no harm. An invalid or expired link is
+    refused with 401."""
+    await service.verify_email(session, token)
+    return "Your email address is verified. You can close this page."
+
+
+@router.post("/verification-email", status_code=status.HTTP_204_NO_CONTENT)
+async def send_verification_email(
+    actor_id: CurrentUserId,
+    session: DatabaseSession,
+    settings: AppSettings,
+    rate_limiter: AppRateLimiter,
+) -> None:
+    """Email yourself a new link to verify your address, in place of any earlier one. An address
+    verified already is refused with 409. Too many requests for one account are refused with
+    429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.VERIFICATION_EMAIL_PER_USER, str(actor_id)
+    )
+    await service.send_verification_email(session, actor_id, str(settings.public_url))
 
 
 @router.post("/login")

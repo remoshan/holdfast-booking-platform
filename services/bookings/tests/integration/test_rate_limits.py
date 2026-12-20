@@ -140,6 +140,23 @@ async def test_too_many_password_changes_for_one_account_are_refused(
     assert [response.status_code for response in responses] == [403, 403, 429]
 
 
+async def test_too_many_verification_emails_for_one_account_are_refused(
+    anonymous_client: AsyncClient,
+    create_user: Callable[..., Awaitable[Json]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whoever registered someone else's address must not flood it with emails."""
+    bea = await create_user("bea@example.com", verified=False)
+    _limit_to_two(monkeypatch, "VERIFICATION_EMAIL_PER_USER")
+
+    asked = [
+        await anonymous_client.post("/auth/verification-email", headers=bea["headers"])
+        for _ in range(3)
+    ]
+
+    assert [response.status_code for response in asked] == [204, 204, 429]
+
+
 async def test_too_many_member_additions_by_one_user_are_refused(
     client: AsyncClient,
     organisation: Json,
@@ -364,7 +381,10 @@ async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_an
     # Nothing listens on port 1, so every connection attempt fails at once.
     app = create_app(
         ApiSettings(
-            database_url=database_url, jwt_secret=JWT_SECRET, redis_url="redis://127.0.0.1:1/0"
+            database_url=database_url,
+            jwt_secret=JWT_SECRET,
+            redis_url="redis://127.0.0.1:1/0",
+            public_url="http://test",
         )
     )
 

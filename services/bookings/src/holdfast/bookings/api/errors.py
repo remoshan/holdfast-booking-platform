@@ -20,6 +20,7 @@ from holdfast.bookings.domain.errors import (
     BookingConflictError,
     ConflictError,
     DomainError,
+    EmailNotVerifiedError,
     IdempotencyKeyReusedError,
     InvalidBookingError,
     NotFoundError,
@@ -50,11 +51,15 @@ TOO_MANY_BOOKINGS = ProblemType(
 IDEMPOTENCY_KEY_REUSED = ProblemType(
     f"{_DOCUMENTATION_URL}idempotency-key-reused", "Idempotency key reused"
 )
+EMAIL_NOT_VERIFIED = ProblemType(
+    f"{_DOCUMENTATION_URL}email-not-verified", "Email address not verified"
+)
 
 # None means "about:blank": the HTTP status alone describes the problem.
 _DOMAIN_PROBLEMS: Mapping[type[DomainError], tuple[int, ProblemType | None]] = {
     AuthenticationError: (status.HTTP_401_UNAUTHORIZED, None),
     PermissionDeniedError: (status.HTTP_403_FORBIDDEN, None),
+    EmailNotVerifiedError: (status.HTTP_403_FORBIDDEN, EMAIL_NOT_VERIFIED),
     NotFoundError: (status.HTTP_404_NOT_FOUND, None),
     ConflictError: (status.HTTP_409_CONFLICT, None),
     BookingConflictError: (status.HTTP_409_CONFLICT, BOOKING_CONFLICT),

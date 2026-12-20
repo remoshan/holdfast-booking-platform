@@ -774,6 +774,76 @@
       },
       "pending": false,
       "type": "Asynchronous/Messages"
+    },
+    {
+      "contents": {
+        "content": {
+          "data": {
+            "expires_at": "2026-12-03T08:00:00Z",
+            "link": "http://127.0.0.1:8000/auth/verify-email?token=abc",
+            "recipient": "ada@example.com"
+          },
+          "id": "01a20000-0000-7000-8000-000000000001",
+          "time": "2026-12-01T09:00:00.123456Z",
+          "type": "bookings.verification_requested"
+        },
+        "contentType": "application/json",
+        "encoded": false
+      },
+      "description": "a verification requested event",
+      "matchingRules": {
+        "body": {
+          "$.data.expires_at": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+              }
+            ]
+          },
+          "$.data.link": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^https?://\\S+$"
+              }
+            ]
+          },
+          "$.data.recipient": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "type"
+              }
+            ]
+          },
+          "$.id": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+              }
+            ]
+          },
+          "$.time": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$"
+              }
+            ]
+          }
+        }
+      },
+      "metadata": {
+        "contentType": "application/json"
+      },
+      "pending": false,
+      "type": "Asynchronous/Messages"
     }
   ],
   "metadata": {

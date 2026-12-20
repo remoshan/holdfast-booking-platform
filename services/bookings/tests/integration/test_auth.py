@@ -9,7 +9,7 @@ from fastapi import FastAPI, status
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
-from holdfast.bookings.core.security import SIGN_IN_LIFETIME, hash_refresh_token, verify_password
+from holdfast.bookings.core.security import SIGN_IN_LIFETIME, hash_random_token, verify_password
 from holdfast.bookings.repositories import users
 from holdfast.bookings.repositories.records import RefreshTokenRecord
 from holdfast.bookings.services import auth
@@ -31,7 +31,8 @@ async def test_register(anonymous_client: AsyncClient) -> None:
     assert response.status_code == status.HTTP_201_CREATED
     account = response.json()
     assert account["email"] == "ada@example.com"
-    assert set(account) == {"id", "email", "created_at"}
+    assert set(account) == {"id", "email", "created_at", "email_verified_at"}
+    assert account["email_verified_at"] is None
 
 
 async def test_register_rejects_an_email_already_in_use(
@@ -194,8 +195,8 @@ async def test_the_purge_deletes_ended_sign_ins_and_keeps_live_ones_whole(
         await auth.purge_ended_sign_ins(session)
 
     assert await _stored_token_hashes(app) == {
-        hash_refresh_token(used),
-        hash_refresh_token(newest["refresh_token"]),
+        hash_random_token(used),
+        hash_random_token(newest["refresh_token"]),
     }
     # The used token still finds its sign-in, so sending it again still ends that sign-in.
     replayed = await anonymous_client.post("/auth/refresh", json={"refresh_token": used})
@@ -209,7 +210,7 @@ async def _expire_refresh_tokens(app: FastAPI, *tokens: str) -> None:
     async with app.state.sessions() as session, session.begin():
         await session.execute(
             update(RefreshTokenRecord)
-            .where(RefreshTokenRecord.token_hash.in_(hash_refresh_token(token) for token in tokens))
+            .where(RefreshTokenRecord.token_hash.in_(hash_random_token(token) for token in tokens))
             .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
         )
 
@@ -327,7 +328,7 @@ async def test_a_sign_in_ends_30_days_after_logging_in_however_often_it_is_refre
         expiries = {
             token: await session.scalar(
                 select(RefreshTokenRecord.expires_at).where(
-                    RefreshTokenRecord.token_hash == hash_refresh_token(token)
+                    RefreshTokenRecord.token_hash == hash_random_token(token)
                 )
             )
             for token in (first, second)
@@ -351,7 +352,7 @@ async def test_a_token_minted_while_its_sign_in_was_being_ended_is_refused(
     async with app.state.sessions() as session, session.begin():
         await session.execute(
             update(RefreshTokenRecord)
-            .where(RefreshTokenRecord.token_hash == hash_refresh_token(replaced))
+            .where(RefreshTokenRecord.token_hash == hash_random_token(replaced))
             .values(revoked_at=datetime.now(UTC))
         )
 

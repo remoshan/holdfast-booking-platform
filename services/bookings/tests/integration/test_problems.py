@@ -81,6 +81,7 @@ async def test_an_unexpected_error_is_logged_and_hidden_behind_a_500_with_the_se
             database_url="postgresql+asyncpg://unused@localhost/unused",
             jwt_secret="a-secret-used-only-by-the-test-suite",
             redis_url="redis://unused:6379/0",
+            public_url="http://test",
         )
     )
 
@@ -317,7 +318,12 @@ SECRET = "a-secret-used-only-by-the-test-suite"
 
 def _app_with_database_at(database_url: str) -> FastAPI:
     return create_app(
-        ApiSettings(database_url=database_url, jwt_secret=SECRET, redis_url="redis://127.0.0.1:1/0")
+        ApiSettings(
+            database_url=database_url,
+            jwt_secret=SECRET,
+            redis_url="redis://127.0.0.1:1/0",
+            public_url="http://test",
+        )
     )
 
 

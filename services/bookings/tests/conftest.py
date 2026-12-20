@@ -27,7 +27,7 @@ from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.main import create_app
 from holdfast.bookings.repositories.records import Base
-from holdfast.bookings.services import jobs, payments
+from holdfast.bookings.services import events, jobs, payments
 from holdfast.messaging import inbox
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.jobs import run_next_job
@@ -39,6 +39,9 @@ POSTGRES_IMAGE = "postgres:18-alpine"
 REDIS_IMAGE = "redis:8.4-alpine"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
+PUBLIC_URL = "http://test"
+"""Where the suite's apps say clients reach them: the clients' own base URL, so that a link the
+API emails opens through them."""
 PASSWORD = "correct horse battery staple"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -110,7 +113,12 @@ def _client(app: FastAPI, headers: dict[str, str] | None = None) -> AsyncClient:
 @pytest.fixture
 async def app(database_url: str, redis_url: str) -> AsyncIterator[FastAPI]:
     app = create_app(
-        ApiSettings(database_url=database_url, jwt_secret=JWT_SECRET, redis_url=redis_url)
+        ApiSettings(
+            database_url=database_url,
+            jwt_secret=JWT_SECRET,
+            redis_url=redis_url,
+            public_url=PUBLIC_URL,
+        )
     )
     async with app.router.lifespan_context(app):
         yield app
@@ -142,12 +150,17 @@ def stored_jobs(app: FastAPI) -> Callable[[], Awaitable[list[JobRecord]]]:
 
 @pytest.fixture
 def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
-    """The messages waiting in the outbox, events and commands alike, the oldest first, each as its
-    type and data."""
+    """The messages about bookings waiting in the outbox, events and commands alike, the oldest
+    first, each as its type and data. The verification emails that registering sends are left
+    out: every user the suite registers sends one."""
 
     async def published() -> list[tuple[str, Json]]:
         async with app.state.sessions() as session:
-            rows = await session.scalars(select(OutboxRecord).order_by(OutboxRecord.id))
+            rows = await session.scalars(
+                select(OutboxRecord)
+                .where(OutboxRecord.type != events.VERIFICATION_REQUESTED)
+                .order_by(OutboxRecord.id)
+            )
             return [(row.type, row.data) for row in rows]
 
     return published
@@ -234,6 +247,7 @@ async def client_without_database() -> AsyncIterator[AsyncClient]:
             database_url="postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast",
             jwt_secret=JWT_SECRET,
             redis_url="redis://127.0.0.1:1/0",
+            public_url=PUBLIC_URL,
         )
     )
     async with app.router.lifespan_context(app), _client(app) as client:
@@ -241,13 +255,41 @@ async def client_without_database() -> AsyncIterator[AsyncClient]:
 
 
 @pytest.fixture
-def create_user(anonymous_client: AsyncClient) -> Factory:
-    """Register and log in a user. The result carries their tokens and an Authorization header."""
+def verification_link(app: FastAPI) -> Callable[[str], Awaitable[str]]:
+    """The latest link the API sent an address to verify it, read from the message in the outbox
+    that carries it to the notifications service."""
 
-    async def create_user(email: str = "ada@example.com") -> Json:
+    async def verification_link(email: str) -> str:
+        async with app.state.sessions() as session:
+            data = await session.scalar(
+                select(OutboxRecord.data)
+                .where(
+                    OutboxRecord.type == events.VERIFICATION_REQUESTED,
+                    OutboxRecord.data["recipient"].astext == email,
+                )
+                .order_by(OutboxRecord.id.desc())
+                .limit(1)
+            )
+        assert data is not None, f"No verification email went to {email}"
+        return str(data["link"])
+
+    return verification_link
+
+
+@pytest.fixture
+def create_user(
+    anonymous_client: AsyncClient, verification_link: Callable[[str], Awaitable[str]]
+) -> Factory:
+    """Register and log in a user, who opens the link emailed to them unless told not to. The
+    result carries their tokens and an Authorization header."""
+
+    async def create_user(email: str = "ada@example.com", verified: bool = True) -> Json:
         credentials = {"email": email, "password": PASSWORD}
         registered = await anonymous_client.post("/auth/register", json=credentials)
         assert registered.status_code == 201, registered.text
+        if verified:
+            opened = await anonymous_client.get(await verification_link(email))
+            assert opened.status_code == 200, opened.text
         tokens = (await anonymous_client.post("/auth/login", json=credentials)).json()
         account: Json = registered.json()
         return account | {

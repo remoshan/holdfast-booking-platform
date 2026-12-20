@@ -16,13 +16,14 @@ from holdfast.bookings.domain.bookings import (
 )
 from holdfast.bookings.domain.errors import (
     BookingConflictError,
+    EmailNotVerifiedError,
     IdempotencyKeyReusedError,
     NotFoundError,
 )
 from holdfast.bookings.domain.memberships import Membership
 from holdfast.bookings.domain.pagination import Page
 from holdfast.bookings.domain.periods import Period
-from holdfast.bookings.repositories import bookings, locations, resources
+from holdfast.bookings.repositories import bookings, locations, resources, users
 from holdfast.bookings.services import events, jobs, payments
 from holdfast.bookings.services.permissions import require_membership
 
@@ -35,14 +36,19 @@ async def book_resource(
     period: Period,
     idempotency_key: str | None,
 ) -> Booking:
-    """Book the resource for the caller. A booking that costs something is held while it is paid
-    for, and released if its hold runs out first.
+    """Book the resource for the caller, once their email address is verified. A booking that
+    costs something is held while it is paid for, and released if its hold runs out first.
 
     A request that repeats an earlier request's idempotency key gets the booking the earlier
     one made, instead of booking again.
     """
     async with session.begin():
         await require_membership(session, organisation_id, actor_id)
+        if (await users.get(session, actor_id)).email_verified_at is None:
+            raise EmailNotVerifiedError(
+                "Verify your email address before booking: open the link emailed to you, or "
+                "ask for a new one at POST /auth/verification-email."
+            )
         # Held until the booking commits, so that the member's next booking in the organisation
         # counts this one, and a retry finds the booking that its first attempt made.
         await bookings.lock_bookings_of(session, organisation_id, actor_id)

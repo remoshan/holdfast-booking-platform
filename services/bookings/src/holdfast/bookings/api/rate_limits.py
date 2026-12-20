@@ -1,12 +1,13 @@
-"""How often a client may register or log in, a user change their password, a sign-in refresh its
-tokens, a client or a user add members or create organisations, locations and resources, or a
-member book, before the API answers 429 Too Many Requests, with Retry-After saying how many
-seconds to wait.
+"""How often a client may register or log in, a user change their password or ask for a
+verification email, a sign-in refresh its tokens, a client or a user add members or create
+organisations, locations and resources, or a member book, before the API answers 429 Too Many
+Requests, with Retry-After saying how many seconds to wait.
 
-The limits on registering, logging in, changing the password and adding members guard
-passwords, the work of hashing them, and which emails have accounts, so they fail securely:
-while Redis cannot count, those requests are refused with 503. The others guard the database
-and resources against floods, so those requests go on unlimited instead."""
+The limits on registering, logging in, changing the password, verification emails and adding
+members guard passwords, the work of hashing them, mailboxes, and which emails have accounts,
+so they fail securely: while Redis cannot count, those requests are refused with 503. The
+others guard the database and resources against floods, so those requests go on unlimited
+instead."""
 
 import ipaddress
 import logging
@@ -35,6 +36,11 @@ PASSWORD_CHANGE_PER_USER = RateLimit(
 )
 """Slows guessing an account's current password with an access token taken from it, which a
 change would need to lock its owner out."""
+VERIFICATION_EMAIL_PER_USER = RateLimit(
+    "verification-email-user", hits=5, window=timedelta(days=1), fails_open=False
+)
+"""Stops whoever registered someone else's address from flooding it with verification emails.
+Registering sends the first, and an address can register only once."""
 MEMBER_ADDITION_PER_CLIENT = RateLimit(
     "member-addition-client", hits=100, window=timedelta(hours=1), fails_open=False
 )

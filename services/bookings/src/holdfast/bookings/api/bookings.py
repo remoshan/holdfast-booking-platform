@@ -127,8 +127,10 @@ async def book_resource(
     idempotency_key: IdempotencyKey = None,
 ) -> BookingResponse:
     """Book the resource for the caller. A booking that costs something is held for 10 minutes
-    and must be paid for within them, or it expires and frees the slot. Too many booking
-    requests by one member are refused with 429 until the seconds in Retry-After have passed."""
+    and must be paid for within them, or it expires and frees the slot. A booker whose email
+    address is not verified yet is refused with 403 (email-not-verified); POST
+    /auth/verification-email sends them a new link. Too many booking requests by one member are
+    refused with 429 until the seconds in Retry-After have passed."""
     await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_MEMBER, str(actor_id))
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key

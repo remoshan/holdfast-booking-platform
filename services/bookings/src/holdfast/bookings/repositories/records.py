@@ -65,9 +65,22 @@ def _string_enum(enum: type[StrEnum], name: str) -> Enum:
 
 class UserRecord(EntityRecord):
     __tablename__ = "users"
+    __table_args__ = (
+        # Finds the account a verification link was sent for.
+        Index(
+            "uq_users_verification_token_hash",
+            "verification_token_hash",
+            unique=True,
+            postgresql_where=text("verification_token_hash IS NOT NULL"),
+        ),
+    )
 
     email: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The latest link sent to verify the email address. Only its hash is stored.
+    verification_token_hash: Mapped[str | None]
+    verification_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class RefreshTokenRecord(EntityRecord):

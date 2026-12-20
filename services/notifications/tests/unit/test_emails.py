@@ -1,5 +1,6 @@
 """The emails composed from the booking service's events: what each one says, with the booking's
-times on the location's clock and amounts in each currency's own unit."""
+times on the location's clock and amounts in each currency's own unit, and the link that verifies
+an email address."""
 
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -15,6 +16,7 @@ from holdfast.notifications.events import (
     PaymentFailed,
     RefundIssued,
     ReminderDue,
+    VerificationRequested,
 )
 
 LINE_SEPARATOR = chr(0x2028)
@@ -53,6 +55,30 @@ def test_a_confirmation_shows_the_booking_on_the_locations_clock_and_what_was_pa
         "Holdfast\n"
     )
     assert email.message_id == f"<confirmed.{event.booking_id}@holdfast>"
+
+
+def test_a_verification_email_carries_its_link_and_when_it_stops_working() -> None:
+    event = VerificationRequested.model_validate(
+        {
+            "recipient": "ada@example.com",
+            "link": "https://api.example.com/auth/verify-email?token=abc",
+            "expires_at": "2026-11-05T10:30:00+01:00",
+        }
+    )
+
+    email = emails.email_verification(event, "01a20000-0000-7000-8000-000000000001")
+
+    assert email.recipient == "ada@example.com"
+    assert email.subject == "Verify your email address"
+    assert email.body == (
+        "Hello,\n\n"
+        "Open this link to verify your email address, so that you can book:\n\n"
+        "  https://api.example.com/auth/verify-email?token=abc\n\n"
+        "It works until Thursday 05 November 2026, 09:30 UTC. If you did not register with "
+        "Holdfast, you can ignore this email.\n\n"
+        "Holdfast\n"
+    )
+    assert email.message_id == "<email_verification.01a20000-0000-7000-8000-000000000001@holdfast>"
 
 
 def test_a_free_booking_is_confirmed_without_an_amount() -> None:

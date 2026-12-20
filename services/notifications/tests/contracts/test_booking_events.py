@@ -1,7 +1,7 @@
 """The notifications service's contract with the booking service, as its consumer: an example of
-each event it receives, with only the fields it reads, which its own handlers must accept and turn
-into an email. The test writes the contract to pacts/, where the booking service's tests verify
-that it publishes every event as described."""
+each event it receives, about a booking or an email address to verify, with only the fields it
+reads, which its own handlers must accept and turn into an email. The test writes the contract to
+pacts/, where the booking service's tests verify that it publishes every event as described."""
 
 import asyncio
 from datetime import UTC, datetime
@@ -19,7 +19,8 @@ from holdfast.notifications.mail import Mailer
 PACTS = Path(__file__).parents[4] / "pacts"
 TIMESTAMP = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$"
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
-"""When the handlers run: before every example booking starts, so the reminder is still due."""
+"""When the handlers run: before every example booking starts, so the reminder is still due, and
+before the example verification link expires."""
 
 
 def _envelope(message_type: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -54,15 +55,34 @@ def _price(minor_units: int) -> dict[str, Any]:
 
 
 EVENTS = [
-    ("a booking confirmed event for a free booking", "bookings.booking_confirmed", _price(0)),
-    ("a booking confirmed event for a paid booking", "bookings.booking_confirmed", _price(2000)),
-    ("a booking cancelled event", "bookings.booking_cancelled", {}),
-    ("a reminder due event", "bookings.reminder_due", {}),
-    ("a payment failed event", "bookings.payment_failed", _price(2000)),
+    (
+        "a booking confirmed event for a free booking",
+        "bookings.booking_confirmed",
+        _booking(**_price(0)),
+    ),
+    (
+        "a booking confirmed event for a paid booking",
+        "bookings.booking_confirmed",
+        _booking(**_price(2000)),
+    ),
+    ("a booking cancelled event", "bookings.booking_cancelled", _booking()),
+    ("a reminder due event", "bookings.reminder_due", _booking()),
+    ("a payment failed event", "bookings.payment_failed", _booking(**_price(2000))),
     (
         "a refund issued event",
         "bookings.refund_issued",
-        {"amount": match.int(2000), "currency": match.regex("EUR", regex=r"^[A-Z]{3}$")},
+        _booking(amount=match.int(2000), currency=match.regex("EUR", regex=r"^[A-Z]{3}$")),
+    ),
+    (
+        "a verification requested event",
+        "bookings.verification_requested",
+        {
+            "recipient": match.str("ada@example.com"),
+            "link": match.regex(
+                "http://127.0.0.1:8000/auth/verify-email?token=abc", regex=r"^https?://\S+$"
+            ),
+            "expires_at": match.regex("2026-12-03T08:00:00Z", regex=TIMESTAMP),
+        },
     ),
 ]
 
@@ -71,8 +91,8 @@ def test_the_service_turns_every_booking_event_into_an_email(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pact = Pact("notifications", "bookings")
-    for description, message_type, money in EVENTS:
-        body = _envelope(message_type, _booking(**money))
+    for description, message_type, data in EVENTS:
+        body = _envelope(message_type, data)
         pact.upon_receiving(description, "Async").with_body(body, "application/json")
     sent: list[str] = []
     handled: set[str] = set()

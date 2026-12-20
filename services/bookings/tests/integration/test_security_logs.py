@@ -4,6 +4,7 @@ address or a password, and that names the client of its request."""
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -11,13 +12,14 @@ import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient, Response
 
-from holdfast.bookings.core.security import hash_refresh_token
+from holdfast.bookings.core.security import hash_random_token
 from holdfast.bookings.repositories import refresh_tokens
 from holdfast.observability.logs import JsonFormatter
 
 pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
+type Factory = Callable[..., Awaitable[Json]]
 
 AUTH = "holdfast.bookings.services.auth"
 PASSWORD = "correct horse battery staple"
@@ -129,6 +131,22 @@ async def test_a_refresh_token_refused_after_logging_out_raises_no_alarm(
     assert _events(caplog) == [("INFO", f"User {user['id']} logged out of sign-in {sign_in}")]
 
 
+async def test_verifying_an_email_address_names_the_user_once(
+    anonymous_client: AsyncClient,
+    create_user: Factory,
+    verification_link: Callable[[str], Awaitable[str]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bea = await create_user("bea@example.com", verified=False)
+    link = await verification_link("bea@example.com")
+    caplog.clear()
+
+    for _ in range(2):
+        await anonymous_client.get(link)
+
+    assert _events(caplog) == [("INFO", f"User {bea['id']} verified their email address")]
+
+
 async def test_registering_changing_a_password_and_logging_out_everywhere_name_the_user(
     anonymous_client: AsyncClient, user: Json, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -169,4 +187,4 @@ async def _log_in(client: AsyncClient, email: str, password: str) -> Response:
 
 async def _sign_in_of(app: FastAPI, refresh_token: str) -> UUID | None:
     async with app.state.sessions() as session:
-        return await refresh_tokens.family_of(session, hash_refresh_token(refresh_token))
+        return await refresh_tokens.family_of(session, hash_random_token(refresh_token))

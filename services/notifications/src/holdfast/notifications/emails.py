@@ -1,8 +1,9 @@
-"""The emails the notifications service sends, one for each kind of booking event, written for the
-booker: the booking's resource, place and times on the location's clock."""
+"""The emails the notifications service sends: one for each kind of booking event, written for the
+booker, with the booking's resource, place and times on the location's clock; and one with the
+link that verifies an account's email address."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from holdfast.notifications.events import (
     PaymentFailed,
     RefundIssued,
     ReminderDue,
+    VerificationRequested,
 )
 
 # ISO 4217 currencies whose minor unit is not a hundredth of the major one. Prices travel as whole
@@ -96,6 +98,25 @@ def refund_issued(event: RefundIssued) -> Email:
         "Your payment for this booking has been refunded in full:",
         [f"Refunded: {format_amount(event.amount, event.currency)}"],
         "",
+    )
+
+
+def email_verification(event: VerificationRequested, message_key: str) -> Email:
+    """The email with the link, named by the message that asked for it: the same for every
+    attempt to send it, and new for every link."""
+    expires_at = event.expires_at.astimezone(UTC)
+    return Email(
+        recipient=event.recipient,
+        subject="Verify your email address",
+        body=(
+            "Hello,\n\n"
+            "Open this link to verify your email address, so that you can book:\n\n"
+            f"  {event.link}\n\n"
+            f"It works until {expires_at:%A %d %B %Y, %H:%M} UTC. If you did not register "
+            "with Holdfast, you can ignore this email.\n\n"
+            "Holdfast\n"
+        ),
+        message_id=f"<email_verification.{message_key}@holdfast>",
     )
 
 

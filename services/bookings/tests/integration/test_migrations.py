@@ -266,6 +266,14 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
             ["ix_bookings_active_user_id_end_rebuilt"],
             id="0007",
         ),
+        pytest.param(
+            "0013",
+            # Undoing 0014 keeps its columns, as a failed run would.
+            ["CREATE UNIQUE INDEX uq_users_verification_token_hash ON users (id)"],
+            {"uq_users_verification_token_hash": "WHERE (verification_token_hash IS NOT NULL)"},
+            [],
+            id="0014",
+        ),
     ],
 )
 async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
@@ -292,7 +300,7 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
             rows = await connection.execute(
                 text(
                     "SELECT indexname, indexdef FROM pg_indexes"
-                    " WHERE tablename IN ('bookings', 'memberships')"
+                    " WHERE tablename IN ('bookings', 'memberships', 'users')"
                 )
             )
             indexes: dict[str, str] = dict(rows.all())
@@ -303,6 +311,25 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
         assert definition in indexes[name]
     assert not set(gone) & set(indexes)
     assert differences == []
+
+
+async def test_undoing_the_verification_migration_and_applying_it_again_keeps_verifications(
+    database_url: str, alembic_config: Config, user: Json
+) -> None:
+    """Otherwise a rollback and roll-forward would lock every account out of booking, until each
+    asked for a new link."""
+    await asyncio.to_thread(command.downgrade, alembic_config, "0013")
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            verified_at = await connection.scalar(
+                text("SELECT email_verified_at FROM users WHERE id = :id"), {"id": UUID(user["id"])}
+            )
+    finally:
+        await engine.dispose()
+    assert verified_at is not None
 
 
 async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_one_fails(

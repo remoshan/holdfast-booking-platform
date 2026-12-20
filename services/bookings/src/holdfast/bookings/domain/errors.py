@@ -16,6 +16,11 @@ class PermissionDeniedError(DomainError):
     current password they gave is wrong."""
 
 
+class EmailNotVerifiedError(PermissionDeniedError):
+    """The caller has not yet opened a link emailed to their address, so may not book: anyone
+    can register with someone else's address, and bookings send it emails."""
+
+
 class NotFoundError(DomainError):
     def __init__(self, entity: str, key: UUID | str) -> None:
         super().__init__(f"{entity} {key} was not found.")

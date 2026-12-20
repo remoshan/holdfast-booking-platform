@@ -138,6 +138,8 @@ services:
       # Local development only. Every deployed environment sets its own random secret.
       JWT_SECRET: local-development-secret-never-used-anywhere-else
       REDIS_URL: redis://redis:6379/0
+      # Where the links in verification emails point: the port published below.
+      PUBLIC_URL: http://127.0.0.1:8000
     # This machine only: seeded accounts share a published password.
     ports:
       - "127.0.0.1:8000:8000"
@@ -145,7 +147,8 @@ services:
       bookings-migrate:
         condition: service_completed_successfully
       # Started, not healthy: the API starts without Redis. While Redis is away, registering,
-      # logging in and adding members are refused with 503, and the rest goes on unlimited.
+      # logging in, changing a password, asking for a verification email and adding members are
+      # refused with 503, and the rest goes on unlimited.
       redis:
         condition: service_started
 

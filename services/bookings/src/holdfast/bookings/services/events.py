@@ -1,16 +1,19 @@
-"""The events the booking service publishes when a booking changes, and what each one carries:
-everything the services that receive it need, since none of them can read this service's database.
+"""The events the booking service publishes when a booking changes, or an account's email address
+needs verifying, and what each one carries: everything the services that receive it need, since
+none of them can read this service's database.
 
 An event is written to the outbox in the transaction of the change it announces, so it is
 published exactly when that change commits.
 """
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.bookings.domain.bookings import Booking
+from holdfast.bookings.domain.users import User
 from holdfast.bookings.repositories import locations, memberships, organisations, resources, users
 from holdfast.messaging import outbox
 
@@ -19,6 +22,7 @@ BOOKING_CANCELLED = "bookings.booking_cancelled"
 REMINDER_DUE = "bookings.reminder_due"
 PAYMENT_FAILED = "bookings.payment_failed"
 REFUND_ISSUED = "bookings.refund_issued"
+VERIFICATION_REQUESTED = "bookings.verification_requested"
 
 
 class BookingDetails(BaseModel):
@@ -62,6 +66,26 @@ class RefundIssued(BookingDetails):
     amount: int
     """What was refunded, in minor units of the currency: the whole charge."""
     currency: str
+
+
+class VerificationRequested(BaseModel):
+    """A link that verifies an account's email address, to be emailed to it: when the account
+    registers, and whenever its user asks for a new one."""
+
+    user_id: UUID
+    recipient: str
+    link: str
+    """Opening it verifies the address."""
+    expires_at: AwareDatetime
+
+
+async def publish_verification_requested(
+    session: AsyncSession, user: User, link: str, expires_at: datetime
+) -> None:
+    requested = VerificationRequested(
+        user_id=user.id, recipient=user.email, link=link, expires_at=expires_at
+    )
+    await outbox.publish(session, VERIFICATION_REQUESTED, requested)
 
 
 async def publish_confirmed(session: AsyncSession, booking: Booking) -> None:

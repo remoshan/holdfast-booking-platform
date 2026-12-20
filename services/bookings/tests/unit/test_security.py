@@ -7,9 +7,9 @@ import pytest
 from holdfast.bookings.core import security
 from holdfast.bookings.core.security import (
     hash_password,
-    hash_refresh_token,
+    hash_random_token,
     issue_access_token,
-    new_refresh_token,
+    new_random_token,
     read_access_token,
     verify_password,
 )
@@ -42,12 +42,12 @@ def test_malformed_tokens_are_rejected() -> None:
     assert read_access_token("not.a.token", SECRET) is None
 
 
-def test_refresh_tokens_are_unpredictable_and_stored_only_as_hashes() -> None:
-    token = new_refresh_token()
+def test_random_tokens_are_unpredictable_and_stored_only_as_hashes() -> None:
+    token = new_random_token()
 
-    assert token != new_refresh_token()
-    assert hash_refresh_token(token) == hash_refresh_token(token)
-    assert token not in hash_refresh_token(token)
+    assert token != new_random_token()
+    assert hash_random_token(token) == hash_random_token(token)
+    assert token not in hash_random_token(token)
 
 
 @pytest.mark.anyio

@@ -1,7 +1,7 @@
 """Settings for each process, read from environment variables. Each process gets only what it
 needs, so the worker never holds the key that signs access tokens."""
 
-from pydantic import AmqpDsn, Field, PostgresDsn, RedisDsn, SecretStr
+from pydantic import AmqpDsn, Field, HttpUrl, PostgresDsn, RedisDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,10 @@ class ApiSettings(DatabaseSettings):
     """Key that signs access tokens: at least 32 random characters, different per environment."""
     redis_url: RedisDsn
     """Where the API counts requests against its rate limits, e.g. redis://host:6379/0."""
+    public_url: HttpUrl
+    """Where clients reach the API, e.g. https://api.example.com. The links the API emails point
+    there: taking their address from a request's Host header would let a client point the link
+    in someone else's email at a server of its own."""
 
 
 class WorkerSettings(DatabaseSettings):

@@ -4,6 +4,7 @@ the API; and what each service ends up holding, read straight from its database 
 catcher."""
 
 import asyncio
+import re
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -51,6 +52,8 @@ REPLAY = text("UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() W
 """The statement the README gives operators for running a dead job again."""
 JWT_SECRET = "a-secret-used-only-by-the-saga-suite"
 PASSWORD = "correct horse battery staple"
+VERIFICATION_EMAIL = "email_verification"
+"""The kind of email, read from its Message-ID, that carries the link verifying an address."""
 MAIL_FROM = "Holdfast <bookings@example.com>"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -216,11 +219,14 @@ class System:
         return len(workers)
 
     async def sign_up_booker(self) -> Booker:
-        """Sign up a member who owns an organisation, priced in EUR, with a meeting room at 20.00 an
-        hour, open from 08:00 to 18:00 every day."""
+        """Sign up a member who opens the link in their verification email, and owns an
+        organisation, priced in EUR, with a meeting room at 20.00 an hour, open from 08:00 to
+        18:00 every day."""
         credentials = {"email": "ada@example.com", "password": PASSWORD}
         registered = await self._api.post("/auth/register", json=credentials)
         assert registered.status_code == 201, registered.text
+        verified = await self._api.get(await self._verification_link(credentials["email"]))
+        assert verified.status_code == 200, verified.text
         tokens = (await self._api.post("/auth/login", json=credentials)).json()
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         organisation = await self._create(
@@ -389,14 +395,34 @@ class System:
             return list(await connection.scalars(select(OutboxRecord.type)))
 
     async def sent_emails(self) -> list[tuple[str, str]]:
-        """Every email sent, as its kind, such as confirmed, and the id of the booking it is
-        about, both read from its Message-ID."""
-        response = await self._mail.get("/api/v1/messages", params={"limit": 1000})
+        """Every email sent about a booking, as its kind, such as confirmed, and the id of the
+        booking, both read from its Message-ID. The booker's verification email is left out."""
         sent = []
-        for email in response.raise_for_status().json()["messages"]:
+        for email in await self._emails():
             kind, _, rest = email["MessageID"].partition(".")
-            sent.append((kind, rest.removesuffix("@holdfast")))
+            if kind != VERIFICATION_EMAIL:
+                sent.append((kind, rest.removesuffix("@holdfast")))
         return sent
+
+    async def _emails(self) -> list[Json]:
+        response = await self._mail.get("/api/v1/messages", params={"limit": 1000})
+        emails: list[Json] = response.raise_for_status().json()["messages"]
+        return emails
+
+    async def _verification_link(self, recipient: str) -> str:
+        """The link in the verification email sent to the recipient, once it arrives: the booking
+        service's worker publishes it, and the notifications service's sends it."""
+        async with asyncio.timeout(WAIT_SECONDS):
+            while True:
+                for email in await self._emails():
+                    kind = email["MessageID"].partition(".")[0]
+                    to = [address["Address"] for address in email["To"]]
+                    if kind == VERIFICATION_EMAIL and to == [recipient]:
+                        message = await self._mail.get(f"/api/v1/message/{email['ID']}")
+                        body: str = message.raise_for_status().json()["Text"]
+                        [link] = re.findall(r"https?://\S+", body)
+                        return str(link)
+                await asyncio.sleep(CHECK_INTERVAL)
 
     async def shut_down(self) -> None:
         """Stop every worker as a signal would, kill any still busy after a moment, then empty
@@ -482,6 +508,8 @@ async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
             database_url=infrastructure.database_urls[Service.BOOKINGS],
             jwt_secret=JWT_SECRET,
             redis_url=infrastructure.redis_url,
+            # The API client's base URL, so that the link in a verification email opens through it.
+            public_url="http://bookings",
         )
     )
     async with (

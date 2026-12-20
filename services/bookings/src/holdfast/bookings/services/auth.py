@@ -1,10 +1,10 @@
 """Use cases for accounts: registering, logging in, refreshing tokens, logging out, changing the
 password and logging out everywhere.
 
-They log the security events among them: each registration, login, failed or not, logout, used
-refresh token sent again, password change, refused or not, and logging out everywhere. The lines
-name users and sign-ins by id, never an email address or a password, and the API adds the
-client of the request to each."""
+They log the security events among them: each registration, email address verified, login,
+failed or not, logout, used refresh token sent again, password change, refused or not, and
+logging out everywhere. The lines name users and sign-ins by id, never an email address or a
+password, and the API adds the client of the request to each."""
 
 import logging
 from dataclasses import dataclass
@@ -16,16 +16,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from holdfast.bookings.core.security import (
     ACCESS_TOKEN_LIFETIME,
     SIGN_IN_LIFETIME,
+    VERIFICATION_LINK_LIFETIME,
     hash_password,
-    hash_refresh_token,
+    hash_random_token,
     issue_access_token,
-    new_refresh_token,
+    new_random_token,
     password_needs_rehash,
     verify_password,
 )
-from holdfast.bookings.domain.errors import AuthenticationError, PermissionDeniedError
+from holdfast.bookings.domain.errors import (
+    AuthenticationError,
+    ConflictError,
+    PermissionDeniedError,
+)
 from holdfast.bookings.domain.users import StoredRefreshToken, User
 from holdfast.bookings.repositories import refresh_tokens, users
+from holdfast.bookings.services import events
 
 LOGIN_FAILED = "The email or password is incorrect."
 """What every failed login answers, whatever failed, so that none tells whether an account has
@@ -41,12 +47,41 @@ class IssuedTokens:
     access_token_lifetime: timedelta
 
 
-async def register(session: AsyncSession, email: str, password: str) -> User:
+async def register(session: AsyncSession, email: str, password: str, public_url: str) -> User:
+    """Create an account, and email its address a link to verify it, which the account needs
+    before it can book. The link points at the API's public URL."""
     password_hash = await hash_password(password)
     async with session.begin():
         user = await users.add(session, email, password_hash)
+        await _send_verification(session, user, public_url)
     logger.info("User %s registered", user.id)
     return user
+
+
+async def verify_email(session: AsyncSession, token: str) -> None:
+    """Mark the email address a verification link was sent to as verified. Raises
+    AuthenticationError for a link that is unknown, replaced by a later one, or expired before
+    it was opened."""
+    now = datetime.now(UTC)
+    async with session.begin():
+        verified = await users.verify_email(session, hash_random_token(token), now)
+    if verified is None:
+        raise AuthenticationError(
+            "This link is invalid or has expired. Log in and ask for a new one at "
+            "POST /auth/verification-email."
+        )
+    user_id, verified_at = verified
+    if verified_at == now:
+        logger.info("User %s verified their email address", user_id)
+
+
+async def send_verification_email(session: AsyncSession, user_id: UUID, public_url: str) -> None:
+    """Email the user a new link to verify their address, in place of any earlier one. Raises
+    ConflictError if the address is verified already."""
+    async with session.begin():
+        user = await users.get(session, user_id)
+        if not await _send_verification(session, user, public_url):
+            raise ConflictError("Your email address is verified already.")
 
 
 async def log_in(session: AsyncSession, email: str, password: str, secret: str) -> IssuedTokens:
@@ -85,7 +120,7 @@ async def log_in(session: AsyncSession, email: str, password: str, secret: str) 
 async def refresh(session: AsyncSession, refresh_token: str, secret: str) -> IssuedTokens:
     """Swap a refresh token for new tokens. Each refresh token works exactly once."""
     now = datetime.now(UTC)
-    token_hash = hash_refresh_token(refresh_token)
+    token_hash = hash_random_token(refresh_token)
     async with session.begin():
         family = await refresh_tokens.consume(session, token_hash, now)
         if family is not None:
@@ -106,13 +141,13 @@ async def refresh(session: AsyncSession, refresh_token: str, secret: str) -> Iss
 async def sign_in_of(session: AsyncSession, refresh_token: str) -> UUID | None:
     """The sign-in a refresh token belongs to, used or not, or None if it belongs to none."""
     async with session.begin():
-        return await refresh_tokens.family_of(session, hash_refresh_token(refresh_token))
+        return await refresh_tokens.family_of(session, hash_random_token(refresh_token))
 
 
 async def log_out(session: AsyncSession, refresh_token: str) -> None:
     async with session.begin():
         token = await refresh_tokens.revoke_family_of(
-            session, hash_refresh_token(refresh_token), datetime.now(UTC)
+            session, hash_random_token(refresh_token), datetime.now(UTC)
         )
     if token is None:
         return
@@ -170,15 +205,27 @@ async def _issue_tokens(
     now: datetime,
     sign_in_ends_at: datetime,
 ) -> IssuedTokens:
-    refresh_token = new_refresh_token()
+    refresh_token = new_random_token()
     await refresh_tokens.add(
-        session, user_id, family_id, hash_refresh_token(refresh_token), sign_in_ends_at
+        session, user_id, family_id, hash_random_token(refresh_token), sign_in_ends_at
     )
     return IssuedTokens(
         access_token=issue_access_token(user_id, secret, now),
         refresh_token=refresh_token,
         access_token_lifetime=ACCESS_TOKEN_LIFETIME,
     )
+
+
+async def _send_verification(session: AsyncSession, user: User, public_url: str) -> bool:
+    """Record a new verification link for the user and queue the email that carries it, or
+    return False, doing neither, if their address is verified already."""
+    token = new_random_token()
+    expires_at = datetime.now(UTC) + VERIFICATION_LINK_LIFETIME
+    if not await users.send_verification(session, user.id, hash_random_token(token), expires_at):
+        return False
+    link = f"{public_url.rstrip('/')}/auth/verify-email?token={token}"
+    await events.publish_verification_requested(session, user, link, expires_at)
+    return True
 
 
 def _log_reuse(token: StoredRefreshToken) -> None:

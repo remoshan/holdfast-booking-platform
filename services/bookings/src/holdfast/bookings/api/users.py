@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter
+from pydantic import Field
 
 from holdfast.bookings.api.bookings import BookingResponse
 from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
@@ -18,6 +19,9 @@ class UserResponse(ResponseSchema):
     id: UUID
     email: str
     created_at: datetime
+    email_verified_at: datetime | None = Field(
+        description="When the address was verified; until then, the user may not book."
+    )
 
 
 @router.get("/me")

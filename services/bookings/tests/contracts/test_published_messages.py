@@ -55,6 +55,7 @@ def do_not_track(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_the_service_sends_every_message_as_its_consumers_expect(
     app: FastAPI,
     client: AsyncClient,
+    user: Json,
     book: Book,
     pay: Pay,
     settle: Settle,
@@ -94,6 +95,10 @@ async def test_the_service_sends_every_message_as_its_consumers_expect(
                 "a refund issued event": sent["bookings.refund_issued", paid["id"]],
                 "a command to charge a booking": sent["bookings.charge_booking", paid["id"]],
                 "a command to refund a booking": sent["bookings.refund_booking", paid["id"]],
+                # Sent when `user` registered.
+                "a verification requested event": sent[
+                    "bookings.verification_requested", user["id"]
+                ],
             }
         )
     )
@@ -110,11 +115,11 @@ def _path(booking: Json) -> str:
 
 async def _sent(app: FastAPI) -> dict[tuple[str, str], Message]:
     """Every message waiting in the outbox, wrapped as the relay wraps it, by its type and the
-    booking it is about."""
+    booking or user it is about."""
     async with app.state.sessions() as session:
         rows = await session.scalars(select(OutboxRecord))
         return {
-            (row.type, row.data["booking_id"]): {
+            (row.type, row.data.get("booking_id", row.data.get("user_id"))): {
                 "contents": outbox.envelope_of(row).model_dump_json().encode(),
                 "metadata": None,
                 "content_type": "application/json",

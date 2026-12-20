@@ -10,6 +10,8 @@ class User:
     id: UUID
     email: str
     created_at: datetime
+    email_verified_at: datetime | None
+    """When the user opened a link emailed to the address; until then, they may not book."""
 
 
 @dataclass(frozen=True, slots=True)
