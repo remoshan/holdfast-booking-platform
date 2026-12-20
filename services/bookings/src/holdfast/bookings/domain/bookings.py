@@ -16,7 +16,8 @@ HOLD_DURATION = timedelta(minutes=10)
 """How long a booking that costs something holds its slot while the booker pays for it."""
 MAX_UPCOMING_BOOKINGS = 30
 """How many active bookings that have not ended one member may hold in one organisation: about one
-a day across the booking horizon, so that no one can claim most of its calendar."""
+a day across the booking horizon, so that no one can claim most of its calendar in small pieces.
+A booking may still fill a whole day's opening hours."""
 
 
 class BookingStatus(StrEnum):

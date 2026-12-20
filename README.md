@@ -10,7 +10,7 @@ The name is the promise: a reservation hold that holds fast.
 ## Guarantees
 
 1. **No double-booking.** No two active bookings overlap on the same resource. A Postgres exclusion constraint enforces this, so it holds however many requests race for the same slot.
-2. **Tenant isolation.** A user can never read or change another organisation's data. Every request carries a signed access token, every query on tenant data is scoped to an organisation the caller belongs to, and requests from outside it return `404`, so they leak nothing.
+2. **Tenant isolation.** A user can never read or change another organisation's data. Every request carries a signed access token, every query on tenant data is scoped to an organisation the caller belongs to, and requests from outside it return `404`, so they leak nothing. Two things do show, as Security describes: whether a slug is taken, since slugs are public handles, and, by timing, whether an organisation exists whose id an outsider already holds.
 3. **Holds expire.** A booking that costs something holds its slot for 10 minutes. If it is not paid for by then, a background job expires it and frees the slot, and a charge whose success arrives later is refunded in full.
 4. **Retrying is safe.** A booking request sent again with the same `Idempotency-Key` returns the booking the first request made, however many copies arrive at once.
 5. **Background work survives crashes.** A job runs inside the transaction that claimed it, so a worker killed mid-job leaves the job to run again, with none of its database work lost or applied twice. An event is published exactly when the change it announces commits, and a service that receives it twice acts on it once (ADR-0015). An email is the one exception: once the mail server has accepted it, anything that stops the notifications service's job committing, such as its worker dying, its database connection dropping or the server's reply arriving too late, makes the next attempt send it again (ADR-0012).
@@ -173,7 +173,7 @@ A booking must:
 2. fall within the location's opening hours on a single day, so there are no overnight bookings;
 3. start no earlier than now and at most 30 days from today;
 4. not overlap an active booking of the same resource. Postgres enforces this rule itself, so it holds even when many requests arrive at once;
-5. leave its booker with at most 30 upcoming bookings in the organisation, held or confirmed ones that have not ended: about one a day across the horizon, so that no one can claim most of an organisation's calendar. A member's bookings in an organisation take turns on a lock of their own, so that two at once cannot both pass the count.
+5. leave its booker with at most 30 upcoming bookings in the organisation, held or confirmed ones that have not ended: about one a day across the horizon, so that no one can claim most of an organisation's calendar in small pieces. A booking may fill a whole day's opening hours, though, so in an organisation with a single resource one member can still hold most of the horizon's days. A member's bookings in an organisation take turns on a lock of their own, so that two at once cannot both pass the count.
 
 A booking costs the resource's hourly price for the time that actually elapses, rounded half up to a whole minor unit.
 
@@ -355,6 +355,132 @@ Security events have lines of their own, so that alerting can watch for them. Th
 | `WARNING` | `A request over the <limit> limit was refused` | A request is answered `429`. The line names the limit, not the key it counts, which may be an email address. A `503` has a line of its own, `Redis could not count a hit on the <limit> limit; refusing it` |
 | `ERROR` | `An unreadable delivery (routing key <type>, message id <id>) was kept as dead job <id>` | A delivery that is not an envelope the service can store has been kept as a dead job |
 | `INFO` | `User <id> registered`, `User <id> verified their email address`, `User <id> logged in, starting sign-in <id>`, `User <id> logged out of sign-in <id>`, `User <id> changed their password, ending every sign-in of theirs`, `User <id> logged out everywhere` | Each has happened |
+
+## Security
+
+Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, and what is still planned: in the dependency audits that complete Phase 7's CI, or in the staging deploy, whose VM, TLS proxy and secrets do not exist yet.
+
+### A01:2025 Broken Access Control
+
+- **Controls.** Every endpoint except `/health`, the documentation, registering, opening a verification link, logging in, refreshing and logging out needs an access token, which names only the user: roles are read from the database on every request, so removing a member or changing a role takes effect at once. Every organisation-scoped use case checks the caller's membership, at the role the Roles table gives; changing or removing a member locks the organisation's row first (see Accepted). Every query on tenant data is scoped to the caller's organisation or to the caller, and composite foreign keys keep every resource and booking inside its tenant. Outsiders get the same `404` as for an organisation that does not exist, and a permission matrix calls every organisation endpoint as five kinds of caller. Request bodies refuse unknown fields, cursors and idempotency keys can only narrow a query that is already scoped, and the API sends no CORS headers. Nothing fetches a URL that a user can influence, so there is no server-side request to forge.
+- **Fixed.** A member can leave an organisation, with `DELETE …/members/me`; before, only its owners and admins could remove anyone.
+- **Accepted.**
+  - Organisation slugs are unique across Holdfast, so trying to create one tells a signed-in user whether a slug is taken: slugs are public handles, as a name in a URL is.
+  - Owners and admins add an existing account by its email address without asking it: they manage their own organisations' members. Adding is rate-limited, and the member can leave.
+  - Changing or removing a member locks the organisation's row before checking the caller's membership, and paying for or cancelling a booking locks its row before checking that the caller may see it. Each lock lasts one short transaction ending in a `404`. So an outsider who knows an organisation's id can make its membership changes, its new locations and changes to the organisation itself wait a moment, and can tell from the timing that the organisation exists.
+  - `Location` headers are absolute URLs built from the request's own host and scheme. They go back only to the client that sent the request, and no response is ever cached.
+- **Planned for staging.** Each process gets credentials of its own, with no more rights than it uses: a role that owns the schema for the migrations, and one that can only read and write rows for the API and the workers; a RabbitMQ user for each service; and a password on Redis.
+
+### A02:2025 Security Misconfiguration
+
+- **Controls.** Locally, every published port listens on `127.0.0.1` only, and nothing publishes the notifications and payments databases, Redis or RabbitMQ's AMQP port. Each process gets only the settings it uses, no secret has a default, and a refused setting is never printed. The image is built in stages, holds one service without development tools, and runs as an unprivileged user. Debug is off: an unexpected error answers a generic `500`, and its traceback goes only to the log. Every response carries the security headers, and no `Server` header; `X-Forwarded-For` is trusted only from the proxies `FORWARDED_ALLOW_IPS` names; and Ruff's security rules run on every build.
+- **Fixed.** A request body may be at most 16 KiB. A larger one is refused with `413` before anything reads it if its length is announced, and as soon as it passes the limit if it is streamed; before, one request could make the API buffer gigabytes.
+- **Accepted.**
+  - `/docs` and the OpenAPI schema are public in every environment, as a demonstration. The repository is public, so the schema reveals nothing new; for the page's script, see A08.
+  - A body of up to 16 KiB is read and parsed before a rate limit can refuse its request. A streamed body sent to a route that takes none is never read, and so never limited, nor buffered.
+  - Nothing caps concurrent connections yet: the API sets no limit of its own, and the staging proxy that is to cap them does not exist yet.
+- **Planned for staging.**
+  - The VM's firewall lets through only the TLS proxy and SSH, the proxy caps connections, body sizes and timeouts, and RabbitMQ's, Mailpit's and Jaeger's interfaces are reached through SSH tunnels.
+  - Every secret is random per environment and comes from an env file on the VM, never from `compose.yaml`.
+  - Each service gets a Compose network of its own.
+  - The containers run read-only, without Linux capabilities, with memory, CPU and process limits, a restart policy and rotated logs.
+  - Real email leaves over STARTTLS with authentication, or stays in Mailpit.
+
+### A03:2025 Software Supply Chain Failures
+
+- **Controls.** `uv.lock` pins every third-party package to an exact version, with the sha256 of every file, and the workspace's own packages never come from an index. CI installs with `--locked`, the image with `--frozen` and then `--locked`, and a pre-commit hook refuses a stale lock. Images hold no development dependencies, and take Python only from the base image and uv at an exact version. The local hooks run the same locked tools as CI, which runs on GitHub-hosted runners; the generic ones, such as the whitespace checks, come from the pre-commit-hooks repository at a tag, and CI does not run them.
+- **Planned with the dependency audits.**
+  - `pip-audit` checks the locked dependencies on every build, and Dependabot proposes updates to them, to the base images and to the GitHub Actions.
+  - Actions, the hook repository and base images are pinned by commit or digest rather than by tag, and checkout leaves no token behind for later steps.
+  - CI pins its uv and Python versions.
+- **Planned for staging.** Each image is built once on `main` with an SBOM and its build provenance, scanned, and deployed by digest.
+
+### A04:2025 Cryptographic Failures
+
+- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast.
+- **Accepted.**
+  - Access tokens carry no audience, issuer or type. One service issues and checks them with one key, and every other token Holdfast makes is a random string rather than a JWT, so nothing else can pass for one.
+  - Locally, email and the connections between the containers are unencrypted, on one host's Docker network.
+  - A verification link's token travels in clear in the message that carries the email, through the outbox, RabbitMQ and the notifications service's job table, where a dead job keeps it; and the access line and the trace of the request that opens the link record it (ADR-0021).
+- **Planned for staging.**
+  - The TLS proxy terminates TLS 1.2 or later, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
+  - `JWT_SECRET`, like every other secret, is random and kept on the VM.
+  - The VM's disks are encrypted, and dead jobs, which keep personal data, are deleted after a retention period.
+  - The dependency audits cover the cryptography and authentication libraries and the base image.
+
+### A05:2025 Injection
+
+- **Controls.** Every query is built with SQLAlchemy and takes user input only as bound parameters; the only raw SQL is constants. Ruff's security rules flag SQL built from strings, shells and the like on every build. Emails are plain text, and none of their headers can carry a line break. Every line the API and the workers log is a JSON object, so no input can forge one; the migrations' few warnings are plain text, with no request input in them. No user input chooses a message type, a routing key or a job kind, messages are parsed only by pydantic with bounded nesting, and every string in a request has a bound.
+- **Fixed.** Names and addresses are one line of text, without control characters, so that none can pass for a line of Holdfast's own in an email or a log. NUL characters and lone surrogates, which ended in a `500`, are refused with `422`.
+- **Accepted.** A name or an address can still hold a web address, which a mail client may show as a link: it comes from the organisation's own owners and admins.
+- **Planned for staging.** The API and the workers connect as a role that can only read and write rows, so that an injection, were one ever introduced, could neither change the schema nor run commands.
+
+### A06:2025 Insecure Design
+
+- **Controls.** The server enforces every booking rule in the location's local time, an exclusion constraint makes double-booking impossible, and the server computes every price. Paying is idempotent and only for a live hold, a late charge is refunded, refunds are whole, and holds expire on their own. Every list pages by keyset, at most 100 items at a time, and logging in, registering and booking are rate-limited before the database is touched.
+- **Fixed.**
+  - Creating organisations, locations and resources, adding members and refreshing tokens are rate-limited, per client and per user or per sign-in.
+  - A member may hold at most 30 upcoming bookings in an organisation.
+  - A member may book only once their email address is verified, so that Holdfast no longer sends booking emails to an address that someone else registered: such an address gets only the verification link, and at most 5 more a day if the account asks (ADR-0021).
+  - A request body may be at most 16 KiB (A02).
+- **Accepted.**
+  - Adding a member needs no consent from the account, and its answer shows whether an address has an account; adding is rate-limited, and the member can leave.
+  - An account registered with someone else's address keeps it, since an unverified account never lapses.
+  - A currency code is checked for its shape, not against ISO 4217, and cannot change: a typo is the owner's own, and costs no one else.
+  - A booking may fill a whole day's opening hours, so the cap of 30 still lets one member hold most of the horizon's days in an organisation with a single resource.
+  - The refresh limit counts per sign-in, every login starts a new sign-in, and each keeps its used tokens until it ends, 30 days after logging in. The limits that guard the database let requests through unlimited while Redis cannot count (ADR-0020).
+  - Bookings made before verification existed keep sending their emails, whoever made them (ADR-0021).
+- **Planned for staging.** Each service gets a RabbitMQ user of its own (A08).
+
+### A07:2025 Authentication Failures
+
+- **Controls.** A login with an unknown address gets the same answer as a wrong password, after the same work. Logging in is limited per address and per client, registering per client, and both are refused while Redis cannot count. Passwords are 12 to 128 characters and hashed whole. Refresh tokens rotate on every use, and sending a used one ends its sign-in. Roles live in the database, not in the token.
+- **Fixed.**
+  - Registering emails a link that verifies the address, and an account may book only once it is verified (ADR-0021).
+  - A user can change their password, given the current one, which ends every sign-in of theirs, or end them all with `POST /auth/logout-all`, and a sign-in lasts at most 30 days from logging in, however often it is refreshed.
+  - Adding members, the one way a signed-in user could check, without limit, whether an address has an account, is rate-limited.
+  - The hash that unknown addresses are checked against is made off the event loop.
+- **Accepted.**
+  - No multi-factor authentication, even for owners and admins.
+  - Registering an address that already has an account answers `409`, so anyone can check whether an address has one, 20 times an hour from one client.
+  - Anyone who knows an address can keep its account from logging in for up to 15 minutes at a time, as often as they like, by spending its 10 attempts (ADR-0020).
+  - New passwords are not checked against lists of common or breached ones; the 12-character minimum, Argon2id and the login limits slow guessing instead.
+  - An access token already issued lasts out its 15 minutes after a password change or a logout (ADR-0008).
+  - Opening a verification link verifies the address, so a mail scanner that opens every link verifies it without its owner (ADR-0021).
+  - A login that races another login of the same account, while the account's hash is upgraded to new Argon2 settings, fails once with the right password.
+
+### A08:2025 Software or Data Integrity Failures
+
+- **Controls.** A message exists exactly when its change commits, is published with confirms and persistent delivery, and is acted on once. Every delivery is checked before it is stored, and one that cannot be read is kept as a dead job. Each handler validates what it reads, and the saga refuses outcomes it did not ask for. Pact checks every contract between the services on every build, nothing is deserialised but JSON, and CI runs with a read-only token.
+- **Accepted.** `/docs` loads Swagger UI from jsdelivr at its latest 5.x release, without subresource integrity. Its content security policy admits nothing else, but a release or a CDN gone bad would run on the API's origin and could read a token pasted into the page.
+- **Planned for staging.**
+  - Each service connects to RabbitMQ as a user of its own, the relay marks each message with that user, and a consumer accepts each type of message only from the service that owns it. A stolen worker credential could then no longer forge another service's messages, such as a payment's outcome.
+  - The deploy builds each image once on `main`, attests it and deploys it by digest, and only the deploy job holds the credentials that publish images and reach the VM.
+
+### A09:2025 Security Logging and Alerting Failures
+
+- **Controls.** The API and every worker write each record as one line of JSON that names its trace (Logs), uvicorn's access line records every request that gets an answer, and a booking's requests lead to every line they set off. Durable records outlive the logs: the payments ledger, the provider's books, and dead jobs with their last error.
+- **Fixed.**
+  - Failed logins, used refresh tokens sent again, refusals over a rate limit and unreadable messages have lines of their own, and so do registrations, verifications, logins, logouts and password changes (Security events, under Logs).
+  - Every line the API writes names the request's client, even when uvicorn writes no access line.
+  - A database error no longer carries the values bound to it, such as password hashes, into logs, spans and job errors, and a refused setting is never printed.
+- **Accepted.**
+  - Apart from the security events, no line or span names the user behind a request. A privileged change, such as a role change, leaves no line of its own, and a `403` leaves only its access line, which names no user, unless it refused a password change; the database shows what is, not who changed it.
+  - A payment's outcome has no line of its own, and the ledger keeps no time of a refund; the provider's books do.
+  - The traceback of an unexpected database error can quote Postgres's DETAIL line, which may hold a value, such as an email address. An email the mail server refuses keeps its recipient's address in its job's last error, its log line and the trace of its attempt.
+- **Planned for staging.** Logs are shipped off the VM, rotated and kept for a set period. Alerts fire on any ERROR line; the first failure of a money job; Redis failing to count; bursts of `401`, `429` and `503` on `/auth`; used refresh tokens and unreadable messages; `/health` failing; and containers restarting.
+
+### A10:2025 Mishandling of Exceptional Conditions
+
+- **Controls.** An unexpected error answers a generic `500` while its traceback goes to the log, and a validation problem points at its input without repeating it. Every outside dependency is bounded: Redis by half a second, RabbitMQ by connection and confirm timeouts, mail and the payment provider by deadlines of their own. Failing work is retried and then kept as a dead job, every use case is one transaction with its jobs and messages, and a malformed or forged token is refused rather than raising.
+- **Fixed.**
+  - The API waits at most 5 seconds for a database connection and 10 for a statement, and answers while the database is away with `503` and `Retry-After` instead of a `500`.
+  - Booking times within a day of the years 1 and 9999 are refused, and an availability date there, or a day whose opening hours the UTC calendar or daylight saving move off it, shows the location closed, instead of raising.
+  - An invalid time zone is refused without repeating what was sent.
+- **Accepted.**
+  - A money job still dies after about four hours of failing, leaving its booking charging or refunding until someone replays it, as Background work describes.
+  - A job that crashes its worker's process, rather than raising, rolls back its own failure count with everything else, so it never becomes dead, and runs again each time a worker takes it (ADR-0012).
+- **Planned for staging.** Alerts fire on dead jobs, and on a money job's first failure (A09).
 
 ## Testing
 
@@ -709,7 +835,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0009: Roles belong to memberships, and services enforce them</strong> (Accepted, 2026-11-08)</summary>
+<summary><strong>ADR-0009: Roles belong to memberships, and services enforce them</strong> (Accepted, 2026-11-08; amended 2026-12-20)</summary>
 
 **Context.** One user can belong to several organisations with a different role in each. Permission checks must live in the service layer, not only in routers, and tenant isolation must leak nothing to outsiders.
 
@@ -721,7 +847,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 
 **Decision.** Option 3. Every organisation-scoped use case starts with `require_membership`, which reports outsiders as `404`, exactly like an organisation that does not exist, and members below the required role as `403`. The rules about who may manage whom and who sees every booking live in the domain's `Membership`. Any change to memberships first locks the organisation's row, so two owners who step down at the same moment cannot leave it without an owner.
 
-**Consequences.** A permission matrix calls every organisation endpoint as five kinds of caller, and a test fails when a new endpoint is missing from it. Every service function takes the caller's id. Outsiders cannot tell an organisation that exists from one that does not.
+**Consequences.** A permission matrix calls every organisation endpoint as five kinds of caller, and a test fails when a new endpoint is missing from it. Every service function takes the caller's id. Outsiders cannot tell an organisation that exists from one that does not. *Amended 2026-12-20:* except by timing. Changing or removing a member locks the organisation's row before the membership check, so an outsider who already holds an organisation's id gets their `404` a little later when the organisation exists (Security, A01).
 
 </details>
 
