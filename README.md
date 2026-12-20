@@ -46,14 +46,14 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Email | Sent by the notifications service over SMTP, from the standard library; Mailpit catches it locally |
 | Observability | OpenTelemetry traces, exported over OTLP to Jaeger, and logs as lines of JSON that name their trace |
 | Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ, Redis and Mailpit, never SQLite), Pact for the messages between services |
-| Quality gates | Ruff, mypy (strict), import-linter, pre-commit |
+| Quality gates | Ruff, mypy (strict), import-linter, pre-commit, pip-audit |
 | Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
 | Local environment | Docker Compose, Make |
-| CI | GitHub Actions |
+| CI | GitHub Actions, and Dependabot for updates |
 
 ## Getting started
 
-Prerequisites: [Docker](https://docs.docker.com/get-docker/), [uv](https://docs.astral.sh/uv/) and GNU Make.
+Prerequisites: [Docker](https://docs.docker.com/get-docker/), [uv](https://docs.astral.sh/uv/) 0.13, from 0.13.6, and GNU Make.
 
 ```bash
 git clone https://github.com/remoshan/holdfast-booking-platform.git
@@ -81,6 +81,7 @@ The booking service's Postgres listens on `127.0.0.1:54320` for local tools, wit
 | `make contracts` | Write each receiving service's contracts to `pacts/`, from its tests |
 | `make test` | Run the test suites, after `make contracts` (needs Docker for Testcontainers) |
 | `make check` | Lint, type-check and test: what CI runs, before it checks that the tests left `pacts/` as committed |
+| `make audit` | Check every third-party package in `uv.lock`, for every platform, against the vulnerabilities PyPI lists, with pip-audit: CI runs it on every build, and a workflow of its own every Monday |
 
 Run `uv sync` from the repository root. In a service's folder it would install only that service and remove the shared development tools, pre-commit among them, until the next sync from the root.
 
@@ -358,7 +359,7 @@ Security events have lines of their own, so that alerting can watch for them. Th
 
 ## Security
 
-Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, and what is still planned: in the dependency audits that complete Phase 7's CI, or in the staging deploy, whose VM, TLS proxy and secrets do not exist yet.
+Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, and what is still planned for the staging deploy, whose VM, TLS proxy and secrets do not exist yet.
 
 ### A01:2025 Broken Access Control
 
@@ -388,16 +389,21 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 
 ### A03:2025 Software Supply Chain Failures
 
-- **Controls.** `uv.lock` pins every third-party package to an exact version, with the sha256 of every file, and the workspace's own packages never come from an index. CI installs with `--locked`, the image with `--frozen` and then `--locked`, and a pre-commit hook refuses a stale lock. Images hold no development dependencies, and take Python only from the base image and uv at an exact version. The local hooks run the same locked tools as CI, which runs on GitHub-hosted runners; the generic ones, such as the whitespace checks, come from the pre-commit-hooks repository at a tag, and CI does not run them.
-- **Planned with the dependency audits.**
-  - `pip-audit` checks the locked dependencies on every build, and Dependabot proposes updates to them, to the base images and to the GitHub Actions.
-  - Actions, the hook repository and base images are pinned by commit or digest rather than by tag, and checkout leaves no token behind for later steps.
-  - CI pins its uv and Python versions.
-- **Planned for staging.** Each image is built once on `main` with an SBOM and its build provenance, scanned, and deployed by digest.
+- **Controls.** `uv.lock` pins every third-party package to an exact version, with the sha256 of every file, and the workspace's own packages never come from an index. Any uv from 0.13.6 to before 0.14, as CI and the image run, builds them with the backend it bundles; another uv would fetch that backend from PyPI, outside the lock. CI installs with `--locked`, the image with `--frozen` and then `--locked`, and a pre-commit hook refuses a stale lock. Images hold no development dependencies, and take Python only from the base image. CI runs on GitHub-hosted runners, and the local hooks run the same locked tools as CI, apart from the lock check, which runs the developer's own uv; the generic ones, such as the whitespace checks, come from the pre-commit-hooks repository, and CI does not run them.
+- **Fixed.**
+  - `pip-audit` checks every third-party package in the lock, for every platform and development tools included, against the vulnerabilities PyPI lists, on every build, and every Monday in a workflow of its own (`make audit`). GitHub disables that weekly workflow once a public repository has gone 60 days without activity, until someone enables it again; CI itself has no schedule, so that it stays on. Its first run found known vulnerabilities in two packages, both now upgraded: dnspython, which email-validator brings into the booking and notifications services, though its flaw needed a DNS zone file, which Holdfast never parses; and filelock, which only development tools use.
+  - Dependabot proposes updates every week to the locked packages, the images the Dockerfile starts from, the actions and the hook repository, once a release is three days old. It keeps the image on Python 3.14, the version CI tests: moving to a newer Python is a change of its own.
+  - The actions and the hook repository are pinned by commit, and the base image and uv's image by digest, rather than by tags that can move; and builds no longer fetch the Dockerfile frontend, `docker/dockerfile:1`, from a tag.
+  - CI installs uv 0.13.12, which setup-uv checks against the checksum it carries, and Python 3.14.10, and its checkout leaves no token behind for the steps after it.
+- **Accepted.**
+  - pip-audit knows only Python packages. The base image's Debian packages are not scanned until staging, though each new digest Dependabot proposes brings their fixes.
+  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, and those the test suites start follow their tags, such as `postgres:18-alpine`, so a pull can bring any newer release that the tag covers.
+  - Dependabot moves neither CI's uv and Python, nor the members' `uv_build` bounds, nor the image's uv past its patch releases. uv builds the members with the backend it bundles only while those bounds admit it, so a new minor uv moves them all by hand, together.
+- **Planned for staging.** Each image is built once on `main` with an SBOM and its build provenance, scanned, and deployed by digest, and the images Compose runs beside it are pinned by digest too.
 
 ### A04:2025 Cryptographic Failures
 
-- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast.
+- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast. pip-audit checks argon2-cffi and PyJWT, like every third-party package in the lock, on every build (A03).
 - **Accepted.**
   - Access tokens carry no audience, issuer or type. One service issues and checks them with one key, and every other token Holdfast makes is a random string rather than a JWT, so nothing else can pass for one.
   - Locally, email and the connections between the containers are unencrypted, on one host's Docker network.
@@ -406,7 +412,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - The TLS proxy terminates TLS 1.2 or later, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
   - `JWT_SECRET`, like every other secret, is random and kept on the VM.
   - The VM's disks are encrypted, and dead jobs, which keep personal data, are deleted after a retention period.
-  - The dependency audits cover the cryptography and authentication libraries and the base image.
+  - The images are scanned, the base image's OpenSSL and other system libraries included (A03).
 
 ### A05:2025 Injection
 

@@ -12,14 +12,23 @@ concurrency:
 permissions:
   contents: read
 
+# CI's Python, and the uv version each setup-uv step installs, are bumped by hand, here and in the
+# weekly audit: Dependabot updates the actions, the lock, the images and the hooks, but not these.
+env:
+  UV_PYTHON: "3.14.10"
+
 jobs:
   check:
     name: Lint, type-check and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
           enable-cache: true
       - run: uv sync --locked
       - run: make check
@@ -30,11 +39,27 @@ jobs:
           git status --porcelain -- pacts
           test -z "$(git status --porcelain -- pacts)"
 
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: true
+      - run: make audit
+
   image:
     name: Build container image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: docker build --build-arg SERVICE=bookings .
       - run: docker build --build-arg SERVICE=notifications .
       - run: docker build --build-arg SERVICE=payments .

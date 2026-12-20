@@ -1,0 +1,43 @@
+# Every week, Dependabot proposes updates to the packages in uv.lock, the images the Dockerfile
+# starts from, the actions the workflows run and the pre-commit hooks, each release at least three
+# days old, its default wait. uv's own minor version moves by hand: uv builds the workspace's
+# members with the backend it bundles only while their uv_build bounds admit it, so those bounds,
+# the Dockerfile's uv and CI's uv change together.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    # The packages the projects declare, and the ones the lock holds for them, which by default
+    # only security updates would touch.
+    allow:
+      - dependency-type: all
+    ignore:
+      - dependency-name: uv_build
+    # One pull request a week for the minor and patch releases; each major release has its own.
+    groups:
+      python-packages:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # CI tests Python 3.14: moving the image to a newer Python is a change of its own.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,6 +1,6 @@
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
       - id: check-merge-conflict
       - id: check-toml
@@ -10,7 +10,8 @@ repos:
         exclude: ^pacts/
       - id: trailing-whitespace
 
-  # Local hooks run the project's own locked tool versions, so they match CI exactly.
+  # Local hooks run the project's own locked tools, the ones CI runs, apart from the lock check,
+  # which runs the developer's own uv.
   - repo: local
     hooks:
       - id: uv-lock

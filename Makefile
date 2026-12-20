@@ -9,7 +9,7 @@ IN_MESSAGING = uv run --all-packages --directory libs/messaging
 IN_OBSERVABILITY = uv run --all-packages --directory libs/observability
 IN_SAGA = uv run --all-packages --directory tests/saga
 
-.PHONY: install up down migrate seed explain format imports lint typecheck contracts test check
+.PHONY: install up down migrate seed explain format imports lint typecheck contracts test check audit
 
 install:
 	uv sync
@@ -73,3 +73,14 @@ test: contracts
 	$(IN_SAGA) pytest
 
 check: lint typecheck test
+
+# pip-audit checks every third-party package in the lock against the vulnerabilities PyPI lists.
+# uv exports the lock in the standard pylock format, whose platform markers pip-audit leaves alone,
+# so that a Linux build also checks the packages only Windows installs: from a requirements file it
+# would skip them. pip-audit reads such lock files only from a folder, every pylock.toml and
+# pylock.*.toml in it, so the export goes to a folder of its own.
+AUDIT_FOLDER = $(or $(TEMP),/tmp)/holdfast-audit
+
+audit:
+	uv export --locked --all-packages --no-emit-workspace --quiet --format pylock.toml --output-file "$(AUDIT_FOLDER)/pylock.toml"
+	uv run pip-audit --locked --strict "$(AUDIT_FOLDER)"

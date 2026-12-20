@@ -1,0 +1,32 @@
+name: Weekly audit
+
+# Audits the lock every Monday, so that a vulnerability disclosed since the last build fails too.
+# GitHub disables a workflow with a schedule once a public repository has gone 60 days without
+# activity, until someone enables it again: CI has none, so that pull requests and pushes are
+# always checked.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The same Python and uv as CI, bumped with them.
+env:
+  UV_PYTHON: "3.14.10"
+
+jobs:
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: true
+      - run: make audit
