@@ -32,11 +32,16 @@ def test_a_failed_job_is_retried_after_a_delay_that_doubles_each_time() -> None:
     assert job.last_error == "SMTPConnectError: the mail server is down"
 
 
-def test_a_job_that_fails_for_the_last_time_is_dead() -> None:
-    job = _job(attempts=MAX_ATTEMPTS - 1).fail("NotFoundError: gone", NOW)
+def test_a_job_that_fails_for_the_last_time_is_dead_from_then_on() -> None:
+    """Its retention counts from its death, not from when it was due, which may be long before if
+    no worker was running."""
+    died_at = NOW + timedelta(days=40)
 
-    assert (job.status, job.attempts, job.last_error) == (
+    job = _job(attempts=MAX_ATTEMPTS - 1).fail("NotFoundError: gone", died_at)
+
+    assert (job.status, job.attempts, job.run_at, job.last_error) == (
         JobStatus.DEAD,
         MAX_ATTEMPTS,
+        died_at,
         "NotFoundError: gone",
     )

@@ -1,8 +1,9 @@
 """The job queue against a real Postgres: retries until a job dies, a savepoint that undoes only a
-failing job's own writes, workers that pass over each other's jobs, a kind nobody handles, and the
-replay that brings a dead job back."""
+failing job's own writes, workers that pass over each other's jobs, a kind nobody handles, the
+replay that brings a dead job back, and the deletion of jobs long dead."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +16,7 @@ from holdfast.messaging.jobs import (
     MAX_ATTEMPTS,
     Payload,
     claim_next,
+    delete_old_dead_jobs,
     enqueue,
     run_next_job,
 )
@@ -136,6 +138,48 @@ async def test_a_dead_job_requeued_as_the_readme_shows_runs_once_more(
 
     assert runs == 1
     assert await stored_jobs() == []
+
+
+async def test_jobs_dead_for_more_than_30_days_are_deleted_and_counted_in_the_log(
+    sessions: Sessions, stored_jobs: StoredJobs, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A queued job stays however overdue it is, as after a long outage: it has yet to run."""
+    now = datetime.now(UTC)
+    await _queue(sessions, "overdue", now - timedelta(days=31))
+    for kind, days_dead in (("charge", 31), ("charge", 40), ("email", 31), ("recent", 29)):
+        await _queue(sessions, kind, now - timedelta(days=days_dead))
+    async with sessions() as session, session.begin():
+        await session.execute(
+            update(JobRecord).where(JobRecord.kind != "overdue").values(status=JobStatus.DEAD)
+        )
+
+    async with sessions() as session:
+        await delete_old_dead_jobs(session)
+        await delete_old_dead_jobs(session)
+
+    assert [job.kind for job in await stored_jobs()] == ["overdue", "recent"]
+    assert sorted((record.levelno, record.getMessage()) for record in caplog.records) == [
+        (logging.WARNING, "Deleted charge jobs that had been dead for 30 days: 2"),
+        (logging.WARNING, "Deleted email jobs that had been dead for 30 days: 1"),
+    ]
+
+
+async def test_a_long_dead_job_someone_holds_is_left_rather_than_waited_for(
+    sessions: Sessions, stored_jobs: StoredJobs
+) -> None:
+    """An operator may leave a transaction open that runs the job again, and must not hold up the
+    worker, which would wait for them even when told to stop."""
+    await _queue(sessions, "held", datetime.now(UTC) - timedelta(days=31))
+    async with sessions() as session, session.begin():
+        await session.execute(update(JobRecord).values(status=JobStatus.DEAD))
+
+    async with sessions() as operator, operator.begin():
+        await operator.execute(update(JobRecord).values(status=JobStatus.QUEUED))
+        async with asyncio.timeout(WAIT_SECONDS), sessions() as session:
+            await delete_old_dead_jobs(session)
+
+    [job] = await stored_jobs()
+    assert job.status is JobStatus.QUEUED
 
 
 async def _queue(sessions: Sessions, kind: str, run_at: datetime, minutes_overdue: int = 0) -> None:

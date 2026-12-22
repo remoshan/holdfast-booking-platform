@@ -20,7 +20,7 @@ from aio_pika.abc import AbstractConnection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from holdfast.messaging.inbox import UNREADABLE, consume, forget_received, receive_again
-from holdfast.messaging.jobs import Handler, run_next_job
+from holdfast.messaging.jobs import Handler, delete_old_dead_jobs, run_next_job
 from holdfast.messaging.outbox import PUBLISH_TIMEOUT, get_exchange, relay
 
 POLL_INTERVAL = timedelta(seconds=1)
@@ -76,7 +76,7 @@ async def run_worker(
     `jobs` has a handler for each kind of the service's own jobs, and `longest_job` is how long
     the slowest of them, or of its message handlers, can take."""
     handlers = dict(jobs)
-    chores = list(daily)
+    chores = [delete_old_dead_jobs, *daily]
     if messaging is not None and messaging.messages:
         if clashes := handlers.keys() & messaging.messages.keys():
             raise ValueError(f"Both a job kind and a message type: {', '.join(sorted(clashes))}.")

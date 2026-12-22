@@ -26,7 +26,7 @@ class JobStatus(StrEnum):
     QUEUED = auto()
     DEAD = auto()
     """Failed MAX_ATTEMPTS times, or a delivery that could not be read. The job is kept, with its
-    last error, until someone requeues or deletes it."""
+    last error, until someone requeues it or DEAD_JOB_RETENTION has passed."""
 
 
 class Base(DeclarativeBase):
@@ -65,6 +65,7 @@ class JobRecord(Base):
     attempts: Mapped[int]
     """How many times the job has failed."""
     run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    """When the job is due or, once it is dead, when its last attempt began."""
     last_error: Mapped[str | None]
     # SQL NULL, rather than JSON's null, when the work that queued the job was in no trace.
     trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))

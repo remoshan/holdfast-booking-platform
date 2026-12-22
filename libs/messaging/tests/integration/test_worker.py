@@ -11,13 +11,13 @@ from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging import inbox, worker
 from holdfast.messaging.jobs import Handler, Payload, enqueue, run_next_job
 from holdfast.messaging.outbox import publish
-from holdfast.messaging.records import ReceivedMessageRecord
+from holdfast.messaging.records import JobRecord, JobStatus, ReceivedMessageRecord
 from holdfast.messaging.worker import (
     DailyTask,
     Messaging,
@@ -37,12 +37,16 @@ class Ping(BaseModel):
 async def test_a_worker_without_messaging_runs_its_jobs_and_daily_chores(
     database_url: str, sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """It needs no broker at all, and does its chores as soon as it starts."""
+    """It needs no broker at all, and does its chores as soon as it starts, deleting jobs long dead
+    among them."""
     ran: list[str] = []
 
     async def chore(session: AsyncSession) -> None:
         ran.append("chore")
 
+    async with sessions() as session, session.begin():
+        await enqueue(session, "long_dead", {}, datetime.now(UTC) - timedelta(days=31))
+        await session.execute(update(JobRecord).values(status=JobStatus.DEAD))
     await _queue(sessions, "local")
 
     async with running(_worker(database_url, {"local": _recorder(ran)}, daily=[chore])):

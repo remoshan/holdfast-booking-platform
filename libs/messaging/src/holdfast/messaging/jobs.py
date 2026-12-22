@@ -1,5 +1,6 @@
 """The job queue: work that runs after the transaction that queued it commits, and is retried until
-it succeeds or has failed MAX_ATTEMPTS times.
+it succeeds or has failed MAX_ATTEMPTS times. A job that failed them all is dead: it is kept for
+DEAD_JOB_RETENTION, so that someone can run it again, and then deleted.
 
 A job runs inside the transaction that claimed it, and its writes commit together with its removal
 from the queue. However the worker stops, a job's database work is never lost and never applied
@@ -8,6 +9,7 @@ happen again: if the worker stops after one and before the commit, the next atte
 """
 
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -15,7 +17,7 @@ from typing import Any
 from uuid import UUID
 
 from opentelemetry.trace import SpanKind, StatusCode
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging import tracing
@@ -25,6 +27,9 @@ from holdfast.messaging.tracing import TraceContext
 MAX_ATTEMPTS = 10
 FIRST_RETRY_DELAY = timedelta(seconds=30)
 """Each retry waits twice as long as the one before, so ten attempts span about four hours."""
+DEAD_JOB_RETENTION = timedelta(days=30)
+"""Long enough to notice a dead job, fix its cause and run it again. Its payload and its last error
+can hold personal data, such as an email address, so it is not kept for ever."""
 
 type Payload = dict[str, Any]
 type Handler = Callable[[AsyncSession, Payload, datetime], Awaitable[None]]
@@ -44,6 +49,7 @@ class Job:
     attempts: int
     """How many times the job has failed."""
     run_at: datetime
+    """When the job is due or, once it is dead, when its last attempt began."""
     last_error: str | None
     trace_context: TraceContext | None
     """The trace of the work that queued the job, which each attempt continues."""
@@ -53,7 +59,9 @@ class Job:
         the job has failed MAX_ATTEMPTS times."""
         attempts = self.attempts + 1
         if attempts >= MAX_ATTEMPTS:
-            return replace(self, attempts=attempts, status=JobStatus.DEAD, last_error=error)
+            return replace(
+                self, attempts=attempts, status=JobStatus.DEAD, run_at=now, last_error=error
+            )
         retry_at = now + FIRST_RETRY_DELAY * 2 ** (attempts - 1)
         return replace(self, attempts=attempts, run_at=retry_at, last_error=error)
 
@@ -134,6 +142,34 @@ async def run_next_job(
             else:
                 _log_failure(*failure)
     return True
+
+
+async def delete_old_dead_jobs(session: AsyncSession) -> None:
+    """Delete the jobs that died more than DEAD_JOB_RETENTION ago. Nobody has run them again since,
+    so what they were to do will not happen now, and the log says how many of each kind that was.
+
+    A job that someone holds, such as an operator about to run it again, is left for the next day,
+    so that the worker never waits for them."""
+    old_dead_jobs = (
+        select(JobRecord.id)
+        .where(
+            JobRecord.status == JobStatus.DEAD,
+            JobRecord.run_at < func.now() - DEAD_JOB_RETENTION,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    async with session.begin():
+        kinds = await session.scalars(
+            delete(JobRecord).where(JobRecord.id.in_(old_dead_jobs)).returning(JobRecord.kind)
+        )
+        deleted = Counter(kinds)
+    for kind, count in deleted.items():
+        logger.warning(
+            "Deleted %s jobs that had been dead for %d days: %d",
+            kind,
+            DEAD_JOB_RETENTION.days,
+            count,
+        )
 
 
 async def _save_failure(session: AsyncSession, job: Job) -> None:

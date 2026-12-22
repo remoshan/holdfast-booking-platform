@@ -80,8 +80,9 @@ async def bury(
     now: datetime,
 ) -> UUID:
     """Keep an unreadable delivery as a dead job, with its body, its sender and why it could not be
-    read, so it is neither lost nor retried for ever, and return the job's id. Requeuing the job
-    reads the body again, as sent by the same user, in the trace in hand when it was buried."""
+    read, rather than lose it or retry it for ever, and return the job's id. Until it is deleted,
+    as every dead job is after DEAD_JOB_RETENTION, requeuing the job reads the body again, as sent
+    by the same user, in the trace in hand when it was buried."""
     job = JobRecord(
         kind=UNREADABLE,
         payload={"body": _storable_text(body.decode(errors="replace")), "sender": sender},
