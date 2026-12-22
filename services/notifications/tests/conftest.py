@@ -11,7 +11,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from httpx import AsyncClient
-from sqlalchemy import Connection, inspect, select, text
+from sqlalchemy import Connection, delete, inspect, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
@@ -22,6 +22,7 @@ from holdfast.notifications.mail import Mailer
 from holdfast.notifications.records import Base
 
 POSTGRES_IMAGE = "postgres:18-alpine"
+POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
 RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
 RABBITMQ_PORT = 5672
 MAILPIT_IMAGE = "axllent/mailpit:v1.33"
@@ -36,32 +37,56 @@ type BrokerUrl = Callable[[str], str]
 
 
 @pytest.fixture(scope="session")
-def database_url() -> Iterator[str]:
-    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
+def superuser_url() -> Iterator[str]:
+    """The test database, with the two roles deploy/postgres gives a service, migrated to head by
+    its owner. Only what the suite does to the database itself connects as the superuser."""
+    container = (
+        PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
+        .with_volume_mapping(POSTGRES_ROLES, "/docker-entrypoint-initdb.d/roles.sql")
+        .with_env("OWNER_PASSWORD", "owner")
+        .with_env("APP_PASSWORD", "app")
+    )
+    with container as postgres:
         url = postgres.get_connection_url()
         command.upgrade(_alembic_config(url), "head")
         yield url
 
 
+@pytest.fixture(scope="session")
+def database_url(superuser_url: str) -> str:
+    """The database as the worker connects to it: as the role that may only read and
+    write rows."""
+    return _as_role("app", superuser_url)
+
+
+def _as_role(role: str, superuser_url: str) -> str:
+    """The database's URL for its owner or its app role, whose password is its name."""
+    url = make_url(superuser_url)
+    role_url = url.set(username=f"{url.database}_{role}", password=role)
+    return role_url.render_as_string(hide_password=False)
+
+
 @pytest.fixture
-async def alembic_config(database_url: str) -> AsyncIterator[Config]:
+async def alembic_config(superuser_url: str) -> AsyncIterator[Config]:
     """Runs migrations against the test database, through asyncio.to_thread: Alembic's env.py
     starts an event loop of its own. The schema is rebuilt from scratch afterwards."""
-    config = _alembic_config(database_url)
+    config = _alembic_config(superuser_url)
     yield config
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(superuser_url)
     try:
         async with engine.begin() as connection:
             await connection.execute(text("DROP SCHEMA public CASCADE"))
-            await connection.execute(text("CREATE SCHEMA public"))
+            # As Postgres makes it in a new database.
+            await connection.execute(text("CREATE SCHEMA public AUTHORIZATION pg_database_owner"))
+            await connection.execute(text("GRANT USAGE ON SCHEMA public TO PUBLIC"))
     finally:
         await engine.dispose()
     await asyncio.to_thread(command.upgrade, config, "head")
 
 
-def _alembic_config(database_url: str) -> Config:
+def _alembic_config(superuser_url: str) -> Config:
     config = Config(toml_file=str(PYPROJECT_PATH))
-    config.attributes["database_url"] = database_url
+    config.attributes["database_url"] = _as_role("owner", superuser_url)
     return config
 
 
@@ -75,12 +100,13 @@ async def sessions(database_url: str) -> AsyncIterator[Sessions]:
 
 
 def _empty_all_tables(connection: Connection) -> None:
-    """Empty every table the records describe that exists: a migration test can leave the schema
-    without them until its own cleanup rebuilds it."""
+    """Delete the rows of every table the records describe that exists, since the role may not
+    truncate one. A migration test can leave the schema without them until its own cleanup
+    rebuilds it."""
     existing = set(inspect(connection).get_table_names())
-    tables = [table.name for table in Base.metadata.sorted_tables if table.name in existing]
-    if tables:
-        connection.execute(text(f"TRUNCATE {', '.join(tables)}"))
+    for table in reversed(Base.metadata.sorted_tables):
+        if table.name in existing:
+            connection.execute(delete(table))
 
 
 @pytest.fixture

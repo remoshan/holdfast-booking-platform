@@ -20,7 +20,7 @@ import aio_pika
 from aio_pika.abc import AbstractConnection
 from httpx import ASGITransport, AsyncClient, Response
 from redis.asyncio import Redis
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from faults import FaultyLink
@@ -28,12 +28,15 @@ from holdfast.bookings import worker as bookings_worker
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.config import WorkerSettings as BookingsSettings
 from holdfast.bookings.main import create_app
+from holdfast.bookings.repositories.records import Base as BookingsBase
 from holdfast.bookings.repositories.records import BookingRecord
 from holdfast.messaging.records import JobRecord, JobStatus, OutboxRecord
 from holdfast.notifications import worker as notifications_worker
 from holdfast.notifications.config import WorkerSettings as NotificationsSettings
+from holdfast.notifications.records import Base as NotificationsBase
 from holdfast.payments import worker as payments_worker
 from holdfast.payments.config import WorkerSettings as PaymentsSettings
+from holdfast.payments.records import Base as PaymentsBase
 from holdfast.payments.records import ChargeRecord, ProviderChargeRecord
 
 type Json = dict[str, Any]
@@ -73,6 +76,12 @@ QUEUES = {
     Service.PAYMENTS: payments_worker.QUEUE,
     Service.NOTIFICATIONS: notifications_worker.QUEUE,
 }
+RECORDS = {
+    Service.BOOKINGS: BookingsBase,
+    Service.PAYMENTS: PaymentsBase,
+    Service.NOTIFICATIONS: NotificationsBase,
+}
+"""What each service keeps in its database."""
 PUBLISHERS = (Service.BOOKINGS, Service.PAYMENTS)
 """The services that send messages, and so keep an outbox."""
 RABBITMQ_CONFIG = Path(__file__).parents[2] / "deploy" / "rabbitmq"
@@ -444,15 +453,12 @@ class System:
             for worker in busy:
                 worker.cancel()
             outcomes = await asyncio.gather(*workers, return_exceptions=True)
-        for engine in self._engines.values():
+        for service, engine in self._engines.items():
             async with engine.begin() as connection:
-                tables = await connection.scalars(
-                    text(
-                        "SELECT tablename FROM pg_tables"
-                        " WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
-                    )
-                )
-                await connection.execute(text(f"TRUNCATE {', '.join(tables)}"))
+                # Rows that refer to another table's go first: the service's role may delete them,
+                # but not truncate a table.
+                for table in reversed(RECORDS[service].metadata.sorted_tables):
+                    await connection.execute(delete(table))
             await engine.dispose()
         channel = await self._rabbitmq.channel()
         for queue in QUEUES.values():

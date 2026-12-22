@@ -277,7 +277,7 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
     ],
 )
 async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
-    database_url: str,
+    owner_url: str,
     alembic_config: Config,
     revision_before: str,
     leftovers: list[str],
@@ -288,7 +288,7 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
     possibly half built. The leftovers here carry the right names and the wrong definitions:
     running the migration again must replace them, not keep them."""
     await asyncio.to_thread(command.downgrade, alembic_config, revision_before)
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(owner_url)
     try:
         async with engine.begin() as connection:
             for leftover in leftovers:
@@ -333,7 +333,7 @@ async def test_undoing_the_verification_migration_and_applying_it_again_keeps_ve
 
 
 async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_one_fails(
-    database_url: str,
+    owner_url: str,
     alembic_config: Config,
     book: Callable[..., Awaitable[Response]],
     free_resource: Json,
@@ -343,7 +343,7 @@ async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_o
     database that still says 0006."""
     await book("09:00", "10:00", resource_id=free_resource["id"])
     await asyncio.to_thread(command.downgrade, alembic_config, "0006")
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(owner_url)
     try:
         async with engine.begin() as connection:
             # Migration 0008 queues the reminder this booking lacks, which the check refuses.

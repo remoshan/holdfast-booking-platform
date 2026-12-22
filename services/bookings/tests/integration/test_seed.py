@@ -1,4 +1,5 @@
-"""The seed script that `make seed` runs, at a tiny scale."""
+"""The seed script that `make seed` runs, at a tiny scale, as the database's owner: it drops and
+rebuilds constraints and indexes."""
 
 import pytest
 from fastapi import status
@@ -10,9 +11,9 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_seed_fills_every_table_with_data_the_api_can_use(
-    anonymous_client: AsyncClient, database_url: str
+    anonymous_client: AsyncClient, owner_url: str
 ) -> None:
-    counts = await seed.seed(database_url, organisation_count=2, history_days=3)
+    counts = await seed.seed(owner_url, organisation_count=2, history_days=3)
 
     # History has nothing left to announce, so the seed publishes no events, and has received no
     # replies from payments, as its bookings were confirmed without being paid for.
@@ -29,6 +30,6 @@ async def test_seed_fills_every_table_with_data_the_api_can_use(
 
 
 @pytest.mark.usefixtures("user")
-async def test_seed_refuses_a_database_that_holds_data(database_url: str) -> None:
+async def test_seed_refuses_a_database_that_holds_data(owner_url: str) -> None:
     with pytest.raises(seed.NotEmptyError):
-        await seed.seed(database_url, organisation_count=1, history_days=0)
+        await seed.seed(owner_url, organisation_count=1, history_days=0)

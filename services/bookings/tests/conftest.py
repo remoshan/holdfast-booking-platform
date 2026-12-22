@@ -18,7 +18,7 @@ from argon2 import PasswordHasher, profiles
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 from redis.asyncio import Redis
-from sqlalchemy import Connection, inspect, select, text
+from sqlalchemy import Connection, delete, inspect, make_url, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
@@ -36,6 +36,7 @@ from holdfast.messaging.records import JobRecord, OutboxRecord
 WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
 """What the worker runs: the service's own jobs, and the payments service's outcomes."""
 POSTGRES_IMAGE = "postgres:18-alpine"
+POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
 REDIS_IMAGE = "redis:8.4-alpine"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
@@ -69,11 +70,39 @@ def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(scope="session")
-def database_url() -> Iterator[str]:
-    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
+def superuser_url() -> Iterator[str]:
+    """The test database, with the two roles deploy/postgres gives a service, migrated to head by
+    its owner. Only what the suite does to the database itself connects as the superuser."""
+    container = (
+        PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
+        .with_volume_mapping(POSTGRES_ROLES, "/docker-entrypoint-initdb.d/roles.sql")
+        .with_env("OWNER_PASSWORD", "owner")
+        .with_env("APP_PASSWORD", "app")
+    )
+    with container as postgres:
         url = postgres.get_connection_url()
         command.upgrade(_alembic_config(url), "head")
         yield url
+
+
+@pytest.fixture(scope="session")
+def owner_url(superuser_url: str) -> str:
+    """The database as its migrations connect to it: as the role that owns it."""
+    return _as_role("owner", superuser_url)
+
+
+@pytest.fixture(scope="session")
+def database_url(superuser_url: str) -> str:
+    """The database as the API and the worker connect to it: as the role that may only read and
+    write rows."""
+    return _as_role("app", superuser_url)
+
+
+def _as_role(role: str, superuser_url: str) -> str:
+    """The database's URL for its owner or its app role, whose password is its name."""
+    url = make_url(superuser_url)
+    role_url = url.set(username=f"{url.database}_{role}", password=role)
+    return role_url.render_as_string(hide_password=False)
 
 
 @pytest.fixture(scope="session")
@@ -83,26 +112,28 @@ def redis_url() -> Iterator[str]:
 
 
 @pytest.fixture
-async def alembic_config(database_url: str) -> AsyncIterator[Config]:
+async def alembic_config(superuser_url: str) -> AsyncIterator[Config]:
     """Runs migrations against the test database. Alembic's env.py starts an event loop of its
     own, so async tests call its commands through asyncio.to_thread. A test that fails while
     the database is at another revision would break every test after it, so the schema is
     rebuilt from scratch afterwards."""
-    config = _alembic_config(database_url)
+    config = _alembic_config(superuser_url)
     yield config
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(superuser_url)
     try:
         async with engine.begin() as connection:
             await connection.execute(text("DROP SCHEMA public CASCADE"))
-            await connection.execute(text("CREATE SCHEMA public"))
+            # As Postgres makes it in a new database.
+            await connection.execute(text("CREATE SCHEMA public AUTHORIZATION pg_database_owner"))
+            await connection.execute(text("GRANT USAGE ON SCHEMA public TO PUBLIC"))
     finally:
         await engine.dispose()
     await asyncio.to_thread(command.upgrade, config, "head")
 
 
-def _alembic_config(database_url: str) -> Config:
+def _alembic_config(superuser_url: str) -> Config:
     config = Config(toml_file=str(PYPROJECT_PATH))
-    config.attributes["database_url"] = database_url
+    config.attributes["database_url"] = _as_role("owner", superuser_url)
     return config
 
 
@@ -130,11 +161,14 @@ async def app(database_url: str, redis_url: str) -> AsyncIterator[FastAPI]:
 
 
 def _empty_all_tables(connection: Connection) -> None:
-    """Empty every table the records describe that exists. A migration test can leave the schema
-    at an older revision, without the newer tables, until its own cleanup rebuilds the schema."""
+    """Delete the rows of every table the records describe that exists, those that refer to
+    another table's first, since the API's role may not truncate one. A migration test can leave
+    the schema at an older revision, without the newer tables, until its own cleanup rebuilds
+    the schema."""
     existing = set(inspect(connection).get_table_names())
-    tables = [table.name for table in Base.metadata.sorted_tables if table.name in existing]
-    connection.execute(text(f"TRUNCATE {', '.join(tables)}"))
+    for table in reversed(Base.metadata.sorted_tables):
+        if table.name in existing:
+            connection.execute(delete(table))
 
 
 @pytest.fixture
@@ -208,13 +242,14 @@ def settle(
 
 @pytest.fixture
 async def until_a_query_waits_for_a_lock(
-    database_url: str,
+    superuser_url: str,
 ) -> AsyncIterator[Callable[..., Awaitable[None]]]:
     """Wait until a query is blocked on a lock, such as one that the test's open transaction
     holds, so the test knows a concurrent request has reached that point. Given a number, wait
     until at least that many queries are blocked. It watches on a connection of its own, so
-    requests that hold every pooled connection while they wait cannot keep it waiting too."""
-    engine = create_async_engine(database_url)
+    requests that hold every pooled connection while they wait cannot keep it waiting too, and as
+    the superuser, who sees what every role's queries wait for, a migration's among them."""
+    engine = create_async_engine(superuser_url)
 
     async def until_a_query_waits_for_a_lock(at_least: int = 1) -> None:
         async with engine.connect() as connection, asyncio.timeout(LOCK_WAIT_SECONDS):
