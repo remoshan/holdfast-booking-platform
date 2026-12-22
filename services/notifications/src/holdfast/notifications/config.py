@@ -18,7 +18,8 @@ class DatabaseSettings(BaseSettings):
 
 class WorkerSettings(DatabaseSettings):
     rabbitmq_url: AmqpDsn
-    """The broker the worker receives the booking service's events from."""
+    """The broker the worker receives the booking service's events from, logged in to as the
+    service's own user, notifications."""
     smtp_host: str = Field(min_length=1)
     """Mail server that relays the emails, such as a local Mailpit."""
     smtp_port: int = Field(ge=1, le=65535)

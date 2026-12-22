@@ -24,11 +24,11 @@ from sqlalchemy.orm import Session
 
 from holdfast.messaging import inbox, tracing
 from holdfast.messaging.envelope import Envelope
-from holdfast.messaging.inbox import UNREADABLE, consume, declare_queue
+from holdfast.messaging.inbox import UNREADABLE, consume
 from holdfast.messaging.jobs import Payload, enqueue, run_next_job
-from holdfast.messaging.outbox import declare_exchange, publish, relay
+from holdfast.messaging.outbox import get_exchange, publish, relay
 from holdfast.messaging.records import JobRecord, JobStatus
-from tests.support import StoredJobs, eventually
+from tests.support import SENDER, StoredJobs, eventually
 
 pytestmark = pytest.mark.anyio
 
@@ -70,7 +70,6 @@ async def test_a_message_continues_the_trace_of_the_change_that_sent_it(
     with tracer.start_as_current_span("change") as change:
         async with sessions() as session, session.begin():
             await publish(session, "test.ping", Ping(number=1))
-    await _bind(rabbitmq_url, queue, "test.ping")
 
     await _relay(sessions, rabbitmq_url)
 
@@ -230,7 +229,6 @@ async def test_a_delivery_is_received_in_the_trace_its_headers_carry(
     with tracer.start_as_current_span("publisher") as publisher:
         headers = tracing.current()
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
-    await _bind(rabbitmq_url, queue, "test.ping")
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
     await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
@@ -249,7 +247,6 @@ async def test_an_unreadable_delivery_is_buried_in_the_trace_its_headers_carry(
     traced back to the work that sent it."""
     with tracer.start_as_current_span("publisher") as publisher:
         headers = tracing.current()
-    await _bind(rabbitmq_url, queue, "test.ping")
     await _deliver(rabbitmq_url, b"not an envelope", headers)
 
     await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
@@ -274,8 +271,10 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     receive = inbox.receive
     failed: list[bool] = []
 
-    async def fails_to_commit_once(session: AsyncSession, body: bytes, now: datetime) -> None:
-        await receive(session, body, now)
+    async def fails_to_commit_once(
+        session: AsyncSession, body: bytes, sender: str | None, now: datetime
+    ) -> None:
+        await receive(session, body, sender, now)
         if not failed:
             failed.append(True)
             event.listen(session.sync_session, "before_commit", _fail_the_commit)
@@ -286,7 +285,6 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     with tracer.start_as_current_span("publisher") as publisher:
         headers = tracing.current()
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
-    await _bind(rabbitmq_url, queue, "test.ping")
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
     try:
@@ -346,20 +344,17 @@ def _traceparent(span: ReadableSpan) -> str:
 async def _relay(sessions: Sessions, rabbitmq_url: str) -> int:
     """One pass of the relay, on a connection of its own."""
     async with await aio_pika.connect(rabbitmq_url) as connection:
-        exchange = await declare_exchange(await connection.channel(on_return_raises=True))
-        return await relay(sessions, exchange, asyncio.Event())
-
-
-async def _bind(rabbitmq_url: str, queue: str, *message_types: str) -> None:
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), queue, message_types)
+        exchange = await get_exchange(await connection.channel(on_return_raises=True))
+        return await relay(sessions, exchange, SENDER, asyncio.Event())
 
 
 async def _deliver(rabbitmq_url: str, body: bytes, headers: dict[str, str] | None) -> None:
-    """Publish a test.ping straight to the exchange, carrying the headers given."""
+    """Publish a test.ping straight to the exchange, as the service that sends it, carrying the
+    headers given."""
     async with await aio_pika.connect(rabbitmq_url) as connection:
-        exchange = await declare_exchange(await connection.channel())
-        await exchange.publish(Message(body, headers={**(headers or {})}), routing_key="test.ping")
+        exchange = await get_exchange(await connection.channel())
+        message = Message(body, headers={**(headers or {})}, user_id=SENDER)
+        await exchange.publish(message, routing_key="test.ping")
 
 
 async def _consume_until(
@@ -368,9 +363,7 @@ async def _consume_until(
     """Run the consumer of the test's queue until the condition holds."""
     stopping = asyncio.Event()
     async with await aio_pika.connect(rabbitmq_url) as connection:
-        consumer = asyncio.create_task(
-            consume(connection, sessions, queue, ["test.ping"], stopping)
-        )
+        consumer = asyncio.create_task(consume(connection, sessions, queue, stopping))
         try:
             await eventually(condition)
         finally:

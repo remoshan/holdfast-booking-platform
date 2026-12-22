@@ -1,6 +1,7 @@
 """The worker every service runs, as many instances side by side as it likes: its job loop and its
 daily housekeeping, and, for a service that talks to RabbitMQ, the relay that sends its messages
-and the consumer that receives them.
+and the consumer that receives them. Only as many relays and consumers reach RabbitMQ as the
+broker lets the service's user connect; the others keep trying, while their job loops run.
 
 Each loop carries on after an error, so the job loop never depends on RabbitMQ: while the broker
 is away, a service keeps running its jobs, and its messages wait in its outbox and in its queue.
@@ -20,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from holdfast.messaging.inbox import UNREADABLE, consume, forget_received, receive_again
 from holdfast.messaging.jobs import Handler, run_next_job
-from holdfast.messaging.outbox import PUBLISH_TIMEOUT, declare_exchange, relay
+from holdfast.messaging.outbox import PUBLISH_TIMEOUT, get_exchange, relay
 
 POLL_INTERVAL = timedelta(seconds=1)
 """How long an idle job loop or relay waits before it looks again."""
@@ -39,8 +40,11 @@ class Messaging:
     """How a service's worker talks to RabbitMQ."""
 
     rabbitmq_url: str
+    """Logs in as the service's own RabbitMQ user, named after the service: the services receiving
+    its messages accept only those that user sent."""
     queue: str
-    """The service's own queue, bound to the types of the messages it handles."""
+    """The service's own queue, which the broker declares and binds to the types of the messages
+    the service handles, from its definitions."""
     messages: Mapping[str, Handler]
     """A handler for each message type the service receives, run as a job when one arrives."""
     publishes: bool
@@ -94,10 +98,13 @@ async def run_worker(
 
     async def relay_outbox(connection: AbstractConnection) -> None:
         channel = await connection.channel(on_return_raises=True)
-        exchange = await declare_exchange(channel)
+        exchange = await get_exchange(channel)
+        # The user the URL names, which the connection logged in as: the only sender RabbitMQ lets
+        # its messages name. A URL that names none logs in as guest, and the relay sends nothing.
+        sender = (await channel.get_underlay_channel()).connection.url.user
         # A closed channel ends the loop, so the caller connects again.
         while not stopping.is_set() and not channel.is_closed:
-            if not await relay(sessions, exchange, stopping):
+            if not await relay(sessions, exchange, sender, stopping):
                 await _sleep(POLL_INTERVAL, stopping)
 
     logger.info("The worker is running")
@@ -110,10 +117,10 @@ async def run_worker(
                     _keep_connected("relay", messaging.rabbitmq_url, relay_outbox, stopping)
                 )
             if messaging is not None and messaging.messages:
-                queue, message_types = messaging.queue, list(messaging.messages)
+                queue = messaging.queue
 
                 async def consume_queue(connection: AbstractConnection) -> None:
-                    await consume(connection, sessions, queue, message_types, stopping)
+                    await consume(connection, sessions, queue, stopping)
 
                 group.create_task(
                     _keep_connected("consumer", messaging.rabbitmq_url, consume_queue, stopping)
@@ -177,8 +184,8 @@ async def _keep_connected(
     stopping: asyncio.Event,
 ) -> None:
     """Do `work` on a connection to RabbitMQ, and connect again whenever it fails or the connection
-    closes, until told to stop. Every new connection declares the exchange, and the queue, again,
-    so nothing depends on what the broker kept."""
+    closes, until told to stop. Every new connection looks the exchange up, or subscribes to the
+    queue, again; a broker that lost either is refused until its definitions declare it again."""
     while not stopping.is_set():
         try:
             async with await aio_pika.connect(

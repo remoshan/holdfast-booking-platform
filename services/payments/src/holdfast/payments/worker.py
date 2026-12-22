@@ -1,7 +1,9 @@
 """The payments service's worker: takes the booking service's commands to charge and refund
 bookings, carries them out through the provider, and publishes each outcome, until stopped.
 
-Run it with `python -m holdfast.payments.worker`. Any number of workers can run side by side.
+Run it with `python -m holdfast.payments.worker`. Any number of workers can run side by side,
+though only as many send and receive messages as the limits on the service's RabbitMQ user let
+connect.
 """
 
 import asyncio

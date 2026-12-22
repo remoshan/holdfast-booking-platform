@@ -61,8 +61,7 @@ async def test_jobs_run_and_messages_wait_while_rabbitmq_is_unreachable(
     outbox_rows: Count,
 ) -> None:
     """The worker keeps running jobs while the broker is down. Its messages wait in the outbox,
-    and go out, and come in, once the broker is back: the queue they need is declared on
-    reconnecting."""
+    and go out, and come in, once the broker is back."""
     ran: list[str] = []
     handled: list[Payload] = []
     messaging = Messaging(
@@ -224,20 +223,19 @@ async def test_an_operation_aiormq_gave_up_on_does_not_end_the_consumer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """aiormq fails a call waiting on a connection it gave up on with CancelledError, which is not
-    a cancellation of the consumer's task. Here the first declaration of the queue fails that way:
-    the consumer must connect again and declare it, so that the message waiting in the outbox finds
-    its queue."""
-    declare_queue = inbox.declare_queue
+    a cancellation of the consumer's task. Here the consumer's first subscription fails that way:
+    it must connect again and subscribe, so that the message waiting in the outbox reaches it."""
+    consume = inbox.consume
     given_up = False
 
-    async def give_up_the_first_time(*args: Any) -> Any:
+    async def give_up_the_first_time(*args: Any) -> None:
         nonlocal given_up
         if not given_up:
             given_up = True
             raise asyncio.CancelledError
-        return await declare_queue(*args)
+        await consume(*args)
 
-    monkeypatch.setattr(inbox, "declare_queue", give_up_the_first_time)
+    monkeypatch.setattr(worker, "consume", give_up_the_first_time)
     handled: list[Payload] = []
     messaging = Messaging(
         rabbitmq_url, queue, {"test.ping": _envelope_recorder(handled)}, publishes=True

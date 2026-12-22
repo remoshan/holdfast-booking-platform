@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum, auto
 from itertools import count
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aio_pika
 from aio_pika.abc import AbstractConnection
-from aio_pika.exceptions import ChannelNotFoundEntity
 from httpx import ASGITransport, AsyncClient, Response
 from redis.asyncio import Redis
 from sqlalchemy import func, or_, select, text
@@ -75,6 +75,14 @@ QUEUES = {
 }
 PUBLISHERS = (Service.BOOKINGS, Service.PAYMENTS)
 """The services that send messages, and so keep an outbox."""
+RABBITMQ_CONFIG = Path(__file__).parents[2] / "deploy" / "rabbitmq"
+"""Compose's broker definitions and settings: the exchange, each service's queue and its
+bindings, the users, and the caps on every client, which the suite's broker loads too."""
+BROKER_DEFINITIONS = "/etc/rabbitmq/definitions.json"
+"""Where the definitions are inside the broker's container, which imports them as it starts."""
+ADMINISTRATOR = "holdfast"
+"""The broker's administrator, as whom the suite watches and empties the queues. Each service logs
+in as a user named after it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,9 +97,9 @@ class Infrastructure:
     mail_api_url: str
     redis_url: str
 
-    @property
-    def rabbitmq_url(self) -> str:
-        return f"amqp://holdfast:holdfast@{self.rabbitmq_host}:{self.rabbitmq_port}/"
+    def rabbitmq_url(self, user: str) -> str:
+        """The broker's URL for one of Compose's users, whose password is its name."""
+        return f"amqp://{user}:{user}@{self.rabbitmq_host}:{self.rabbitmq_port}/"
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,7 +456,7 @@ class System:
             await engine.dispose()
         channel = await self._rabbitmq.channel()
         for queue in QUEUES.values():
-            await channel.queue_delete(queue)
+            await (await channel.get_queue(queue)).purge()
         await channel.close()
         (await self._mail.delete("/api/v1/messages")).raise_for_status()
         async with Redis.from_url(self.infrastructure.redis_url) as redis:
@@ -459,7 +467,8 @@ class System:
 
     async def _run(self, service: Service) -> None:
         url = self.infrastructure.database_urls[service]
-        broker = f"amqp://holdfast:holdfast@127.0.0.1:{self.broker.port}/"
+        # As the service's own user, through the link a test can cut.
+        broker = f"amqp://{service}:{service}@127.0.0.1:{self.broker.port}/"
         match service:
             case Service.BOOKINGS:
                 settings = BookingsSettings(database_url=url, rabbitmq_url=broker)
@@ -491,8 +500,6 @@ class System:
         channel = await self._rabbitmq.channel()
         try:
             declared = await channel.declare_queue(queue, passive=True)
-        except ChannelNotFoundEntity:
-            return 0  # not declared yet, so its messages still wait in their senders' outboxes
         finally:
             await channel.close()
         return declared.declaration_result.message_count or 0
@@ -517,7 +524,7 @@ async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="http://bookings") as api,
         AsyncClient(base_url=infrastructure.mail_api_url) as mail,
-        await aio_pika.connect(infrastructure.rabbitmq_url) as rabbitmq,
+        await aio_pika.connect(infrastructure.rabbitmq_url(ADMINISTRATOR)) as rabbitmq,
     ):
         system = System(infrastructure, broker, api, mail, rabbitmq)
         for service in Service:

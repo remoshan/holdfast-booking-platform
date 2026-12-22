@@ -1,5 +1,5 @@
 """Fixtures for the suites that need a server: a disposable Postgres migrated to head and emptied
-after every test, the simulated provider on it, and a RabbitMQ broker."""
+after every test, the simulated provider on it, and a RabbitMQ broker with Compose's users."""
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -17,7 +17,7 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from holdfast.messaging import inbox
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.records import JobRecord, OutboxRecord
 from holdfast.payments.provider import Provider
 from holdfast.payments.records import Base, ChargeRecord, ProviderChargeRecord
@@ -27,8 +27,10 @@ POSTGRES_IMAGE = "postgres:18-alpine"
 RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
 RABBITMQ_PORT = 5672
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
+RABBITMQ_CONFIG = Path(__file__).parents[3] / "deploy" / "rabbitmq"
 
 type Sessions = async_sessionmaker[AsyncSession]
+type BrokerUrl = Callable[[str], str]
 
 
 @pytest.fixture(scope="session")
@@ -89,13 +91,14 @@ async def provider(database_url: str) -> AsyncIterator[Provider]:
 
 @pytest.fixture
 def receive(sessions: Sessions) -> Callable[[str, Json, datetime], Awaitable[None]]:
-    """Store a command as the worker's consumer does when one arrives, each time as a new message,
-    so that the inbox lets every copy through."""
+    """Store a command, sent by the service its type names, as the worker's consumer does when one
+    arrives, each time as a new message, so that the inbox lets every copy through."""
 
     async def receive(message_type: str, data: Json, now: datetime) -> None:
         envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
+        body = envelope.model_dump_json().encode()
         async with sessions() as session, session.begin():
-            await inbox.receive(session, envelope.model_dump_json().encode(), now)
+            await inbox.receive(session, body, sender_of(message_type), now)
 
     return receive
 
@@ -152,14 +155,18 @@ def provider_books(sessions: Sessions) -> Callable[[], Awaitable[list[ProviderCh
 
 
 @pytest.fixture(scope="session")
-def rabbitmq_url() -> Iterator[str]:
+def rabbitmq_url() -> Iterator[BrokerUrl]:
+    """The broker's URL for one of Compose's users: the administrator, holdfast, or a service's
+    own user, allowed only what the service does. Each password is the user's name."""
     container = (
         DockerContainer(RABBITMQ_IMAGE)
-        .with_env("RABBITMQ_DEFAULT_USER", "holdfast")
-        .with_env("RABBITMQ_DEFAULT_PASS", "holdfast")
+        .with_volume_mapping(RABBITMQ_CONFIG / "definitions.json", "/etc/rabbitmq/definitions.json")
+        .with_volume_mapping(
+            RABBITMQ_CONFIG / "rabbitmq.conf", "/etc/rabbitmq/conf.d/20-holdfast.conf"
+        )
         .with_exposed_ports(RABBITMQ_PORT)
         .waiting_for(LogMessageWaitStrategy("Server startup complete"))
     )
     with container:
         host, port = container.get_container_host_ip(), container.get_exposed_port(RABBITMQ_PORT)
-        yield f"amqp://holdfast:holdfast@{host}:{port}/"
+        yield lambda user: f"amqp://{user}:{user}@{host}:{port}/"

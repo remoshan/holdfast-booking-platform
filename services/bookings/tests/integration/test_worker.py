@@ -42,7 +42,7 @@ WAIT_SECONDS = 10
 def worker_settings(database_url: str) -> WorkerSettings:
     """Nothing listens at the broker's address: the worker's jobs and chores need none."""
     return WorkerSettings(
-        database_url=database_url, rabbitmq_url="amqp://holdfast:holdfast@127.0.0.1:1/"
+        database_url=database_url, rabbitmq_url="amqp://bookings:bookings@127.0.0.1:1/"
     )
 
 

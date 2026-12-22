@@ -13,12 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging.envelope import Envelope
-from holdfast.messaging.inbox import declare_queue
 from holdfast.messaging.jobs import Payload
-from holdfast.messaging.outbox import declare_exchange, envelope_of, publish
+from holdfast.messaging.outbox import envelope_of, get_exchange, publish
 from holdfast.messaging.records import OutboxRecord
 from holdfast.messaging.worker import Messaging, run_worker
-from tests.support import Count, StoredJobs, Worker, eventually, running
+from tests.support import SENDER, Count, StoredJobs, Worker, eventually, running
 
 pytestmark = pytest.mark.anyio
 
@@ -53,10 +52,10 @@ async def test_workers_side_by_side_send_receive_and_handle_each_message_exactly
     copies = await _envelopes_in_the_outbox(sessions)
     async with await aio_pika.connect(rabbitmq_url) as connection:
         channel = await connection.channel()
-        await declare_queue(channel, queue, ["test.ping"])
-        exchange = await declare_exchange(channel)
+        exchange = await get_exchange(channel)
         for copy in copies:
-            await exchange.publish(Message(copy.model_dump_json().encode()), routing_key=copy.type)
+            message = Message(copy.model_dump_json().encode(), user_id=SENDER)
+            await exchange.publish(message, routing_key=copy.type)
     messaging = Messaging(rabbitmq_url, queue, {"test.ping": handle}, publishes=True)
 
     async with running(*(_worker(database_url, messaging) for _ in range(WORKERS))):
@@ -75,8 +74,6 @@ async def test_relays_side_by_side_publish_each_message_exactly_once(
     async with sessions() as session, session.begin():
         for number in range(MESSAGES):
             await publish(session, "test.ping", Ping(number=number))
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), queue, ["test.ping"])
     relay_only = Messaging(rabbitmq_url, queue, {}, publishes=True)
 
     async with running(*(_worker(database_url, relay_only) for _ in range(WORKERS))):

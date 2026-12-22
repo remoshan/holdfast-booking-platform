@@ -29,7 +29,7 @@ from holdfast.bookings.main import create_app
 from holdfast.bookings.repositories.records import Base
 from holdfast.bookings.services import events, jobs, payments
 from holdfast.messaging import inbox
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord, OutboxRecord
 
@@ -168,13 +168,14 @@ def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
 
 @pytest.fixture
 def receive(app: FastAPI) -> Callable[[str, Json, datetime], Awaitable[None]]:
-    """Store a message as the worker's consumer does when one arrives, each time as a new message,
-    so that the inbox lets every copy through."""
+    """Store a message, sent by the service its type names, as the worker's consumer does when one
+    arrives, each time as a new message, so that the inbox lets every copy through."""
 
     async def receive(message_type: str, data: Json, now: datetime) -> None:
         envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
+        body = envelope.model_dump_json().encode()
         async with app.state.sessions() as session, session.begin():
-            await inbox.receive(session, envelope.model_dump_json().encode(), now)
+            await inbox.receive(session, body, sender_of(message_type), now)
 
     return receive
 

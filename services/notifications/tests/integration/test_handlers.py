@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.inbox import receive
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord
@@ -146,8 +146,9 @@ def _booking(start: datetime) -> Json:
 
 
 async def _receive(sessions: Sessions, message_type: str, data: Json, now: datetime) -> UUID:
-    """Store the message as the worker's consumer does, and return its id."""
+    """Store the message, sent by the service its type names, as the worker's consumer does, and
+    return its id."""
     envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
     async with sessions() as session, session.begin():
-        await receive(session, envelope.model_dump_json().encode(), now)
+        await receive(session, envelope.model_dump_json().encode(), sender_of(message_type), now)
     return envelope.id

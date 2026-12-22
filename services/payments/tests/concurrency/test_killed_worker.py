@@ -73,7 +73,7 @@ async def _worker(database_url: str) -> AsyncIterator[asyncio.subprocess.Process
     settings = {
         "DATABASE_URL": database_url,
         # Nothing listens there: the command is already stored, so the worker needs no broker.
-        "RABBITMQ_URL": "amqp://holdfast:holdfast@127.0.0.1:1/",
+        "RABBITMQ_URL": "amqp://payments:payments@127.0.0.1:1/",
         # The provider's trouble is pinned off, whatever the shell exports for trying it out.
         "PROVIDER_DELAY_SECONDS": "0",
         "PROVIDER_FAILURE_RATE": "0",

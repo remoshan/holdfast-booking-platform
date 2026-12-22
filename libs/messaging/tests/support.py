@@ -2,14 +2,20 @@
 for the code under test."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine
 from contextlib import asynccontextmanager, suppress
 from typing import Any, Self
 
+from aio_pika.abc import AbstractChannel, AbstractQueue
+
+from holdfast.messaging.outbox import get_exchange
 from holdfast.messaging.records import JobRecord
 
 WAIT_SECONDS = 10
 """How long a test waits for something that should happen almost at once."""
+SENDER = "test"
+"""The RabbitMQ user the suites log in as, which sends the test.* messages they publish, as a
+service sends the types its name begins."""
 
 type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
 type Count = Callable[[], Awaitable[int]]
@@ -94,6 +100,20 @@ class FaultyLink:
             pass
         finally:
             writer.close()  # So the transfer in the other direction ends too.
+
+
+async def declare_queue(
+    channel: AbstractChannel, queue: str, message_types: Collection[str]
+) -> AbstractQueue:
+    """Declare a durable classic queue and bind it to the message types given, as the broker's
+    definitions do for each service's queue: the library never declares one."""
+    exchange = await get_exchange(channel)
+    declared = await channel.declare_queue(
+        queue, durable=True, arguments={"x-queue-type": "classic"}
+    )
+    for message_type in message_types:
+        await declared.bind(exchange, routing_key=message_type)
+    return declared
 
 
 async def eventually(condition: Callable[[], Awaitable[bool]]) -> None:

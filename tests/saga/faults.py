@@ -1,6 +1,6 @@
 """The faults the suite injects into the running system: a broker link that can be cut, a payment
-provider that fails as each test plans, points at which a worker dies, and messages delivered more
-than once."""
+provider that fails as each test plans, points at which a worker dies, messages delivered more
+than once, and messages published by a user other than the service their type names."""
 
 import asyncio
 from collections import defaultdict, deque
@@ -15,7 +15,7 @@ import pytest
 from aio_pika import DeliveryMode, Message
 
 from holdfast.messaging import outbox
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.records import OutboxRecord
 from holdfast.payments.provider import Provider, ProviderUnavailableError
 
@@ -186,9 +186,11 @@ def publish_twice(monkeypatch: pytest.MonkeyPatch) -> None:
     after RabbitMQ took a message and before it deleted it from its outbox."""
     publish = outbox._publish
 
-    async def twice(exchange: aio_pika.abc.AbstractExchange, record: OutboxRecord) -> None:
-        await publish(exchange, record)
-        await publish(exchange, record)
+    async def twice(
+        exchange: aio_pika.abc.AbstractExchange, record: OutboxRecord, sender: str | None
+    ) -> None:
+        await publish(exchange, record, sender)
+        await publish(exchange, record, sender)
 
     monkeypatch.setattr(outbox, "_publish", twice)
 
@@ -200,28 +202,40 @@ class MessageTap:
         self.published: list[Envelope] = []
         publish = outbox._publish
 
-        async def tapped(exchange: aio_pika.abc.AbstractExchange, record: OutboxRecord) -> None:
-            await publish(exchange, record)
+        async def tapped(
+            exchange: aio_pika.abc.AbstractExchange, record: OutboxRecord, sender: str | None
+        ) -> None:
+            await publish(exchange, record, sender)
             self.published.append(outbox.envelope_of(record))
 
         monkeypatch.setattr(outbox, "_publish", tapped)
 
 
-async def deliver_again(rabbitmq_url: str, messages: Iterable[Envelope]) -> None:
-    """Deliver each message again under a new id, as a sender would that sent it again long after
-    the first, once the receiver's inbox had forgotten it."""
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        channel = await connection.channel()
-        exchange = await outbox.declare_exchange(channel)
+async def publish_as(
+    rabbitmq_url: Callable[[str], str], sender: str, messages: Iterable[Envelope]
+) -> None:
+    """Publish each message straight to the exchange as `sender`, logged in as that user: RabbitMQ
+    lets a message name no other as its sender. `rabbitmq_url` gives the broker's URL for a
+    user."""
+    async with await aio_pika.connect(rabbitmq_url(sender)) as connection:
+        exchange = await outbox.get_exchange(await connection.channel())
         for message in messages:
-            copy = message.model_copy(update={"id": uuid4(), "time": datetime.now(UTC)})
             await exchange.publish(
                 Message(
-                    copy.model_dump_json().encode(),
-                    message_id=str(copy.id),
-                    type=copy.type,
+                    message.model_dump_json().encode(),
+                    message_id=str(message.id),
+                    type=message.type,
                     content_type="application/json",
                     delivery_mode=DeliveryMode.PERSISTENT,
+                    user_id=sender,
                 ),
-                routing_key=copy.type,
+                routing_key=message.type,
             )
+
+
+async def deliver_again(rabbitmq_url: Callable[[str], str], messages: Iterable[Envelope]) -> None:
+    """Deliver each message again under a new id, as its sender would that sent it again long
+    after the first, once the receiver's inbox had forgotten it."""
+    for message in messages:
+        copy = message.model_copy(update={"id": uuid4(), "time": datetime.now(UTC)})
+        await publish_as(rabbitmq_url, sender_of(copy.type), [copy])

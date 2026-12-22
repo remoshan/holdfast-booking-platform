@@ -16,7 +16,8 @@ class DatabaseSettings(BaseSettings):
 
 class WorkerSettings(DatabaseSettings):
     rabbitmq_url: AmqpDsn
-    """The broker the worker takes commands from and publishes their outcomes to."""
+    """The broker the worker takes commands from and publishes their outcomes to, logged in to as
+    the service's own user, payments: the booking service accepts outcomes only from it."""
     provider_delay_seconds: float = Field(default=0, ge=0)
     """How long the simulated provider takes to answer the first charge, and the first refund, of
     each booking. A repeat is answered at once, so a delay past PROVIDER_TIMEOUT makes each of

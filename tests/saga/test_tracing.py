@@ -92,8 +92,8 @@ async def test_paying_for_a_booking_is_one_trace_from_the_request_to_the_email(
 
     finished = spans()
     [request] = [span for span in _requests_about(finished, booking) if span.name.endswith("/pay")]
-    # A step that failed, such as a publish before its receiver had bound its queue, is tried
-    # again in a span beside it: the chain runs through the steps that succeeded.
+    # A step that failed, such as a publish RabbitMQ was too slow to confirm, is tried again in
+    # a span beside it: the chain runs through the steps that succeeded.
     succeeded = [span for span in finished if span.status.status_code is not StatusCode.ERROR]
     chain = [request]
     for name in PAYMENT:

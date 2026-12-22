@@ -2,7 +2,9 @@
 payments service sends back, publishes the events and commands its changes leave in the outbox,
 and cleans up ended sign-ins once a day, until stopped.
 
-Run it with `python -m holdfast.bookings.worker`. Any number of workers can run side by side.
+Run it with `python -m holdfast.bookings.worker`. Any number of workers can run side by side,
+though only as many send and receive messages as the limits on the service's RabbitMQ user let
+connect.
 """
 
 import asyncio

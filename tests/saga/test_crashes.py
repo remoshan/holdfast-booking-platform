@@ -57,7 +57,7 @@ async def test_the_payments_worker_dies_after_sending_an_outcome_before_deleting
         monkeypatch,
         outbox,
         "_publish",
-        lambda exchange, record: record.type == "payments.charge_succeeded",
+        lambda exchange, record, sender: record.type == "payments.charge_succeeded",
     )
     booking = await booker.book()
     await booker.pay(booking)

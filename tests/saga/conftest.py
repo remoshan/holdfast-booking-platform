@@ -1,7 +1,7 @@
 """Fixtures for the failure-injection suite: for the whole run, one Postgres holding a database for
-each service, migrated by the service's own migrations, a RabbitMQ broker, a Mailpit mail
-catcher and a Redis for the API's rate limits; and for each test, the system itself, started
-fresh and emptied afterwards, with a booker to drive it."""
+each service, migrated by the service's own migrations, a RabbitMQ broker with Compose's users, a
+Mailpit mail catcher and a Redis for the API's rate limits; and for each test, the system itself,
+started fresh and emptied afterwards, with a booker to drive it."""
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator
@@ -23,7 +23,15 @@ from faults import ProviderFaults
 from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.domain import bookings
 from holdfast.messaging import inbox, jobs, worker
-from system import Booker, Infrastructure, Service, System, running
+from system import (
+    BROKER_DEFINITIONS,
+    RABBITMQ_CONFIG,
+    Booker,
+    Infrastructure,
+    Service,
+    System,
+    running,
+)
 
 SERVICES_FOLDER = Path(__file__).parents[2] / "services"
 POSTGRES_IMAGE = "postgres:18-alpine"
@@ -105,10 +113,14 @@ async def _create_databases(server_url: str, names: Iterable[str]) -> None:
 
 @pytest.fixture(scope="session")
 def rabbitmq() -> Iterator[DockerContainer]:
+    """The broker, with Compose's users, the administrator and a user for each service allowed
+    only what the service does, and its caps on every client."""
     container = (
         DockerContainer(RABBITMQ_IMAGE)
-        .with_env("RABBITMQ_DEFAULT_USER", "holdfast")
-        .with_env("RABBITMQ_DEFAULT_PASS", "holdfast")
+        .with_volume_mapping(RABBITMQ_CONFIG / "definitions.json", BROKER_DEFINITIONS)
+        .with_volume_mapping(
+            RABBITMQ_CONFIG / "rabbitmq.conf", "/etc/rabbitmq/conf.d/20-holdfast.conf"
+        )
         .with_exposed_ports(RABBITMQ_PORT)
         .waiting_for(LogMessageWaitStrategy("Server startup complete"))
     )

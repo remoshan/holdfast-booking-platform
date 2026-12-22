@@ -30,9 +30,6 @@ x-notifications-database-url: &notifications-database-url
 x-payments-database-url: &payments-database-url
   DATABASE_URL: postgresql+asyncpg://payments:payments@payments-database:5432/payments
 
-x-rabbitmq-url: &rabbitmq-url
-  RABBITMQ_URL: amqp://holdfast:holdfast@rabbitmq:5672/
-
 # Where every process sends its traces. Each also names itself, with OTEL_SERVICE_NAME, so a trace
 # shows which process each of its steps ran in.
 x-tracing: &tracing
@@ -93,19 +90,21 @@ services:
     ports:
       - "127.0.0.1:8025:8025"
 
-  # Carries the messages between services. Its management UI, on this machine only, shows the
-  # queues and the messages waiting in them.
+  # Carries the messages between services. It declares the exchange, the services' queues and
+  # their bindings from deploy/rabbitmq. Each service logs in as a user of its own, which may only
+  # read from its queue and publish its own types, and a service accepts each type of message only
+  # from the user named like the service that sends it. Its management UI, on this machine only,
+  # shows the queues and the messages waiting in them, to the administrator, holdfast.
   rabbitmq:
     image: rabbitmq:4.4-management-alpine
     # The node takes its name, and with it the folder its data lives in, from the hostname.
     hostname: rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: holdfast
-      RABBITMQ_DEFAULT_PASS: holdfast
     ports:
       - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+      - ./deploy/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./deploy/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-holdfast.conf:ro
 
   # Counts the API's requests against its rate limits. The counts are short-lived, so it keeps
   # them in memory only. Only the API reaches it, inside Compose.
@@ -159,8 +158,9 @@ services:
     # `docker compose stop` lets the work in hand finish.
     stop_grace_period: 30s
     environment:
-      <<: [*bookings-database-url, *rabbitmq-url, *tracing]
+      <<: [*bookings-database-url, *tracing]
       OTEL_SERVICE_NAME: bookings-worker
+      RABBITMQ_URL: amqp://bookings:bookings@rabbitmq:5672/
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
@@ -185,8 +185,9 @@ services:
     # that `docker compose stop` lets the job in hand finish.
     stop_grace_period: 2m
     environment:
-      <<: [*notifications-database-url, *rabbitmq-url, *tracing]
+      <<: [*notifications-database-url, *tracing]
       OTEL_SERVICE_NAME: notifications-worker
+      RABBITMQ_URL: amqp://notifications:notifications@rabbitmq:5672/
       SMTP_HOST: mailpit
       SMTP_PORT: 1025
       MAIL_FROM: "Holdfast <bookings@example.com>"
@@ -215,8 +216,9 @@ services:
     # `docker compose stop` lets the job in hand finish.
     stop_grace_period: 30s
     environment:
-      <<: [*payments-database-url, *rabbitmq-url, *tracing]
+      <<: [*payments-database-url, *tracing]
       OTEL_SERVICE_NAME: payments-worker
+      RABBITMQ_URL: amqp://payments:payments@rabbitmq:5672/
       # For trying failures out by hand: set them in the shell that runs `make up`.
       PROVIDER_DELAY_SECONDS: ${PROVIDER_DELAY_SECONDS:-0}
       PROVIDER_FAILURE_RATE: ${PROVIDER_FAILURE_RATE:-0}

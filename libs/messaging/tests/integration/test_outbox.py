@@ -1,9 +1,10 @@
 """The outbox and its relay against real Postgres and RabbitMQ: a message exists only if its
-transaction commits, it leaves in its envelope once RabbitMQ has it, a relay that loses its commit
-publishes it again, a message no queue takes waits without holding back the rest, and a broker that
-stops answering cannot hold a page."""
+transaction commits, it leaves in its envelope, as sent by the relay's user, once RabbitMQ has it, a
+relay that loses its commit publishes it again, a message no queue takes waits without holding back
+the rest, and a broker that stops answering cannot hold a page."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 
 import aio_pika
@@ -16,10 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging import outbox
 from holdfast.messaging.envelope import Envelope
-from holdfast.messaging.inbox import declare_queue, receive
-from holdfast.messaging.outbox import declare_exchange, publish, relay
+from holdfast.messaging.inbox import receive
+from holdfast.messaging.outbox import get_exchange, publish, relay
 from holdfast.messaging.records import OutboxRecord, ReceivedMessageRecord
-from tests.support import WAIT_SECONDS, Count, FaultyLink, StoredJobs
+from tests.support import SENDER, WAIT_SECONDS, Count, FaultyLink, StoredJobs, declare_queue
 
 pytestmark = pytest.mark.anyio
 
@@ -39,7 +40,6 @@ async def test_a_message_is_sent_only_if_its_transaction_commits(
         await session.rollback()
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=2))
-    await _bind(rabbitmq_url, queue, "test.ping")
 
     published = await _relay(sessions, rabbitmq_url)
 
@@ -48,6 +48,7 @@ async def test_a_message_is_sent_only_if_its_transaction_commits(
     assert published == 1
     assert (envelope.type, envelope.data) == ("test.ping", {"number": 2})
     assert (message.message_id, message.type) == (str(envelope.id), "test.ping")
+    assert message.user_id == SENDER
     assert message.content_type == "application/json"
     assert message.delivery_mode == DeliveryMode.PERSISTENT
     assert await outbox_rows() == 0
@@ -66,9 +67,11 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     real_publish = outbox._publish
     commit_lost = False
 
-    async def publish_then_lose_the_commit(exchange: AbstractExchange, row: OutboxRecord) -> None:
+    async def publish_then_lose_the_commit(
+        exchange: AbstractExchange, row: OutboxRecord, sender: str | None
+    ) -> None:
         nonlocal commit_lost
-        await real_publish(exchange, row)
+        await real_publish(exchange, row, sender)
         if not commit_lost:
             commit_lost = True
             raise ConnectionError("The relay lost its database before it could commit.")
@@ -76,7 +79,6 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     monkeypatch.setattr(outbox, "_publish", publish_then_lose_the_commit)
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
-    await _bind(rabbitmq_url, queue, "test.ping")
 
     with pytest.raises(ConnectionError):
         await _relay(sessions, rabbitmq_url)
@@ -85,7 +87,7 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     copies = await _take_all(rabbitmq_url, queue)
     for copy in copies:
         async with sessions() as session, session.begin():
-            await receive(session, copy.body, datetime.now(UTC))
+            await receive(session, copy.body, copy.user_id, datetime.now(UTC))
 
     assert rows_after_the_lost_commit == 1
     assert len(copies) == 2
@@ -105,7 +107,7 @@ async def test_a_confirm_that_aiormq_gave_up_on_rolls_the_page_back_as_a_lost_co
     connection. The relay reports that as the lost connection it is, so its caller connects
     again."""
 
-    async def give_up(exchange: AbstractExchange, row: OutboxRecord) -> None:
+    async def give_up(exchange: AbstractExchange, row: OutboxRecord, sender: str | None) -> None:
         raise asyncio.CancelledError
 
     monkeypatch.setattr(outbox, "_publish", give_up)
@@ -132,7 +134,6 @@ async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
         for number in range(3):
             await publish(session, "test.unbound", Ping(number=number))
         await publish(session, "test.ping", Ping(number=3))
-    await _bind(rabbitmq_url, queue, "test.ping")
 
     first_pass = await _relay(sessions, rabbitmq_url)
     routed_at_once = await _take_all(rabbitmq_url, queue)
@@ -145,6 +146,39 @@ async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
     assert _numbers(routed_at_once) == [3]
     assert sorted(_numbers(routed_later)) == [0, 1, 2]
     assert await outbox_rows() == 0
+
+
+@pytest.mark.parametrize(
+    ("sender", "named"), [("other", "other"), (None, "no named user")], ids=["other", "none"]
+)
+async def test_a_relay_logged_in_as_another_service_leaves_its_messages_waiting(
+    sessions: Sessions,
+    rabbitmq_url: str,
+    queue: str,
+    outbox_rows: Count,
+    caplog: pytest.LogCaptureFixture,
+    sender: str | None,
+    named: str,
+) -> None:
+    """Every receiver would keep them as dead jobs, which no replay lets in, so they wait until the
+    relay logs in as the service that sends them."""
+    async with sessions() as session, session.begin():
+        await publish(session, "test.ping", Ping(number=1))
+
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        exchange = await get_exchange(await connection.channel(on_return_raises=True))
+        published = await relay(sessions, exchange, sender, asyncio.Event())
+
+    assert published == 0
+    assert await outbox_rows() == 1
+    assert await _take_all(rabbitmq_url, queue) == []
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (
+            logging.ERROR,
+            f"Only test may send messages of type test.ping, and the relay logs in as {named}; 1"
+            " of them wait in the outbox",
+        )
+    ]
 
 
 async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_its_timeout(
@@ -161,14 +195,13 @@ async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_
     monkeypatch.setattr(outbox, "PUBLISH_TIMEOUT", timedelta(seconds=0.5))
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
-    await _bind(rabbitmq_url, queue, "test.ping")
 
     async with await aio_pika.connect(rabbitmq_url_through) as connection:
-        exchange = await declare_exchange(await connection.channel(on_return_raises=True))
+        exchange = await get_exchange(await connection.channel(on_return_raises=True))
         rabbitmq_link.stall()
         async with asyncio.timeout(WAIT_SECONDS):
             with pytest.raises(TimeoutError):
-                await relay(sessions, exchange, asyncio.Event())
+                await relay(sessions, exchange, SENDER, asyncio.Event())
         rows_while_silent = await outbox_rows()
         open_transactions = await _idle_in_transaction(sessions)
         rabbitmq_link.restore()
@@ -183,8 +216,8 @@ async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_
 async def _relay(sessions: Sessions, rabbitmq_url: str) -> int:
     """One pass of the relay, on a connection of its own."""
     async with await aio_pika.connect(rabbitmq_url) as connection:
-        exchange = await declare_exchange(await connection.channel(on_return_raises=True))
-        return await relay(sessions, exchange, asyncio.Event())
+        exchange = await get_exchange(await connection.channel(on_return_raises=True))
+        return await relay(sessions, exchange, SENDER, asyncio.Event())
 
 
 async def _bind(rabbitmq_url: str, queue: str, *message_types: str) -> None:

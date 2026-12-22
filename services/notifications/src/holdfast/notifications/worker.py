@@ -1,7 +1,9 @@
 """The notifications service's worker: receives the booking service's events and sends the email
 for each one, until stopped.
 
-Run it with `python -m holdfast.notifications.worker`. Any number of workers can run side by side.
+Run it with `python -m holdfast.notifications.worker`. Any number of workers can run side by
+side, though only as many receive messages as the limits on the service's RabbitMQ user let
+connect.
 """
 
 import asyncio
