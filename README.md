@@ -49,7 +49,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit, pip-audit |
 | Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
 | Local environment | Docker Compose, Make |
-| CI | GitHub Actions, and Dependabot for updates |
+| CI and delivery | GitHub Actions, images published to the GitHub Container Registry, Grype to scan them, and Dependabot for updates |
 
 ## Getting started
 
@@ -400,18 +400,21 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Controls.** `uv.lock` pins every third-party package to an exact version, with the sha256 of every file, and the workspace's own packages never come from an index. Any uv from 0.13.6 to before 0.14, as CI and the image run, builds them with the backend it bundles; another uv would fetch that backend from PyPI, outside the lock. CI installs with `--locked`, the image with `--frozen` and then `--locked`, and a pre-commit hook refuses a stale lock. Images hold no development dependencies, and take Python only from the base image. CI runs on GitHub-hosted runners, and the local hooks run the same locked tools as CI, apart from the lock check, which runs the developer's own uv; the generic ones, such as the whitespace checks, come from the pre-commit-hooks repository, and CI does not run them.
 - **Fixed.**
   - `pip-audit` checks every third-party package in the lock, for every platform and development tools included, against the vulnerabilities PyPI lists, on every build, and every Monday in a workflow of its own (`make audit`). GitHub disables that weekly workflow once a public repository has gone 60 days without activity, until someone enables it again; CI itself has no schedule, so that it stays on. Its first run found known vulnerabilities in two packages, both now upgraded: dnspython, which email-validator brings into the booking and notifications services, though its flaw needed a DNS zone file, which Holdfast never parses; and filelock, which only development tools use.
-  - Dependabot proposes updates every week to the locked packages, the images the Dockerfile starts from, the actions and the hook repository, once a release is three days old. It keeps the image on Python 3.14, the version CI tests: moving to a newer Python is a change of its own.
+  - CI builds each image once for a commit on `main` that passed, and publishes it with its SBOM, its provenance and a signed statement of the workflow and commit that built it. Grype scans every image, on pull requests too, and the ones published last again every Monday, and fails on any vulnerability of high or critical severity that has a fix (Delivery).
+  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, are pinned by digest, and the test suites start the same ones, all but Jaeger, so CI tests an update to any other before it is merged.
+  - Dependabot proposes updates every week to the locked packages, the images the Dockerfile starts from and Compose runs, the actions and the hook repository, once a release is three days old, but for uv's image, whose registry gives no release date. It leaves Postgres on its major version, since a new one cannot read the old one's data. It keeps the image on Python 3.14, the version CI tests: moving to a newer Python is a change of its own.
   - The actions and the hook repository are pinned by commit, and the base image and uv's image by digest, rather than by tags that can move; and builds no longer fetch the Dockerfile frontend, `docker/dockerfile:1`, from a tag.
   - CI installs uv 0.13.12, which setup-uv checks against the checksum it carries, and Python 3.14.10, and its checkout leaves no token behind for the steps after it.
 - **Accepted.**
-  - pip-audit knows only Python packages. The base image's Debian packages are not scanned until staging, though each new digest Dependabot proposes brings their fixes.
-  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, and those the test suites start follow their tags, such as `postgres:18-alpine`, so a pull can bring any newer release that the tag covers.
-  - Dependabot moves neither CI's uv and Python, nor the members' `uv_build` bounds, nor the image's uv past its patch releases. uv builds the members with the backend it bundles only while those bounds admit it, so a new minor uv moves them all by hand, together.
-- **Planned for staging.** Each image is built once on `main` with an SBOM and its build provenance, scanned, and deployed by digest, and the images Compose runs beside it are pinned by digest too.
+  - The Python base image holds Debian packages with known vulnerabilities that Debian has not fixed. When Grype first scanned the images, on 2026-12-23, 22 were of high or critical severity, in perl, util-linux, SQLite, ncurses, acl, the C library and GCC's libraries, and none in a package Holdfast installs. By their descriptions, each needs something Holdfast does not do, such as running perl, mounting a filesystem, opening a SQLite database or using the CP1255 character set. The scan passes over findings without a fix, so it does not announce new ones.
+  - The images Compose runs beside Holdfast's own are not scanned. Testcontainers starts one more image for the test suites, Ryuk, which removes their containers, by its version's tag.
+  - A scan needs Grype's database of vulnerabilities as it is that day, and the scan's action fetches Grype itself, whose checksum it checks but not its signature.
+  - Dependabot moves neither CI's uv and Python, nor the images that build the published ones and list their packages, nor the members' `uv_build` bounds, nor the image's uv past its patch releases. uv builds the members with the backend it bundles only while those bounds admit it, so a new minor uv moves them all by hand, together.
+- **Planned for staging.** Staging runs the published images, by digest, once their scan has passed.
 
 ### A04:2025 Cryptographic Failures
 
-- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast. Dead jobs, whose payloads and errors can hold personal data, are deleted after 30 days. pip-audit checks argon2-cffi and PyJWT, like every third-party package in the lock, on every build (A03).
+- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast. Dead jobs, whose payloads and errors can hold personal data, are deleted after 30 days. pip-audit checks argon2-cffi and PyJWT, like every third-party package in the lock, on every build, and Grype the base image's OpenSSL (A03).
 - **Accepted.**
   - Access tokens carry no audience, issuer or type. One service issues and checks them with one key, and every other token Holdfast makes is a random string rather than a JWT, so nothing else can pass for one.
   - Locally, email and the connections between the containers are unencrypted, on one host's Docker network.
@@ -420,7 +423,6 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - The TLS proxy terminates TLS 1.2 or later, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
   - `JWT_SECRET`, like every other secret, is random and kept on the VM.
   - The VM's disks are encrypted.
-  - The images are scanned, the base image's OpenSSL and other system libraries included (A03).
 
 ### A05:2025 Injection
 
@@ -464,12 +466,12 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 
 ### A08:2025 Software or Data Integrity Failures
 
-- **Controls.** A message exists exactly when its change commits, is published with confirms and persistent delivery, and is acted on once. Every delivery is checked before it is stored, and one that cannot be read is kept as a dead job. Each handler validates what it reads, and the saga refuses outcomes it did not ask for. Pact checks every contract between the services on every build, nothing is deserialised but JSON, and CI runs with a read-only token.
+- **Controls.** A message exists exactly when its change commits, is published with confirms and persistent delivery, and is acted on once. Every delivery is checked before it is stored, and one that cannot be read is kept as a dead job. Each handler validates what it reads, and the saga refuses outcomes it did not ask for. Pact checks every contract between the services on every build, nothing is deserialised but JSON, and CI's token is read-only, except in the job that publishes the images, which runs only on `main` and never beside the scanner. Each published image carries a signed statement of the commit and the workflow that built it (Delivery).
 - **Fixed.** Each service connects to RabbitMQ as a user of its own, the relay names that user as each message's sender, which RabbitMQ checks against its login, and a service accepts each type of message only from the service it names (Background work). A stolen worker credential can no longer forge another service's messages, such as a payment's outcome, and requeuing every dead job lets no forgery in. Nor can it divert, re-send or read what is sent to another service: the broker declares the exchange, the queues and their bindings, a service's user may only read from its own queue and publish its own service's types, and a delivery RabbitMQ dead-lettered is refused. What it publishes reaches only the services its own sends to, and the caps on its connections, channels, consumers, AMQP 1.0 sessions and links, and on the size of a message, finished or not, keep what it can make the broker hold without publishing to tens of MB.
 - **Accepted.**
   - `/docs` loads Swagger UI from jsdelivr at its latest 5.x release, without subresource integrity. Its content security policy admits nothing else, but a release or a CDN gone bad would run on the API's origin and could read a token pasted into the page.
   - A stolen worker credential can still do all its own service may with RabbitMQ. It can send any message its service sends, such as a refund of any paid booking with the booking service's. It can read, hold or drop all that is sent to its service, such as every verification link to the notifications service, which stalls that service. And it can flood the services its own sends to, which keep each message they refuse as a dead job, until RabbitMQ's disk or memory alarm holds up every relay. Without publishing, it can still make the broker hold tens of MB, by sending a message of up to 8 KiB a byte at a time and never finishing it on each of its channels and AMQP 1.0 sessions: RabbitMQ keeps every frame until the message is whole, at around 80 bytes a frame. Only a process inside Compose's network reaches RabbitMQ's AMQP port.
-- **Planned for staging.** The deploy builds each image once on `main`, attests it and deploys it by digest, and only the deploy job holds the credentials that publish images and reach the VM.
+- **Planned for staging.** The deploy runs the images by the digests CI published, and only the deploy job holds the key that reaches the VM.
 
 ### A09:2025 Security Logging and Alerting Failures
 
@@ -504,6 +506,8 @@ The contract suites check with Pact that the services agree on the messages betw
 
 The failure-injection suite runs the booking service's API and a worker of each service in one process, against one Postgres holding each service's database, with its roles, a real RabbitMQ, with Compose's users, Redis and Mailpit, and breaks them while bookings are paid for, declined and cancelled. The provider loses an answer, answers too slowly, refuses calls, or holds a charge until the hold runs out or the booker cancels. A worker is killed at the moment that hurts most, by cancelling its task, which rolls back what it held as a dying process would; real process kills are proven in the payments and notifications concurrency suites. The link to the broker is cut and restored, and messages arrive twice, or again under a new id long after. Each test then waits until the system has settled, with nothing waiting in an outbox or a queue and no job due soon, and checks that the three services agree on every booking: where it stands, what the payments ledger and the provider's own books hold, and which emails its booker got, with no job failing or dead. Each kind of email arrives once, unless the test killed the notifications worker, which may send one again under its Message-ID, the exception under Guarantees.
 
+The suites start the images that `compose.yaml` names, digests included, so CI tests an update to one, such as a new Postgres, before it is merged. Jaeger is the exception: no test uses it.
+
 Every suite that uses a service's database gets one with the roles in `deploy/postgres`. The migrations run as its owner, and the API and the workers as the role that can only read and write rows, so a statement that needs more fails a test instead of staging (ADR-0022). Only a suite's own work on the database, such as rebuilding its schema, runs as the superuser. The messaging library's suites, which have no service, run as the superuser throughout.
 
 | Suite | What it proves |
@@ -525,6 +529,33 @@ Every suite that uses a service's database gets one with the roles in `deploy/po
 | `services/payments/tests/concurrency` | Four workers racing over ten copies of one command, with the provider slow to give its first answer so that the copies overlap, charge the booking once, and refund it once. A worker process killed after the provider charged, and before its job committed, leaves one charge and one reply. |
 | `services/payments/tests/contracts` | Its contract with the booking service: an example of each command, with only the fields it reads, which its handlers take. As the sender, each outcome its handlers publish against a real Postgres, for a charge, a decline and a refund through the simulated provider, matches the booking service's contract. |
 | `tests/saga` | The three services together, ending consistent after every failure injected. The booker signs up through the real verification email, which the booking service's relay publishes and the notifications service sends to Mailpit. A paid booking is confirmed, a declined card frees its slot, and a cancelled paid booking is refunded in full; a charge that lands after the hold ran out, or after the booker cancelled, is refunded if it succeeded, and if it was declined the booker hears only what they should. An answer lost or too slow, a provider that refuses calls for a while or until the hold has run out, and a refund refused at first each move money once; a charge job that died is replayed, after the hold ran out, with the statement under Background work, and refunded. The payments worker killed after the provider charged, after it refunded, or after RabbitMQ took its outcome but before it deleted it, and the bookings worker killed after storing an outcome but before acknowledging it, or while settling it, still charge, refund, settle and tell nothing twice. A payment made while the broker is down is refunded once the hold has run out, and an outcome held up by an outage confirms the booking if the broker returns within the hold, and is refunded if not. Every message published twice is acted on once, and money messages delivered again under new ids long after change nothing. A charge's success forged with the booking service's own credentials, on a broker that does not check its types, as one whose exchange is still direct, and while the real charge is in flight, is kept as a dead job and fails again when replayed, and the real decline settles the booking. Compose's broker definitions and settings bind each queue to exactly the types its service handles, give no service's user a tag, and let no service name another as a sender, publish another's types, even as a CC or BCC copy, publish through the default exchange, hold more than 16 connections or 16 channels, declare or delete the exchange, declare a queue, bind, unbind, redeclare or delete its own, or read another's; nor the notifications service publish at all, nor anyone send a message over 8 KiB or put a second consumer on a channel. Each service's database role has no rights to its tables but reading and writing rows, and is refused the rest: creating, changing, dropping or truncating a table, creating a temporary table, a large object, a function, a schema, an extension or a role, switching off constraints, becoming the owner, and reaching the server's files, programs or own databases. 20 simultaneous payments ask for one charge, and 20 racing a cancellation ask for one if any of them comes first and for none if the cancellation does. Three seeded runs of 16 bookings, with two workers of every service, workers killed and restarted, the broker cut and the provider misbehaving, end with every service agreeing. Paying for a booking is one trace, from the request to the email, each step the child of the step that caused it, and a hold that runs out is part of the trace of the request that made its booking. A request continues no trace that its client names, and the API's lines about a booking or an unexpected error name the trace of their request. |
+
+## Delivery
+
+CI (`.github/workflows/ci.yml`) runs for every pull request and every push to `main`. A push that waits for a run in progress gives way to a newer one:
+
+| Step | Pull request | `main` |
+| --- | --- | --- |
+| Lint, type-check, test, and check that the contracts are committed | Yes | Yes |
+| Audit the locked packages | Yes | Yes |
+| Build each service's image | Yes, and publishes none | Once, after both steps above pass, and publishes it |
+| Scan each service's image | Yes | The published one, by its digest |
+
+The images are `ghcr.io/remoshan/holdfast-bookings`, `ghcr.io/remoshan/holdfast-notifications` and `ghcr.io/remoshan/holdfast-payments`. Each holds one service: its migrations, its worker and, for the booking service, the API. An image is tagged with its commit, and the one published last with `main` too, but whatever runs one names its digest, since a tag can move: repeating an older run, for example, moves `main` back to it. Published with each image are its SBOM, the list of every package in it; its provenance, which records how it was built and from which base image; and a statement, signed through Sigstore, that this repository's workflow built it from that commit (ADR-0023). To check an image, and to see what it holds:
+
+```bash
+gh attestation verify oci://ghcr.io/remoshan/holdfast-bookings:main --repo remoshan/holdfast-booking-platform \
+  --signer-workflow remoshan/holdfast-booking-platform/.github/workflows/ci.yml --source-ref refs/heads/main
+docker buildx imagetools inspect ghcr.io/remoshan/holdfast-bookings:main --format '{{ json .SBOM.SPDX }}'
+```
+
+Grype looks for known vulnerabilities in the image's Debian packages, in Python and in the packages Holdfast installs, and the scan fails on any of high or critical severity that has a fix. A weekly workflow scans the images published last again every Monday, since a vulnerability can be disclosed long after a build. An update that Dependabot proposes usually brings the fix. If there is none to take, as when only a newer minor version of Python has it, record the finding in `.grype.yaml` at the root of the repository, with the reason, and the scans pass over it:
+
+```yaml
+ignore:
+  - vulnerability: CVE-2026-0000
+    reason: Fixed only in Python 3.15, and Holdfast never parses such a file.
+```
 
 ## Performance
 
@@ -1090,6 +1121,23 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 **Decision.** Option 3. `deploy/postgres/roles.sql` makes `<database>_owner` and `<database>_app`; the Postgres image runs it when it sets up an empty server, with the passwords in its environment, and an unset one fails the setup. The owner owns the database, so it can create tables and install `btree_gist`, a trusted extension, without being a superuser. Default privileges give the app role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every table the owner creates, so a migration never grants anything. The app role can create nothing in the database, not even a temporary table or a large object, and cannot truncate. Every service's tests, and the failure-injection suite, run the migrations as the owner and the services as the app role. Local Compose goes on connecting as the superuser: the image makes the roles only on an empty server, so switching would lock every existing local database out until someone made its roles by hand.
 
 **Consequences.** A statement that needs more than row rights is refused in the tests, before it can be on staging. A migration must run as the owner: the app role would have no rights to a table that another role made, which fails closed. A `serial` key would need a grant on its sequence, but every table's key is a UUID or a natural one (ADR-0003). The roles are made once, so changing a password later means an `ALTER ROLE` by hand. A stolen app credential can still read, change and delete every row, `alembic_version` included. Postgres also lets every role change its own password and settings, and give up its rights to tables not made yet, so the thief could lock the service out until the superuser repaired the role. The API and the worker of a service share the role.
+
+</details>
+
+<details>
+<summary><strong>ADR-0023: Each image is built once, on main, and published by digest with proof of its origin</strong> (Accepted, 2026-12-23)</summary>
+
+**Context.** Phase 7 deploys Holdfast to a virtual machine. What runs there must be what CI passed, with no way to swap it on the way, and what it holds must be known, so that a vulnerability disclosed later can be traced to it. Until now CI built the images only to prove that they build, and threw them away.
+
+**Options considered.**
+
+1. *Build on the machine, from a checkout.* No registry to use, but the machine needs the sources and the memory to build, every environment gets an image of its own, and nothing ties one to a commit that passed.
+2. *Publish by tag, such as `latest`.* Simple, but a tag can move, so a deploy cannot tell what it got.
+3. *Publish each image once and name it by its digest,* with its SBOM, its provenance and a signed statement of its origin.
+
+**Decision.** Option 3. Once a commit on `main` passes the checks and the audit, CI builds the three images with BuildKit, which attaches their SBOM and provenance, and pushes them to the GitHub Container Registry, which needs no secret but the workflow's own token. GitHub's attestation then signs, through Sigstore, that this workflow built that digest from that commit; the certificate lasts minutes, so there is no signing key to keep. Grype scans the published image in a job of its own that holds no token able to publish or sign, so a compromised scanner could not pass an image of its own off as Holdfast's, and fails on any vulnerability of high or critical severity that has a fix. The images Compose runs beside Holdfast's own are pinned by digest too, and the test suites read the ones they start, all but Jaeger's, from `compose.yaml`, so an update to one is tested before it is merged.
+
+**Consequences.** Anyone can check where an image came from and what it holds. The signature proves its origin, not that it is harmless. The tests run the code, not the image: both come from the same commit and lock, but no test starts the image itself, and CI's Python can be another patch release than the image's. An image is published before it is scanned, so whatever deploys one must wait for its scan. Building a commit again gives another digest, since the provenance records when it was built. The statement needs a public repository on GitHub's free plan, and the images hold nothing the repository does not show. BuildKit's image and the SBOM generator's are pinned by digest in the workflow, where Dependabot does not look, so they move by hand.
 
 </details>
 

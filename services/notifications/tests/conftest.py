@@ -3,6 +3,7 @@ after every test, a RabbitMQ broker with Compose's users, and a mail catcher who
 empty."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,13 @@ from holdfast.messaging.records import JobRecord
 from holdfast.notifications.mail import Mailer
 from holdfast.notifications.records import Base
 
-POSTGRES_IMAGE = "postgres:18-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
+[MAILPIT_IMAGE] = set(re.findall(r"image: (axllent/mailpit:\S+)", COMPOSE))
 POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
 RABBITMQ_PORT = 5672
-MAILPIT_IMAGE = "axllent/mailpit:v1.33"
 # A display name with a comma must be quoted, or the From header splits into two addresses.
 MAIL_FROM = '"Holdfast, Inc." <bookings@example.com>'
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"

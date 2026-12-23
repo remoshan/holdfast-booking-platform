@@ -2,6 +2,7 @@
 after every test, the simulated provider on it, and a RabbitMQ broker with Compose's users."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -23,9 +24,11 @@ from holdfast.payments.provider import Provider
 from holdfast.payments.records import Base, ChargeRecord, ProviderChargeRecord
 from tests.support import Json
 
-POSTGRES_IMAGE = "postgres:18-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
 POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
 RABBITMQ_PORT = 5672
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 RABBITMQ_CONFIG = Path(__file__).parents[3] / "deploy" / "rabbitmq"

@@ -3,8 +3,10 @@ after every test; a RabbitMQ broker, logged in to as the user that sends the tes
 a fresh queue for every test; and links in front of either that a test can cut or stall."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import aio_pika
@@ -26,8 +28,10 @@ from holdfast.messaging.outbox import EXCHANGE
 from holdfast.messaging.records import Base, JobRecord, OutboxRecord
 from tests.support import SENDER, Count, FaultyLink, StoredJobs, declare_queue
 
-POSTGRES_IMAGE = "postgres:18-alpine"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
 RABBITMQ_PORT = 5672
 EMPTY_ALL_TABLES = text(
     f"TRUNCATE {', '.join(table.name for table in Base.metadata.sorted_tables)}"

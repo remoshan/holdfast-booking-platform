@@ -60,8 +60,11 @@ async def test_a_charge_outcome_the_payments_service_did_not_send_settles_nothin
     assert await system.state(booking) == ("cancelled", "declined")
     assert await system.emails(booking) == ["payment_failed"]
     # Everything agrees but for the forgery, which fails each time it runs, until it dies again.
+    # It counts as work in hand too while its next attempt is due soon.
     with pytest.raises(
-        AssertionError, match=r"^A bookings job that failed: unreadable, now queued$"
+        AssertionError,
+        match=r"^(Work in hand: a bookings job, unreadable\n)?"
+        r"A bookings job that failed: unreadable, now (queued|dead)$",
     ):
         await assert_consistent(system)
 

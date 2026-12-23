@@ -36,9 +36,12 @@ x-tracing: &tracing
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
 services:
+  # Every image pulled is pinned by digest, which Dependabot keeps up to date. The test suites start
+  # the ones named here, all but Jaeger's, so CI tests exactly what runs.
+
   # Each service has a database of its own, which no other service reads.
   bookings-database:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       POSTGRES_USER: holdfast
       POSTGRES_PASSWORD: holdfast
@@ -56,7 +59,7 @@ services:
       retries: 15
 
   notifications-database:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       POSTGRES_USER: notifications
       POSTGRES_PASSWORD: notifications
@@ -70,7 +73,7 @@ services:
       retries: 15
 
   payments-database:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       POSTGRES_USER: payments
       POSTGRES_PASSWORD: payments
@@ -86,7 +89,7 @@ services:
   # Catches every email the notifications service sends; read them in its web interface on this
   # machine.
   mailpit:
-    image: axllent/mailpit:v1.33
+    image: axllent/mailpit:v1.33@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
     ports:
       - "127.0.0.1:8025:8025"
 
@@ -96,7 +99,7 @@ services:
   # from the user named like the service that sends it. Its management UI, on this machine only,
   # shows the queues and the messages waiting in them, to the administrator, holdfast.
   rabbitmq:
-    image: rabbitmq:4.4-management-alpine
+    image: rabbitmq:4.4-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
     # The node takes its name, and with it the folder its data lives in, from the hostname.
     hostname: rabbitmq
     ports:
@@ -109,13 +112,13 @@ services:
   # Counts the API's requests against its rate limits. The counts are short-lived, so it keeps
   # them in memory only. Only the API reaches it, inside Compose.
   redis:
-    image: redis:8.4-alpine
+    image: redis:8.4-alpine@sha256:0c0e8ac24792a847348f32f0f319315f450ce05b497cc5ca73aaaa60021e3b45
     command: ["redis-server", "--save", "", "--appendonly", "no"]
 
   # Collects the services' traces, in memory; follow one in its web interface on this machine.
   # No service waits for it: a process that cannot reach it drops its spans and carries on.
   jaeger:
-    image: jaegertracing/jaeger:2.23.0
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     ports:
       - "127.0.0.1:16686:16686"
 

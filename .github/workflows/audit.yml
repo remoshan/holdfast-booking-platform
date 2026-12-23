@@ -1,6 +1,7 @@
 name: Weekly audit
 
-# Audits the lock every Monday, so that a vulnerability disclosed since the last build fails too.
+# Audits the lock, and scans the images last published from main, every Monday, so that a
+# vulnerability disclosed since the last build fails too.
 # GitHub disables a workflow with a schedule once a public repository has gone 60 days without
 # activity, until someone enables it again: CI has none, so that pull requests and pushes are
 # always checked.
@@ -30,3 +31,29 @@ jobs:
           require-checksums: true
           enable-cache: true
       - run: make audit
+
+  scan:
+    name: Scan the ${{ matrix.service }} image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [bookings, notifications, payments]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: registry:ghcr.io/remoshan/holdfast-${{ matrix.service }}:main
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table

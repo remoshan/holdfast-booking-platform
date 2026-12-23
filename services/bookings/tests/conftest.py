@@ -3,6 +3,7 @@ emptied after every test, a Redis for the rate limits, emptied likewise, signed-
 factories for the entities most tests need."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import count
@@ -35,9 +36,11 @@ from holdfast.messaging.records import JobRecord, OutboxRecord
 
 WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
 """What the worker runs: the service's own jobs, and the payments service's outcomes."""
-POSTGRES_IMAGE = "postgres:18-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[REDIS_IMAGE] = set(re.findall(r"image: (redis:\S+)", COMPOSE))
 POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
-REDIS_IMAGE = "redis:8.4-alpine"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
 PUBLIC_URL = "http://test"

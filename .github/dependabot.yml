@@ -1,8 +1,9 @@
 # Every week, Dependabot proposes updates to the packages in uv.lock, the images the Dockerfile
-# starts from, the actions the workflows run and the pre-commit hooks, each release at least three
-# days old, its default wait. uv's own minor version moves by hand: uv builds the workspace's
-# members with the backend it bundles only while their uv_build bounds admit it, so those bounds,
-# the Dockerfile's uv and CI's uv change together.
+# starts from and Compose runs, the actions the workflows run and the pre-commit hooks, each release
+# at least three days old, its default wait, but for uv's image, whose registry gives no release
+# date. uv's own minor version moves by hand: uv builds the workspace's members with the backend it
+# bundles only while their uv_build bounds admit it, so those bounds, the Dockerfile's uv and CI's
+# uv change together.
 version: 2
 updates:
   - package-ecosystem: uv
@@ -31,6 +32,16 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: astral-sh/uv
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # The images compose.yaml runs beside Holdfast's own. The test suites start all but Jaeger's.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # A new major Postgres cannot read the old one's data: it needs a dump and a restore.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /

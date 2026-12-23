@@ -4,6 +4,7 @@ Compose's users, a Mailpit mail catcher and a Redis for the API's rate limits; a
 the system itself, started fresh and emptied afterwards, with a booker to drive it."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -34,10 +35,12 @@ from system import (
 
 SERVICES_FOLDER = Path(__file__).parents[2] / "services"
 POSTGRES_ROLES = Path(__file__).parents[2] / "deploy" / "postgres" / "roles.sql"
-POSTGRES_IMAGE = "postgres:18-alpine"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
-MAILPIT_IMAGE = "axllent/mailpit:v1.33"
-REDIS_IMAGE = "redis:8.4-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
+[MAILPIT_IMAGE] = set(re.findall(r"image: (axllent/mailpit:\S+)", COMPOSE))
+[REDIS_IMAGE] = set(re.findall(r"image: (redis:\S+)", COMPOSE))
 RABBITMQ_PORT, SMTP_PORT, MAIL_API_PORT = 5672, 1025, 8025
 QUICK = timedelta(seconds=0.05)
 SHORT_HOLD = timedelta(seconds=1)
