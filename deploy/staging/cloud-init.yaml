@@ -1,0 +1,129 @@
+#cloud-config
+# Sets up a new Ubuntu 26.04 server for staging as it first boots: Docker, a firewall, updates that
+# install themselves, and a user whose SSH key can do one thing, deploy a commit of main. Give this
+# to the server as its user data, with the deploy key's public half in place of the one below.
+
+users:
+  - default
+  - name: deploy
+    shell: /bin/bash
+    # Whoever may use Docker can do all that root can, so the key may only run the script below.
+    groups: [docker]
+    ssh_authorized_keys:
+      - restrict,command="/usr/local/bin/deploy-holdfast" ssh-ed25519 REPLACE-WITH-THE-DEPLOY-KEY
+
+# SSH keys only.
+ssh_pwauth: false
+
+# All from Ubuntu's own archive, whose security updates the server installs by itself.
+package_upgrade: true
+packages: [docker.io, docker-compose-v2, git, jq, nftables]
+
+write_files:
+  - path: /usr/local/bin/deploy-holdfast
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      # Runs whenever the deploy key logs in, whatever command came with it: starts a commit of
+      # main with the images CI published for it, named by that commit and the images' digests.
+      set -euo pipefail
+
+      digest='sha256:[0-9a-f]{64}'
+      if ! [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^([0-9a-f]{40})\ ($digest)\ ($digest)\ ($digest)$ ]]; then
+        echo "Expected a commit and the digests of the bookings, notifications and payments images" >&2
+        exit 2
+      fi
+      commit=${BASH_REMATCH[1]}
+      images=ghcr.io/remoshan/holdfast
+      bookings=$images-bookings@${BASH_REMATCH[2]}
+      notifications=$images-notifications@${BASH_REMATCH[3]}
+      payments=$images-payments@${BASH_REMATCH[4]}
+
+      # One deploy at a time: another waits here until it ends.
+      exec 9> ~/deploy.lock
+      flock 9
+
+      git init --quiet ~/holdfast
+      cd ~/holdfast
+      # GitHub sometimes turns away visitors without an account for minutes, so ask for five. A
+      # commit fetched before can still be deployed after that. The refs have their full names,
+      # since a short one would mean a tag called main, if there were one, before the branch.
+      for _ in {1..10}; do
+        git fetch --quiet --no-tags https://github.com/remoshan/holdfast-booking-platform.git \
+          +refs/heads/main:refs/remotes/origin/main && break
+        sleep 30
+      done
+      if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+        echo "$commit is not a commit of main" >&2
+        exit 1
+      fi
+      git checkout --quiet --detach "$commit"
+
+      # The first time, name staging after the server's own address: sslip.io resolves a name such
+      # as 203-0-113-7.sslip.io to 203.0.113.7.
+      if ! grep --quiet '^HOST=' .env 2> /dev/null; then
+        address=$(curl --ipv4 --fail --silent --show-error --retry 5 https://checkip.amazonaws.com |
+          grep --extended-regexp '^[0-9]+(\.[0-9]+){3}$')
+        echo "HOST=${address//./-}.sslip.io" >> .env
+      fi
+
+      bash deploy/staging/start.sh "$bookings" "$notifications" "$payments"
+      docker image prune --all --force > /dev/null
+
+  - path: /etc/holdfast-firewall.nft
+    content: |
+      # Lets the internet open connections to SSH and to the TLS proxy, and nothing else. It sees
+      # each packet before Docker redirects it, so it also covers the ports containers publish,
+      # which a firewall such as ufw never sees.
+      table inet holdfast
+      delete table inet holdfast
+      table inet holdfast {
+        set clients {
+          type ipv4_addr
+          size 65535
+          flags dynamic
+        }
+
+        chain incoming {
+          type filter hook prerouting priority mangle; policy drop;
+
+          # The server itself and its containers.
+          iifname { "lo", "docker0", "br-*" } accept
+          ct state established,related accept
+          meta l4proto { icmp, ipv6-icmp } accept
+          # Answers from the network's DHCP server, which gives the server its address.
+          udp sport . udp dport { 67 . 68, 547 . 546 } accept
+
+          tcp dport 22 accept
+          # At most 32 connections to the proxy from one address. There is no limit for all of them
+          # together: opening packets from made-up addresses would use it up.
+          tcp dport { 80, 443 } ct state new add @clients { ip saddr ct count over 32 } drop
+          tcp dport { 80, 443 } accept
+        }
+      }
+
+  - path: /etc/systemd/system/holdfast-firewall.service
+    content: |
+      # A unit of its own: stopping Ubuntu's nftables.service would also delete Docker's rules.
+      [Unit]
+      Description=Firewall that lets in SSH and the TLS proxy
+      DefaultDependencies=no
+      Wants=network-pre.target
+      Before=network-pre.target shutdown.target
+      Conflicts=shutdown.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft --file /etc/holdfast-firewall.nft
+
+      [Install]
+      WantedBy=sysinit.target
+
+  # Ubuntu installs security updates by itself; this also restarts the server when one needs it.
+  - path: /etc/apt/apt.conf.d/52holdfast
+    content: |
+      Unattended-Upgrade::Automatic-Reboot "true";
+
+runcmd:
+  - systemctl enable --now holdfast-firewall.service

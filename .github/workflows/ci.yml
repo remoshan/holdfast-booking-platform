@@ -7,7 +7,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A newer push replaces a pull request's run. On main, a run in progress finishes: it publishes.
+  # A newer push replaces a pull request's run. On main, a run in progress finishes: it publishes
+  # and deploys.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -57,8 +58,9 @@ jobs:
           enable-cache: true
       - run: make audit
 
-  # Builds and scans a pull request's images, with the builder that publishes them, and publishes
-  # nothing. It is one job, of this name, because the rules that protect main require that check.
+  # Builds a pull request's images, with the builder that publishes them, scans them, and deploys
+  # them as staging would, on the runner itself. It publishes nothing. It is one job, of this name,
+  # because the rules that protect main require that check.
   image:
     name: Build container image
     if: github.event_name == 'pull_request'
@@ -70,12 +72,15 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT }}
-      # Each to a file, outside the folder the next image is built from. Plain `docker build` would
-      # use Docker's own builder instead of the one set up above.
+      # Each to a file for the scan, outside the folder the next image is built from, and to the
+      # runner's Docker for the rehearsal. Plain `docker build` would use Docker's own builder
+      # instead of the one set up above.
       - run: |
           for service in bookings notifications payments; do
             docker buildx build --build-arg "SERVICE=$service" \
-              --output "type=oci,dest=$RUNNER_TEMP/$service.tar" .
+              --output "type=oci,dest=$RUNNER_TEMP/$service.tar" \
+              --output "type=docker,name=holdfast-$service:first" .
+            docker tag "holdfast-$service:first" "holdfast-$service:second"
           done
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
@@ -95,6 +100,29 @@ jobs:
           severity-cutoff: high
           only-fixed: true
           output-format: table
+      # Deploys twice, the second time under other names, as a newer version would come. Then the
+      # email that verifies a new account must arrive, which takes every process but the payments
+      # worker; the API and the three workers must run the second images; and no container may have
+      # crashed. curl cannot check localhost's certificate, which Caddy makes itself.
+      - name: Rehearse the deploy to staging
+        run: |
+          echo HOST=localhost > .env
+          for version in first second; do
+            bash deploy/staging/start.sh holdfast-{bookings,notifications,payments}:$version
+            curl --insecure --fail --no-progress-meter --retry 10 --retry-all-errors \
+              https://localhost/health
+          done
+          curl --insecure --fail --no-progress-meter https://localhost/auth/register \
+            --json '{"email": "booker@example.com", "password": "rehearsal-password"}'
+          curl --fail --no-progress-meter --retry 30 --retry-delay 2 --retry-all-errors \
+            http://10.213.1.201:8025/api/v1/message/latest
+          docker compose ps --all --quiet |
+            xargs docker inspect --format '{{.Name}} {{.Config.Image}} {{.State.Status}} {{.RestartCount}}' |
+            tee containers
+          test "$(grep --count ':second running 0$' containers)" -eq 4
+          test "$(grep --count ' 0$' containers)" -eq "$(wc --lines < containers)"
+      - if: failure()
+        run: docker compose logs
 
   # Builds each image once for a commit on main that passed, and publishes it with a list of what it
   # holds, its SBOM, how it was built, its provenance, and a signed statement that this workflow
@@ -187,3 +215,40 @@ jobs:
           severity-cutoff: high
           only-fixed: true
           output-format: table
+
+  # Has the staging server start the commit and the images just published, once a repository
+  # variable names the server. It runs nothing but the runner's own tools beside the key, and all the
+  # key can do on the server is deploy a commit of main (deploy/staging/cloud-init.yaml).
+  deploy:
+    name: Deploy to staging
+    if: vars.STAGING_HOST != ''
+    needs: [publish, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    environment:
+      name: staging
+      url: https://${{ vars.STAGING_HOST }}/docs
+    env:
+      HOST: ${{ vars.STAGING_HOST }}
+    steps:
+      # Keeps trying to connect for five minutes: at times, runners cannot reach a healthy server.
+      # The key may have been pasted from Windows, whose line endings ssh refuses.
+      - working-directory: ${{ runner.temp }}
+        run: |
+          umask 077
+          echo "$KEY" | tr --delete '\r' > key
+          echo "$HOST $HOST_KEY" > known_hosts
+          ssh -i key -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            -o ConnectTimeout=15 -o ConnectionAttempts=20 -o ServerAliveInterval=30 \
+            "deploy@$HOST" "$GITHUB_SHA $BOOKINGS $NOTIFICATIONS $PAYMENTS"
+        env:
+          KEY: ${{ secrets.STAGING_SSH_KEY }}
+          HOST_KEY: ${{ vars.STAGING_HOST_KEY }}
+          BOOKINGS: ${{ needs.publish.outputs.bookings }}
+          NOTIFICATIONS: ${{ needs.publish.outputs.notifications }}
+          PAYMENTS: ${{ needs.publish.outputs.payments }}
+      # As a client would. The first time, the server's certificate can take minutes.
+      - run: >
+          curl --fail --no-progress-meter --retry 30 --retry-delay 10 --retry-all-errors
+          "https://$HOST/health"

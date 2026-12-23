@@ -49,6 +49,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit, pip-audit |
 | Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
 | Local environment | Docker Compose, Make |
+| Staging | One Ubuntu server running Docker Compose behind Caddy, which gets its certificate from Let's Encrypt |
 | CI and delivery | GitHub Actions, images published to the GitHub Container Registry, Grype to scan them, and Dependabot for updates |
 
 ## Getting started
@@ -87,11 +88,11 @@ Run `uv sync` from the repository root. In a service's folder it would install o
 
 ### Configuration
 
-Each process reads only the variables it needs: the booking service's worker never holds the key that signs access tokens, and only the notifications service talks to the mail server.
+Each process reads only the variables it needs: the booking service's worker never holds the key that signs access tokens, and only the notifications service talks to the mail server. What the table says Compose sets is in `compose.yaml`, for local development; staging's values are in `compose.staging.yaml`.
 
 | Variable | Used by | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | All | SQLAlchemy URL with the asyncpg driver, e.g. `postgresql+asyncpg://user:password@host:5432/holdfast`. Each service has a database of its own. Compose connects every process as the database's superuser; a deployed service connects as the two roles in `deploy/postgres`, its owner for the migrations and its app role for the API and the workers (ADR-0022). |
+| `DATABASE_URL` | All | SQLAlchemy URL with the asyncpg driver, e.g. `postgresql+asyncpg://user:password@host:5432/holdfast`. Each service has a database of its own. Compose connects every process as the database's superuser; on staging, each service connects as the two roles in `deploy/postgres`, its owner for the migrations and its app role for the API and the workers (ADR-0022). |
 | `JWT_SECRET` | Bookings API | Key that signs access tokens: at least 32 random characters, different in every environment. Compose sets a value for local development only. |
 | `PUBLIC_URL` | Bookings API | Where clients reach the API, e.g. `https://api.example.com`: the links in verification emails point there. A link's address never comes from a request's `Host` header, which a client could point at a server of its own. Compose sets `http://127.0.0.1:8000`. |
 | `RABBITMQ_URL` | Every worker | Broker the services' workers exchange their messages through, logged in to as the service's own user, e.g. `amqp://bookings:password@host:5672/`: the other services accept its messages only from that user. Compose gives each worker its own |
@@ -102,7 +103,7 @@ Each process reads only the variables it needs: the booking service's worker nev
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The API and every worker | Where the process sends its traces, over OTLP and HTTP, e.g. `http://jaeger:4318`. It alone turns tracing on: without it, the process records no spans, and its log lines name a trace only when their work arrived carrying one, as a message or job from a process that traces does. Compose points it at Jaeger. OpenTelemetry's variables for the sampler, such as `OTEL_TRACES_SAMPLER`, the batching and the exporter's headers and timeout apply too. |
 | `OTEL_SERVICE_NAME` | The API and every worker | The name the process's spans and log lines carry, such as `bookings-api`; Compose names each process |
 | `REDIS_URL` | Bookings API | Where the API counts requests against its rate limits, e.g. `redis://host:6379/0`; Compose points it at its Redis. A request Redis cannot count within half a second, because it is away, slow or busy, is refused with `503` if it registers, logs in, changes a password, asks for a verification email or adds a member, and let through unlimited otherwise: booking, refreshing, and creating organisations, locations and resources. |
-| `FORWARDED_ALLOW_IPS` | Bookings API | The addresses, or networks in CIDR notation, whose `X-Forwarded-For` uvicorn trusts for a request's client address, which the limits per client count; only `127.0.0.1` and `::1` by default. Behind a proxy, set it to the address the API sees the proxy connect from, such as the Compose network's gateway for a proxy on the host, or the network's subnet for a proxy in a container. Never `*`: every client could then name its own address. |
+| `FORWARDED_ALLOW_IPS` | Bookings API | The addresses, or networks in CIDR notation, whose `X-Forwarded-For` uvicorn trusts for a request's client address, which the limits per client count; only `127.0.0.1` and `::1` by default. Behind a proxy, set it to the address the API sees the proxy connect from, such as the Compose network's gateway for a proxy on the host, or, as on staging, the fixed address of a proxy in a container. Never `*`: every client could then name its own address. |
 
 ## API
 
@@ -206,7 +207,7 @@ Held and confirmed bookings keep their slot; cancelled and expired bookings free
 
 ### Errors
 
-Every error is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document, sent as `application/problem+json`:
+Every error the API answers is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document, sent as `application/problem+json`:
 
 ```json
 {
@@ -246,7 +247,7 @@ Errors that the HTTP status explains fully, such as `401 Unauthorized`, `403 For
 
 ### Security headers
 
-Every response carries headers that make a browser treat it as data:
+Every response of the API carries headers that make a browser treat it as data:
 
 | Header | Value | Why |
 | --- | --- | --- |
@@ -367,7 +368,7 @@ Security events have lines of their own, so that alerting can watch for them. Th
 
 ## Security
 
-Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, and what is still planned for the staging deploy, whose VM, TLS proxy and secrets do not exist yet.
+Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, what staging adds (Staging, under Delivery), and what is still planned for it.
 
 ### A01:2025 Broken Access Control
 
@@ -378,22 +379,24 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - Owners and admins add an existing account by its email address without asking it: they manage their own organisations' members. Adding is rate-limited, and the member can leave.
   - Changing or removing a member locks the organisation's row before checking the caller's membership, and paying for or cancelling a booking locks its row before checking that the caller may see it. Each lock lasts one short transaction ending in a `404`. So an outsider who knows an organisation's id can make its membership changes, its new locations and changes to the organisation itself wait a moment, and can tell from the timing that the organisation exists.
   - `Location` headers are absolute URLs built from the request's own host and scheme. They go back only to the client that sent the request, and no response is ever cached.
-- **Planned for staging.** No process connects to a database as its superuser: each service's migrations connect as the role that owns its database, and its API and workers as one that can only read and write rows. `deploy/postgres/roles.sql` makes the two, and every service's tests already run as them (ADR-0022). Redis gets a password. Each service already logs in to RabbitMQ as a user of its own (A08).
+- **On staging.** No process connects to a database as its superuser: each service's migrations connect as the role that owns its database, and its API and workers as one that can only read and write rows. `deploy/postgres/roles.sql` makes the two, and every service's tests run as them too (ADR-0022). Redis asks for a password, and no service can reach another's database (A02).
 
 ### A02:2025 Security Misconfiguration
 
-- **Controls.** Locally, every published port listens on `127.0.0.1` only, and nothing publishes the notifications and payments databases, Redis or RabbitMQ's AMQP port. Each process gets only the settings it uses, no secret has a default, and a refused setting is never printed. The image is built in stages, holds one service without development tools, and runs as an unprivileged user. Debug is off: an unexpected error answers a generic `500`, and its traceback goes only to the log. Every response carries the security headers, and no `Server` header; `X-Forwarded-For` is trusted only from the proxies `FORWARDED_ALLOW_IPS` names; and Ruff's security rules run on every build.
+- **Controls.** Locally, every published port listens on `127.0.0.1` only, and nothing publishes the notifications and payments databases, Redis or RabbitMQ's AMQP port. Each process gets only the settings it uses, no secret has a default, and a refused setting is never printed. The image is built in stages, holds one service without development tools, and runs as an unprivileged user. Debug is off: an unexpected error answers a generic `500`, and its traceback goes only to the log. Every response of the API carries the security headers, and no `Server` header; `X-Forwarded-For` is trusted only from the proxies `FORWARDED_ALLOW_IPS` names; and Ruff's security rules run on every build.
 - **Fixed.** A request body may be at most 16 KiB. A larger one is refused with `413` before anything reads it if its length is announced, and as soon as it passes the limit if it is streamed; before, one request could make the API buffer gigabytes.
 - **Accepted.**
   - `/docs` and the OpenAPI schema are public in every environment, as a demonstration. The repository is public, so the schema reveals nothing new; for the page's script, see A08.
-  - A body of up to 16 KiB is read and parsed before a rate limit can refuse its request. A streamed body sent to a route that takes none is never read, and so never limited, nor buffered.
-  - Nothing caps concurrent connections yet: the API sets no limit of its own, and the staging proxy that is to cap them does not exist yet.
-- **Planned for staging.**
-  - The VM's firewall lets through only the TLS proxy and SSH, the proxy caps connections, body sizes and timeouts, and RabbitMQ's, Mailpit's and Jaeger's interfaces are reached through SSH tunnels.
-  - Every secret is random per environment and comes from an env file on the VM, never from `compose.yaml`; RabbitMQ's users get theirs from a definitions file written on the VM from the committed one, with only the local passwords replaced, so that staging loads the very topology, rights and limits the tests check: a user missing its topic permission may publish every type.
-  - Each service gets a Compose network of its own.
-  - The containers run read-only, without Linux capabilities, with memory, CPU and process limits, a restart policy and rotated logs.
-  - Real email leaves over STARTTLS with authentication, or stays in Mailpit.
+  - A body of up to 16 KiB is read and parsed before a rate limit can refuse its request. The API never reads a streamed body sent to a route that takes none, and so neither limits nor buffers it.
+  - The API sets no limit of its own on concurrent connections: on staging, the firewall and the proxy do. Nothing there limits the connections of all clients together, since whoever used such a limit up would shut everyone else out, and opening packets from made-up addresses would be enough. So several addresses together can still keep staging busy: four can hold all the places the proxy has at the API, by sending and reading as slowly as it allows. The firewall counts the connections it believes open, so a client that forges resets of its own can hold more than 32.
+  - On staging, every service can reach the web interfaces of RabbitMQ, where its own user may not log in, and of Jaeger, which asks for no login and shows the traces of every service. The notifications service can reach Mailpit's, which holds the emails it sent.
+  - What staging's proxy answers itself, such as a redirect to HTTPS, a `413` for a body over 32 KiB, or a `502`, `503` or `504` while the API is away or busy, has no body, none of the API's headers and no access line.
+- **On staging.**
+  - The firewall lets the internet open connections only to SSH and to the TLS proxy, and to the proxy at most 32 at a time from one address. Each connection carries one request at a time, so the cap holds for requests too. The proxy gives the API at most 100 requests at once, while the others wait, for up to 30 seconds; refuses a body over 32 KiB; and drops a client that sends or reads too slowly.
+  - The proxy is the only container that publishes a port, and the only one that can reach the internet or look up a name there. Each service has a Compose network of its own, with its database and whatever else it uses, so none reaches another's database. RabbitMQ's, Mailpit's and Jaeger's interfaces are published nowhere, and reached through SSH tunnels.
+  - Every secret is random. The first deploy makes them on the server, where they stay, in an env file that only the deploy user and root can read. RabbitMQ's users get theirs from a definitions file written there from the committed one, with only the local passwords replaced, so that staging loads the very topology, rights and limits the tests check: a user missing its topic permission may publish every type.
+  - `compose.staging.yaml` replaces the environment of every database and every Holdfast process whole. A secret forgotten there is missing, so whatever needs it does not start, in CI's rehearsal of the deploy first (Delivery), rather than running with the value anyone can read in `compose.yaml`.
+  - Every container runs as an unprivileged user, read-only and without Linux capabilities, with limits on its memory, CPU and processes, and with rotated logs. All but the migrations start again by themselves when they die.
 
 ### A03:2025 Software Supply Chain Failures
 
@@ -401,7 +404,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Fixed.**
   - `pip-audit` checks every third-party package in the lock, for every platform and development tools included, against the vulnerabilities PyPI lists, on every build, and every Monday in a workflow of its own (`make audit`). GitHub disables that weekly workflow once a public repository has gone 60 days without activity, until someone enables it again; CI itself has no schedule, so that it stays on. Its first run found known vulnerabilities in two packages, both now upgraded: dnspython, which email-validator brings into the booking and notifications services, though its flaw needed a DNS zone file, which Holdfast never parses; and filelock, which only development tools use.
   - CI builds each image once for a commit on `main` that passed, and publishes it with its SBOM, its provenance and a signed statement of the workflow and commit that built it. Grype scans every image, on pull requests too, and the ones published last again every Monday, and fails on any vulnerability of high or critical severity that has a fix (Delivery).
-  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, are pinned by digest, and the test suites start the same ones, all but Jaeger, so CI tests an update to any other before it is merged.
+  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, are pinned by digest, and CI starts the same ones before an update to them is merged: the test suites all but Jaeger and Caddy, and the rehearsal of the staging deploy all of them (Delivery).
   - Dependabot proposes updates every week to the locked packages, the images the Dockerfile starts from and Compose runs, the actions and the hook repository, once a release is three days old, but for uv's image, whose registry gives no release date. It leaves Postgres on its major version, since a new one cannot read the old one's data. It keeps the image on Python 3.14, the version CI tests: moving to a newer Python is a change of its own.
   - The actions and the hook repository are pinned by commit, and the base image and uv's image by digest, rather than by tags that can move; and builds no longer fetch the Dockerfile frontend, `docker/dockerfile:1`, from a tag.
   - CI installs uv 0.13.12, which setup-uv checks against the checksum it carries, and Python 3.14.10, and its checkout leaves no token behind for the steps after it.
@@ -410,26 +413,25 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - The images Compose runs beside Holdfast's own are not scanned. Testcontainers starts one more image for the test suites, Ryuk, which removes their containers, by its version's tag.
   - A scan needs Grype's database of vulnerabilities as it is that day, and the scan's action fetches Grype itself, whose checksum it checks but not its signature.
   - Dependabot moves neither CI's uv and Python, nor the images that build the published ones and list their packages, nor the members' `uv_build` bounds, nor the image's uv past its patch releases. uv builds the members with the backend it bundles only while those bounds admit it, so a new minor uv moves them all by hand, together.
-- **Planned for staging.** Staging runs the published images, by digest, once their scan has passed.
+  - Staging's Docker Engine and Compose come from the part of Ubuntu's archive that its community maintains, so a security fix can come late. containerd and runc, which confine the containers, come from the part Ubuntu maintains itself.
+- **On staging.** Staging runs the published images, by digest, once their scan has passed. Its server's setup installs packages from Ubuntu's own archive only; the server then installs their security updates by itself every day, and restarts when one needs it.
 
 ### A04:2025 Cryptographic Failures
 
-- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast. Dead jobs, whose payloads and errors can hold personal data, are deleted after 30 days. pip-audit checks argon2-cffi and PyJWT, like every third-party package in the lock, on every build, and Grype the base image's OpenSSL (A03).
+- **Controls.** Passwords are hashed with Argon2id at RFC 9106's low-memory parameters, off the event loop, and rehashed at login when the parameters grow. Access tokens are HS256 only, with `sub`, `iat` and `exp` required and no leeway, and last 15 minutes. Refresh tokens and the tokens in verification links carry 256 random bits; the tables that check them keep only their SHA-256 hashes, matched in SQL. `JWT_SECRET` must be at least 32 characters, never prints, and only the API holds it; rate-limit keys reach Redis only as HMACs. Every response of the API carries HSTS and `Cache-Control: no-store`, and card data never reaches Holdfast. Dead jobs, whose payloads and errors can hold personal data, are deleted after 30 days. pip-audit checks argon2-cffi and PyJWT, like every third-party package in the lock, on every build, and Grype the base image's OpenSSL (A03).
 - **Accepted.**
   - Access tokens carry no audience, issuer or type. One service issues and checks them with one key, and every other token Holdfast makes is a random string rather than a JWT, so nothing else can pass for one.
-  - Locally, email and the connections between the containers are unencrypted, on one host's Docker network.
-  - A verification link's token travels in clear in the message that carries the email, through the outbox, RabbitMQ and the notifications service's job table, where a dead job keeps it for 30 days; and the access line and the trace of the request that opens the link record it (ADR-0021).
-- **Planned for staging.**
-  - The TLS proxy terminates TLS 1.2 or later, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
-  - `JWT_SECRET`, like every other secret, is random and kept on the VM.
-  - The VM's disks are encrypted.
+  - Email and the connections between the containers are unencrypted: locally and on staging, they never leave one host's Docker networks.
+  - Nothing here encrypts the staging server's disk, which some providers do and others do not. Staging holds test data only.
+  - A verification link's token travels in clear in the message that carries the email, through the outbox, RabbitMQ and the notifications service's job table, where a dead job keeps it for 30 days; and the access line and the trace of the request that opens the link record it, as does staging's proxy if the API leaves that request unanswered (ADR-0021).
+- **On staging.** The proxy serves TLS 1.2 or later, with a certificate from Let's Encrypt that it renews by itself, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
 
 ### A05:2025 Injection
 
 - **Controls.** Every query is built with SQLAlchemy and takes user input only as bound parameters; the only raw SQL is constants. Ruff's security rules flag SQL built from strings, shells and the like on every build. Emails are plain text, and none of their headers can carry a line break. Every line the API and the workers log is a JSON object, so no input can forge one; the migrations' few warnings are plain text, with no request input in them. No user input chooses a message type, a routing key or a job kind, messages are parsed only by pydantic with bounded nesting, and every string in a request has a bound.
 - **Fixed.** Names and addresses are one line of text, without control characters, so that none can pass for a line of Holdfast's own in an email or a log. NUL characters and lone surrogates, which ended in a `500`, are refused with `422`.
 - **Accepted.** A name or an address can still hold a web address, which a mail client may show as a link: it comes from the organisation's own owners and admins.
-- **Planned for staging.** The API and the workers connect as a role that can only read and write rows (ADR-0022), so that an injection, were one ever introduced, could neither change the schema, nor lift a constraint, nor reach the server's files or programs. It could still read, change and delete every row, and lock the service out, since Postgres lets every role change its own password and settings.
+- **On staging.** The API and the workers connect as a role that can only read and write rows (ADR-0022), so that an injection, were one ever introduced, could neither change the schema, nor lift a constraint, nor reach the server's files or programs. It could still read, change and delete every row, and lock the service out, since Postgres lets every role change its own password and settings.
 
 ### A06:2025 Insecure Design
 
@@ -470,12 +472,14 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Fixed.** Each service connects to RabbitMQ as a user of its own, the relay names that user as each message's sender, which RabbitMQ checks against its login, and a service accepts each type of message only from the service it names (Background work). A stolen worker credential can no longer forge another service's messages, such as a payment's outcome, and requeuing every dead job lets no forgery in. Nor can it divert, re-send or read what is sent to another service: the broker declares the exchange, the queues and their bindings, a service's user may only read from its own queue and publish its own service's types, and a delivery RabbitMQ dead-lettered is refused. What it publishes reaches only the services its own sends to, and the caps on its connections, channels, consumers, AMQP 1.0 sessions and links, and on the size of a message, finished or not, keep what it can make the broker hold without publishing to tens of MB.
 - **Accepted.**
   - `/docs` loads Swagger UI from jsdelivr at its latest 5.x release, without subresource integrity. Its content security policy admits nothing else, but a release or a CDN gone bad would run on the API's origin and could read a token pasted into the page.
-  - A stolen worker credential can still do all its own service may with RabbitMQ. It can send any message its service sends, such as a refund of any paid booking with the booking service's. It can read, hold or drop all that is sent to its service, such as every verification link to the notifications service, which stalls that service. And it can flood the services its own sends to, which keep each message they refuse as a dead job, until RabbitMQ's disk or memory alarm holds up every relay. Without publishing, it can still make the broker hold tens of MB, by sending a message of up to 8 KiB a byte at a time and never finishing it on each of its channels and AMQP 1.0 sessions: RabbitMQ keeps every frame until the message is whole, at around 80 bytes a frame. Only a process inside Compose's network reaches RabbitMQ's AMQP port.
-- **Planned for staging.** The deploy runs the images by the digests CI published, and only the deploy job holds the key that reaches the VM.
+  - A stolen worker credential can still do all its own service may with RabbitMQ. It can send any message its service sends, such as a refund of any paid booking with the booking service's. It can read, hold or drop all that is sent to its service, such as every verification link to the notifications service, which stalls that service. And it can flood the services its own sends to, which keep each message they refuse as a dead job, until RabbitMQ's disk or memory alarm holds up every relay. Without publishing, it can still make the broker hold tens of MB, by sending a message of up to 8 KiB a byte at a time and never finishing it on each of its channels and AMQP 1.0 sessions: RabbitMQ keeps every frame until the message is whole, at around 80 bytes a frame. Only a process on Compose's networks, or on the machine that runs them, reaches RabbitMQ's AMQP port.
+  - The staging server does not check the images' signed statements itself: the deploy names the digests that its own run of CI just published.
+  - Whoever stole the deploy key could move staging to any commit of `main`, with any image ever published for Holdfast, an old one with a known flaw included. Whoever could merge to `main` could do anything on the server.
+- **On staging.** The deploy names the images by the digests CI published. Only the deploy job, on `main`, gets the key that reaches the server, and all the key can do there is deploy a commit of `main` with images of Holdfast's three packages (ADR-0024). The cookie that would let a service control RabbitMQ through its Erlang port is random too, where RabbitMQ would have made one up from the clock.
 
 ### A09:2025 Security Logging and Alerting Failures
 
-- **Controls.** The API and every worker write each record as one line of JSON that names its trace (Logs), uvicorn's access line records every request that gets an answer, and a booking's requests lead to every line they set off. Durable records outlive the logs: the payments ledger, the provider's books, and dead jobs, for 30 days, with their last error.
+- **Controls.** The API and every worker write each record as one line of JSON that names its trace (Logs), uvicorn's access line records every request the API answers, and a booking's requests lead to every line they set off. Durable records outlive the logs: the payments ledger, the provider's books, and dead jobs, for 30 days, with their last error.
 - **Fixed.**
   - Failed logins, used refresh tokens sent again, refusals over a rate limit and unreadable messages have lines of their own, and so do registrations, verifications, logins, logouts and password changes (Security events, under Logs).
   - Every line the API writes names the request's client, even when uvicorn writes no access line.
@@ -484,7 +488,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - Apart from the security events, no line or span names the user behind a request. A privileged change, such as a role change, leaves no line of its own, and a `403` leaves only its access line, which names no user, unless it refused a password change; the database shows what is, not who changed it.
   - A payment's outcome has no line of its own, and the ledger keeps no time of a refund; the provider's books do.
   - The traceback of an unexpected database error can quote Postgres's DETAIL line, which may hold a value, such as an email address. An email the mail server refuses keeps its recipient's address in its job's last error, its log line and the trace of its attempt.
-- **Planned for staging.** Logs are shipped off the VM, rotated and kept for a set period. Alerts fire on any ERROR line; the first failure of a money job; Redis failing to count; bursts of `401`, `429` and `503` on `/auth`; used refresh tokens and unreadable messages; `/health` failing; and containers restarting.
+- **Planned for staging.** Logs are shipped off the server and kept for a set period. Alerts fire on any ERROR line; the first failure of a money job; Redis failing to count; bursts of `401`, `429` and `503` on `/auth`; used refresh tokens and unreadable messages; `/health` failing; and containers restarting.
 
 ### A10:2025 Mishandling of Exceptional Conditions
 
@@ -506,7 +510,7 @@ The contract suites check with Pact that the services agree on the messages betw
 
 The failure-injection suite runs the booking service's API and a worker of each service in one process, against one Postgres holding each service's database, with its roles, a real RabbitMQ, with Compose's users, Redis and Mailpit, and breaks them while bookings are paid for, declined and cancelled. The provider loses an answer, answers too slowly, refuses calls, or holds a charge until the hold runs out or the booker cancels. A worker is killed at the moment that hurts most, by cancelling its task, which rolls back what it held as a dying process would; real process kills are proven in the payments and notifications concurrency suites. The link to the broker is cut and restored, and messages arrive twice, or again under a new id long after. Each test then waits until the system has settled, with nothing waiting in an outbox or a queue and no job due soon, and checks that the three services agree on every booking: where it stands, what the payments ledger and the provider's own books hold, and which emails its booker got, with no job failing or dead. Each kind of email arrives once, unless the test killed the notifications worker, which may send one again under its Message-ID, the exception under Guarantees.
 
-The suites start the images that `compose.yaml` names, digests included, so CI tests an update to one, such as a new Postgres, before it is merged. Jaeger is the exception: no test uses it.
+The suites start the images that `compose.yaml` names, digests included, so CI tests an update to one, such as a new Postgres, before it is merged. Jaeger is the exception: only the rehearsal of the staging deploy starts it (Delivery).
 
 Every suite that uses a service's database gets one with the roles in `deploy/postgres`. The migrations run as its owner, and the API and the workers as the role that can only read and write rows, so a statement that needs more fails a test instead of staging (ADR-0022). Only a suite's own work on the database, such as rebuilding its schema, runs as the superuser. The messaging library's suites, which have no service, run as the superuser throughout.
 
@@ -540,6 +544,8 @@ CI (`.github/workflows/ci.yml`) runs for every pull request and every push to `m
 | Audit the locked packages | Yes | Yes |
 | Build each service's image | Yes, and publishes none | Once, after both steps above pass, and publishes it |
 | Scan each service's image | Yes | The published one, by its digest |
+| Rehearse the deploy to staging | Yes, on CI's own machine | No |
+| Deploy to staging | No | The published images, once every scan has passed, if a server is set up |
 
 The images are `ghcr.io/remoshan/holdfast-bookings`, `ghcr.io/remoshan/holdfast-notifications` and `ghcr.io/remoshan/holdfast-payments`. Each holds one service: its migrations, its worker and, for the booking service, the API. An image is tagged with its commit, and the one published last with `main` too, but whatever runs one names its digest, since a tag can move: repeating an older run, for example, moves `main` back to it. Published with each image are its SBOM, the list of every package in it; its provenance, which records how it was built and from which base image; and a statement, signed through Sigstore, that this repository's workflow built it from that commit (ADR-0023). To check an image, and to see what it holds:
 
@@ -556,6 +562,37 @@ ignore:
   - vulnerability: CVE-2026-0000
     reason: Fixed only in Python 3.15, and Holdfast never parses such a file.
 ```
+
+The rehearsal runs the script that the staging server runs, `deploy/staging/start.sh`, on a pull request's images, twice, so that a second version replaces a first. An account then registers through the TLS proxy, and its verification email must arrive. The rehearsal fails if a container crashed, as one does without a setting it needs, or if an old image is still running. It also tests an update to Caddy or Jaeger, which no test suite starts.
+
+### Staging
+
+Staging runs all of Holdfast on one server, from `compose.yaml` and what `compose.staging.yaml` changes in it, behind Caddy, which terminates TLS (ADR-0024). Its name holds its address: sslip.io resolves `203-0-113-7.sslip.io` to `203.0.113.7`. For a deploy, CI logs in over SSH and names a commit of `main` and its images. The server fetches the commit, pulls the images, stops the old API and workers, migrates the databases and starts the new version, while Caddy holds requests for up to 30 seconds. Staging holds test data only: nothing backs it up, and its emails stay in a Mailpit of its own.
+
+To set it up, with any provider whose servers take cloud-init user data:
+
+1. Make the deploy key, in a folder outside the repository and with an empty passphrase: `ssh-keygen -t ed25519 -f holdfast-deploy`.
+2. Create a server with Ubuntu 26.04, an x86 processor, 4 GB of memory and an IPv4 address that will not change. In the provider's form:
+   - The SSH key to log in with is one of your own. Without one, `ssh-keygen -t ed25519` makes it: its public half is `.ssh/id_ed25519.pub`, in your user folder. Do not use the deploy key here: it would then open the whole server.
+   - The user data is `deploy/staging/cloud-init.yaml`, with the line in `holdfast-deploy.pub` in place of `ssh-ed25519 REPLACE-WITH-THE-DEPLOY-KEY`.
+   - If the provider puts a firewall of its own in front, as AWS, Azure and Google Cloud do, open the TCP ports 22, 80 and 443 in it to every address, since CI logs in from a different one each time.
+
+   The server sets itself up in a few minutes. Log in with `ssh ubuntu@<address>`, or as the user your provider names, such as `root`: `cloud-init status --wait` then says `status: done`.
+3. In the repository's settings, create an environment named `staging`, let only the branch `main` deploy to it, and give it the secret `STAGING_SSH_KEY`, the whole contents of `holdfast-deploy`. Then delete that file.
+4. Also in the repository's settings, under Secrets and variables, Actions, Variables, create two variables of the repository, not of the environment: `STAGING_HOST_KEY`, the line in the server's `/etc/ssh/ssh_host_ed25519_key.pub`, and then `STAGING_HOST`, its name, such as `203-0-113-7.sslip.io`. Every push to `main` now deploys, and so does running all jobs of its last CI run again. Without `STAGING_HOST`, CI skips the deploy.
+5. Once CI has first published the images, check that the three packages are public, since the server pulls them without an account. If they are not, make them so, at the bottom of each package's settings, and run the deploy job again.
+
+On the server, `sudo --login --user deploy` and then `cd holdfast` lead to the checkout staging runs from. Plain `docker compose` commands work on staging there, since its `.env` names both Compose files and holds the secrets.
+
+| To | Do this |
+| --- | --- |
+| Read a process's log | `docker compose logs bookings-api`, on the server |
+| Find out why a deploy failed | Read the deploy job's log. If a container failed, `docker compose ps --all`, on the server, names it, and its own log says why. If none did, `docker compose logs caddy` says whether Caddy got its certificate. The API waits for its migration, so one that fails keeps it stopped until a deploy succeeds. |
+| Open the web interfaces | `ssh -L 9025:10.213.1.201:8025 -L 9672:10.213.1.202:15672 -L 9686:10.213.1.203:16686 ubuntu@<name>`, on your machine, as the user your provider gave you. Mailpit is then at <http://localhost:9025>, RabbitMQ at <http://localhost:9672>, for the user `holdfast` with the `RABBITMQ_HOLDFAST_PASSWORD` in `.env`, and Jaeger at <http://localhost:9686>. |
+| Go back to an older version | Run the deploy job of its CI run again, which GitHub allows for 30 days. If a migration came since, undo it first, on the server, while the newer version still runs: `docker compose run --rm bookings-migrate alembic downgrade <revision>`, with the newest revision the older version has, such as `0014`. The other services' migrations run in `notifications-migrate` and `payments-migrate`. |
+| Start again with nothing | `docker compose down --volumes`, on the server, and then the deploy job. This deletes the databases, and the certificate, of which Let's Encrypt gives one name five a week. |
+
+The server is set up once: a change to `cloud-init.yaml` takes a new server, or the same change by hand. All names under sslip.io share one weekly allowance of certificates, and Caddy keeps asking if it is used up. nip.io, which works the same way, has an allowance of its own: to change the name, change `HOST` in `.env` and `STAGING_HOST`, and deploy.
 
 ## Performance
 
@@ -725,9 +762,12 @@ holdfast-booking-platform/
 │       └── pyproject.toml
 ├── pacts/                         # the contracts between the services, which their tests write
 ├── deploy/
+│   ├── caddy/                     # staging's TLS proxy
 │   ├── postgres/                  # the roles a service's migrations, API and workers connect as
-│   └── rabbitmq/                  # the broker's exchange, queues, bindings, users and their rights, and its caps
+│   ├── rabbitmq/                  # the broker's exchange, queues, bindings, users and their rights, and its caps
+│   └── staging/                   # sets up the server, and starts a version on it
 ├── compose.yaml
+├── compose.staging.yaml           # what staging changes in it
 ├── Dockerfile                     # builds the image of any one service
 ├── Makefile
 └── pyproject.toml                 # the workspace, shared development tools and lint rules
@@ -935,7 +975,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0012: Background jobs run from a Postgres table</strong> (Accepted, 2026-11-12; amended 2026-11-16, 2026-11-20, 2026-11-25, 2026-11-26 and 2026-11-27)</summary>
+<summary><strong>ADR-0012: Background jobs run from a Postgres table</strong> (Accepted, 2026-11-12; amended 2026-11-16, 2026-11-20, 2026-11-25, 2026-11-26, 2026-11-27 and 2026-12-23)</summary>
 
 **Context.** Phase 5 needs work done later: releasing holds that are not confirmed in time and emailing reminders. A job must exist exactly when the change that needs it commits, since a hold without its expiry job would keep its slot forever. Killing a worker mid-job must lose nothing and duplicate nothing.
 
@@ -1125,7 +1165,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0023: Each image is built once, on main, and published by digest with proof of its origin</strong> (Accepted, 2026-12-23)</summary>
+<summary><strong>ADR-0023: Each image is built once, on main, and published by digest with proof of its origin</strong> (Accepted, 2026-12-23; amended 2026-12-23)</summary>
 
 **Context.** Phase 7 deploys Holdfast to a virtual machine. What runs there must be what CI passed, with no way to swap it on the way, and what it holds must be known, so that a vulnerability disclosed later can be traced to it. Until now CI built the images only to prove that they build, and threw them away.
 
@@ -1135,9 +1175,29 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 2. *Publish by tag, such as `latest`.* Simple, but a tag can move, so a deploy cannot tell what it got.
 3. *Publish each image once and name it by its digest,* with its SBOM, its provenance and a signed statement of its origin.
 
-**Decision.** Option 3. Once a commit on `main` passes the checks and the audit, CI builds the three images with BuildKit, which attaches their SBOM and provenance, and pushes them to the GitHub Container Registry, which needs no secret but the workflow's own token. GitHub's attestation then signs, through Sigstore, that this workflow built that digest from that commit; the certificate lasts minutes, so there is no signing key to keep. Grype scans the published image in a job of its own that holds no token able to publish or sign, so a compromised scanner could not pass an image of its own off as Holdfast's, and fails on any vulnerability of high or critical severity that has a fix. The images Compose runs beside Holdfast's own are pinned by digest too, and the test suites read the ones they start, all but Jaeger's, from `compose.yaml`, so an update to one is tested before it is merged.
+**Decision.** Option 3. Once a commit on `main` passes the checks and the audit, CI builds the three images with BuildKit, which attaches their SBOM and provenance, and pushes them to the GitHub Container Registry, which needs no secret but the workflow's own token. GitHub's attestation then signs, through Sigstore, that this workflow built that digest from that commit; the certificate lasts minutes, so there is no signing key to keep. Grype scans the published image in a job of its own that holds no token able to publish or sign, so a compromised scanner could not pass an image of its own off as Holdfast's, and fails on any vulnerability of high or critical severity that has a fix. The images Compose runs beside Holdfast's own are pinned by digest too, and the test suites read the ones they start from `compose.yaml`, so an update to one is tested before it is merged.
 
-**Consequences.** Anyone can check where an image came from and what it holds. The signature proves its origin, not that it is harmless. The tests run the code, not the image: both come from the same commit and lock, but no test starts the image itself, and CI's Python can be another patch release than the image's. An image is published before it is scanned, so whatever deploys one must wait for its scan. Building a commit again gives another digest, since the provenance records when it was built. The statement needs a public repository on GitHub's free plan, and the images hold nothing the repository does not show. BuildKit's image and the SBOM generator's are pinned by digest in the workflow, where Dependabot does not look, so they move by hand.
+**Consequences.** Anyone can check where an image came from and what it holds. The signature proves its origin, not that it is harmless. The tests run the code, not the image: both come from the same commit and lock, but CI's Python can be another patch release than the image's. *Amended 2026-12-23:* only the rehearsal of the staging deploy starts images, and those are the pull request's, built from the same sources as the ones published after its merge (ADR-0024). An image is published before it is scanned, so whatever deploys one must wait for its scan. Building a commit again gives another digest, since the provenance records when it was built. The statement needs a public repository on GitHub's free plan, and the images hold nothing the repository does not show. BuildKit's image and the SBOM generator's are pinned by digest in the workflow, where Dependabot does not look, so they move by hand.
+
+</details>
+
+<details>
+<summary><strong>ADR-0024: CI names a commit of main and its images, and the staging server fetches and starts them itself</strong> (Accepted, 2026-12-23)</summary>
+
+**Context.** Phase 7 puts Holdfast on a server of its own, which runs the images CI published (ADR-0023) with the configuration in this repository. The repository and its CI logs are public. One person runs the server, so it must look after itself, and the key that deploys to it lies in GitHub, where a mistake in a workflow could give it away.
+
+**Options considered.**
+
+1. *A managed platform, or Kubernetes.* It would take over TLS, restarts and updates, but staging would then run something other than the Compose file that development and the tests share.
+2. *CI copies the files over and runs Compose through SSH.* The usual way, and simple. But whoever may start containers can do all that root can, so its key would open the whole server.
+3. *The server watches the registry and updates itself.* No key at all, but it would also start an image whose scan failed, or one that needs a newer configuration than it has, and CI would never hear how a deploy went.
+4. *CI names a commit and three digests, and the server does the rest.*
+
+**Decision.** Option 4, on one virtual machine. The deploy key can run one script, which the server's setup put there. It takes a commit and three digests and nothing else, fetches `main` from GitHub, refuses a commit that is not on it, and starts that commit's configuration with images of Holdfast's own packages. The server makes its own secrets, so CI never holds any but the key.
+
+Compose replaces the containers whose settings changed. It notices neither a changed file that a container mounts, nor that a container it keeps has lost its name on a network it made anew, so every container carries a hash of the configuration, and a change to that replaces them all. The old version stops before the migrations run, so its code never meets a newer schema, and Caddy holds requests meanwhile. Caddy also gets and renews the certificate by itself. It offers clients HTTP/1.1 only, one request at a time on a connection, since it cannot cap connections itself: the firewall's cap on one address then holds for requests too. The firewall is an nftables table of its own that sees each packet before Docker redirects it, since a firewall such as ufw never sees the ports that containers publish.
+
+**Consequences.** A stolen deploy key can move staging to another commit of `main` and other images of Holdfast's, and do nothing else. A deploy takes the API away for as long as it takes to stop the old version, migrate and start the new one; a request that waits for more than 30 seconds gets a `502`. A migration that fails leaves the API stopped, and a version older than the newest migration cannot start until that is undone. The images must be public, and GitHub may turn away the server, which has no account there, so it keeps trying for five minutes. The script and the firewall are not part of what is deployed, so a change to one takes a new server, or the same change by hand. The server trusts `main` whole: what a commit starts there may use Docker, and so can do all that root can. There is one server: while it restarts, for an update or a new kernel, staging is away for about a minute.
 
 </details>
 

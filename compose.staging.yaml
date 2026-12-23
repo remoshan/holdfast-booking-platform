@@ -1,0 +1,266 @@
+# What staging changes in compose.yaml: it runs the images it is given instead of building them,
+# behind a TLS proxy, gives each service a network of its own and every secret a random value, and
+# lets no container write, use or hold more than it needs. deploy/staging/start.sh starts it, and
+# keeps the values it takes in .env.
+#
+# `environment: !override` replaces a service's development settings instead of adding to them, so
+# that one forgotten here is missing, never left at a value anyone can read in compose.yaml.
+
+# A project of its own, so that starting staging on a development machine leaves the development
+# stack, and its databases, alone. Delete .env afterwards: with it there, plain `docker compose`
+# commands, and so `make up`, mean staging.
+name: holdfast-staging
+
+# No container can write to its image, holds a Linux capability or can gain one. Each but the
+# migrations comes back when it dies or the machine restarts, and each keeps at most 100 MB of
+# logs, the driver's default.
+#
+# The label changes with this file and with the ones Caddy and RabbitMQ read as they start, so that
+# Compose then replaces every container. By itself, it would not notice that a mounted file
+# changed, and would leave a container it keeps without its name on a network it makes anew.
+x-contained: &contained
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1
+  pids_limit: 256
+  restart: unless-stopped
+  logging:
+    driver: local
+  labels:
+    holdfast.configuration: ${CONFIGURATION:?}
+
+services:
+  # Terminates TLS, with a certificate it gets for HOST and renews by itself. The one container the
+  # internet reaches, and the only one that reaches the internet. Only over IPv4: Docker would pass
+  # every IPv6 client on as one address, and they would share each other's rate limits.
+  caddy:
+    <<: *contained
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    user: "1000:1000"
+    environment:
+      HOST: ${HOST:?}
+    ports:
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks:
+      internet:
+      proxy:
+        ipv4_address: &caddy-address 10.213.0.200
+    mem_limit: 256m
+
+  # The migrations connect to each database as the role that owns it, and the API and the workers
+  # as the one that may only read and write its rows (deploy/postgres/roles.sql).
+  bookings-database:
+    <<: *contained
+    user: "70:70"
+    environment: !override
+      POSTGRES_USER: holdfast
+      POSTGRES_PASSWORD: ${BOOKINGS_SUPERUSER_PASSWORD:?}
+      POSTGRES_DB: holdfast
+      OWNER_PASSWORD: ${BOOKINGS_OWNER_PASSWORD:?}
+      APP_PASSWORD: ${BOOKINGS_APP_PASSWORD:?}
+    ports: !reset []
+    volumes:
+      - ./deploy/postgres/roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
+    tmpfs: [/tmp, /var/run/postgresql]
+    networks: [bookings]
+    mem_limit: 512m
+
+  notifications-database:
+    <<: *contained
+    user: "70:70"
+    environment: !override
+      POSTGRES_USER: notifications
+      POSTGRES_PASSWORD: ${NOTIFICATIONS_SUPERUSER_PASSWORD:?}
+      POSTGRES_DB: notifications
+      OWNER_PASSWORD: ${NOTIFICATIONS_OWNER_PASSWORD:?}
+      APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD:?}
+    volumes:
+      - ./deploy/postgres/roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
+    tmpfs: [/tmp, /var/run/postgresql]
+    networks: [notifications]
+    mem_limit: 256m
+
+  payments-database:
+    <<: *contained
+    user: "70:70"
+    environment: !override
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: ${PAYMENTS_SUPERUSER_PASSWORD:?}
+      POSTGRES_DB: payments
+      OWNER_PASSWORD: ${PAYMENTS_OWNER_PASSWORD:?}
+      APP_PASSWORD: ${PAYMENTS_APP_PASSWORD:?}
+    volumes:
+      - ./deploy/postgres/roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
+    tmpfs: [/tmp, /var/run/postgresql]
+    networks: [payments]
+    mem_limit: 256m
+
+  # Nothing publishes its web interface, nor RabbitMQ's and Jaeger's. The server itself can reach a
+  # container at its own address, which is why these three have a fixed one, and so can an SSH
+  # tunnel through the server.
+  mailpit:
+    <<: *contained
+    user: "1000:1000"
+    ports: !reset []
+    tmpfs: [/tmp]
+    networks:
+      notifications:
+        ipv4_address: 10.213.1.201
+    mem_limit: 128m
+
+  # Loads the committed definitions with only the passwords replaced, so that its topology, rights
+  # and limits are the ones the tests check.
+  rabbitmq:
+    <<: *contained
+    user: "100:101"
+    environment:
+      # Whoever holds this controls the broker, through a port every service can reach. RabbitMQ
+      # would make one up from the clock.
+      RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?}
+    ports: !reset []
+    volumes:
+      - ./deploy/rabbitmq/definitions.staging.json:/etc/rabbitmq/definitions.json:ro
+    tmpfs: [/tmp]
+    networks:
+      bookings:
+      notifications:
+        ipv4_address: 10.213.1.202
+      payments:
+    mem_limit: 512m
+
+  # Refuses to count once full, which the API takes for Redis being away. Without a maximum of its
+  # own, the kernel would kill it instead, and every count would start again.
+  redis:
+    <<: *contained
+    user: "999:1000"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--requirepass", "${REDIS_PASSWORD:?}"]
+    tmpfs: [/data]
+    networks: [bookings]
+    mem_limit: 128m
+
+  jaeger:
+    <<: *contained
+    # A tenth of what it keeps by default, which would not fit in its memory.
+    command: ["--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=10000"]
+    ports: !reset []
+    tmpfs: [/tmp]
+    networks:
+      bookings:
+      notifications:
+        ipv4_address: 10.213.1.203
+      payments:
+    mem_limit: 512m
+
+  bookings-migrate:
+    <<: *contained
+    image: ${BOOKINGS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://holdfast_owner:${BOOKINGS_OWNER_PASSWORD:?}@bookings-database:5432/holdfast
+    networks: [bookings]
+    restart: "no"
+    mem_limit: 256m
+
+  bookings-api:
+    <<: *contained
+    image: ${BOOKINGS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://holdfast_app:${BOOKINGS_APP_PASSWORD:?}@bookings-database:5432/holdfast
+      JWT_SECRET: ${JWT_SECRET:?}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+      PUBLIC_URL: https://${HOST:?}
+      # The one address whose X-Forwarded-For names a request's client.
+      FORWARDED_ALLOW_IPS: *caddy-address
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: bookings-api
+    ports: !reset []
+    networks: [proxy, bookings]
+    mem_limit: 768m
+
+  bookings-worker:
+    <<: *contained
+    image: ${BOOKINGS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://holdfast_app:${BOOKINGS_APP_PASSWORD:?}@bookings-database:5432/holdfast
+      RABBITMQ_URL: amqp://bookings:${RABBITMQ_BOOKINGS_PASSWORD:?}@rabbitmq:5672/
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: bookings-worker
+    networks: [bookings]
+    mem_limit: 256m
+
+  notifications-migrate:
+    <<: *contained
+    image: ${NOTIFICATIONS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://notifications_owner:${NOTIFICATIONS_OWNER_PASSWORD:?}@notifications-database:5432/notifications
+    networks: [notifications]
+    restart: "no"
+    mem_limit: 256m
+
+  notifications-worker:
+    <<: *contained
+    image: ${NOTIFICATIONS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://notifications_app:${NOTIFICATIONS_APP_PASSWORD:?}@notifications-database:5432/notifications
+      RABBITMQ_URL: amqp://notifications:${RABBITMQ_NOTIFICATIONS_PASSWORD:?}@rabbitmq:5672/
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      MAIL_FROM: "Holdfast <bookings@example.com>"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: notifications-worker
+    networks: [notifications]
+    mem_limit: 256m
+
+  payments-migrate:
+    <<: *contained
+    image: ${PAYMENTS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://payments_owner:${PAYMENTS_OWNER_PASSWORD:?}@payments-database:5432/payments
+    networks: [payments]
+    restart: "no"
+    mem_limit: 256m
+
+  payments-worker:
+    <<: *contained
+    image: ${PAYMENTS_IMAGE:?}
+    build: !reset null
+    environment: !override
+      DATABASE_URL: postgresql+asyncpg://payments_app:${PAYMENTS_APP_PASSWORD:?}@payments-database:5432/payments
+      RABBITMQ_URL: amqp://payments:${RABBITMQ_PAYMENTS_PASSWORD:?}@rabbitmq:5672/
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: payments-worker
+    networks: [payments]
+    mem_limit: 256m
+
+# A container on internal networks alone can neither reach the internet nor be reached from it.
+networks:
+  internet:
+  # Caddy and the API.
+  proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.213.0.0/24
+  # One for each service. RabbitMQ and Jaeger, which every service talks to, are on all three.
+  bookings:
+    internal: true
+  notifications:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.213.1.0/24
+  payments:
+    internal: true
+
+volumes:
+  caddy-data:

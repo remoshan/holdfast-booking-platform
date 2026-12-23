@@ -5,6 +5,9 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
+        # Checks the syntax without loading the file: Compose's own tags, such as !override in
+        # compose.staging.yaml, mean nothing to the hook.
+        args: [--unsafe]
       - id: end-of-file-fixer
         # The Pact contracts are written by the consumers' tests, exactly as CI checks them.
         exclude: ^pacts/

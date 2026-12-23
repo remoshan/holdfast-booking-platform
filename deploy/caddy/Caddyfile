@@ -1,0 +1,50 @@
+# The TLS proxy in front of the API on staging. Caddy gets a certificate for HOST from Let's Encrypt
+# and renews it; for localhost, it makes one of its own. It serves TLS 1.2 and later, and sets
+# X-Forwarded-For and X-Forwarded-Proto itself, whatever the client sent.
+{
+	# A changed file starts a new container instead (compose.staging.yaml).
+	admin off
+	persist_config off
+	# Written out below, so that the limits here cover port 80 as well.
+	auto_https disable_redirects
+
+	servers {
+		# One request at a time on each connection, so that the firewall's cap on a client's
+		# connections also caps the requests it has in hand.
+		protocols h1
+		# A client that sends or reads slower than this loses its connection. Caddy reads a body only
+		# when the API is there to take it, and that can be after the first of the two waits below,
+		# of 30 seconds each: hence 40 for the body and 80 for the answer.
+		timeouts {
+			read_header 5s
+			read_body 40s
+			write 80s
+			write_idle 10s
+			idle 30s
+		}
+	}
+}
+
+http:// {
+	redir https://{$HOST}{uri} 308
+}
+
+{$HOST} {
+	# The API refuses a body above 16 KiB itself, with an answer that says why.
+	request_body {
+		max_size 32KiB
+	}
+	reverse_proxy bookings-api:8000 {
+		# How long a request waits for the API while a deploy migrates the database and replaces
+		# the API's container, or while the API has this many requests in hand.
+		lb_try_duration 30s
+		unhealthy_request_count 100
+		# No request_buffers: in Caddy 2.11.9, they can send one client's body as another's request.
+		transport http {
+			# uvicorn closes a connection idle for 5 seconds, perhaps as a request leaves for it.
+			keepalive 4s
+			# As long as the wait above: a GET that ran out of a shorter one would be sent again.
+			response_header_timeout 30s
+		}
+	}
+}

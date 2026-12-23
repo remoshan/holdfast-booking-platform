@@ -1,6 +1,7 @@
 .git
 .github
 .venv
+.env
 deploy
 **/scripts
 **/tests

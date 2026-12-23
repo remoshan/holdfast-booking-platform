@@ -52,8 +52,9 @@ services:
       - "127.0.0.1:54320:5432"
     volumes:
       - database-data:/var/lib/postgresql
+    # Over TCP: while the image sets an empty server up, a temporary one answers on the socket.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready --username=holdfast --dbname=holdfast"]
+      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=holdfast --dbname=holdfast"]
       interval: 2s
       timeout: 5s
       retries: 15
@@ -67,7 +68,7 @@ services:
     volumes:
       - notifications-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready --username=notifications --dbname=notifications"]
+      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=notifications --dbname=notifications"]
       interval: 2s
       timeout: 5s
       retries: 15
@@ -81,7 +82,7 @@ services:
     volumes:
       - payments-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready --username=payments --dbname=payments"]
+      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=payments --dbname=payments"]
       interval: 2s
       timeout: 5s
       retries: 15
