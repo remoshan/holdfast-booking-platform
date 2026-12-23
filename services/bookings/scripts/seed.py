@@ -67,7 +67,7 @@ from holdfast.bookings.repositories.records import (
 from holdfast.bookings.services.jobs import JobKind
 from holdfast.messaging.records import JobRecord, JobStatus
 
-LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:54320/holdfast"
+LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:15432/holdfast"
 """The Compose database, where compose.yaml publishes it on this machine."""
 PASSWORD = "holdfast-seed-password"  # noqa: S105 - the documented password of every seeded user
 RANDOM_SEED = 2026

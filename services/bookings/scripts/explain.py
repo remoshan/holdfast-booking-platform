@@ -31,7 +31,7 @@ from holdfast.bookings.repositories import bookings, organisations, refresh_toke
 from holdfast.bookings.repositories.records import BookingRecord, ResourceRecord
 from holdfast.messaging import jobs
 
-LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:54320/holdfast"
+LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:15432/holdfast"
 MEASURED_INDEXES = (
     "ix_bookings_resource_id_id",
     "ix_bookings_active_user_id_end",

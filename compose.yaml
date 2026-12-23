@@ -47,9 +47,10 @@ services:
       POSTGRES_PASSWORD: holdfast
       POSTGRES_DB: holdfast
     # An uncommon port on this machine only: no clash with other Postgres servers on the host,
-    # and the development password never faces the network.
+    # and the development password never faces the network. It is below 32768, since operating
+    # systems hand out and reserve the ports above for themselves.
     ports:
-      - "127.0.0.1:54320:5432"
+      - "127.0.0.1:15432:5432"
     volumes:
       - database-data:/var/lib/postgresql
     # Over TCP: while the image sets an empty server up, a temporary one answers on the socket.
