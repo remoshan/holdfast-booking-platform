@@ -44,7 +44,7 @@ Each phase ends with a deployable system, a merged pull request and its architec
 | Messaging | RabbitMQ 4.4 through aio-pika, behind a transactional outbox and inbox in Postgres |
 | Rate limits | Redis 8, with a fixed-window counter per email address, client and member |
 | Email | Sent by the notifications service over SMTP, from the standard library; Mailpit catches it locally |
-| Observability | OpenTelemetry traces, exported over OTLP to Jaeger, and logs as lines of JSON that name their trace |
+| Observability | OpenTelemetry traces, exported over OTLP to Jaeger, and logs as lines of JSON that name their trace. Grafana Alloy sends staging's logs to Grafana Cloud, which alerts on them |
 | Testing | pytest, HTTPX, Testcontainers (real Postgres, RabbitMQ, Redis and Mailpit, never SQLite), Pact for the messages between services |
 | Quality gates | Ruff, mypy (strict), import-linter, pre-commit, pip-audit |
 | Packaging | uv, as a workspace with one project per service and per shared library, and one for the failure-injection suite |
@@ -352,7 +352,9 @@ docker compose logs --no-log-prefix bookings-api | grep <booking id>   # its req
 docker compose logs --no-log-prefix | grep <trace id>                  # everything one of them set off
 ```
 
-Security events have lines of their own, so that alerting can watch for them. They name users and sign-ins by id, never an email address, a password or a message's body, and those the API writes name the request's client in `client`:
+On staging, the lines also leave the server, without what could quote a secret, for Grafana Cloud, whose alerts watch them (A09, under Security).
+
+Security events have lines of their own, for those alerts and for whoever looks into one. They name users and sign-ins by id, never an email address, a password or a message's body, and those the API writes name the request's client in `client`:
 
 | Level | Line | Written when |
 | --- | --- | --- |
@@ -368,7 +370,7 @@ Security events have lines of their own, so that alerting can watch for them. Th
 
 ## Security
 
-Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed, accepted or planned. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, what staging adds (Staging, under Delivery), and what is still planned for it.
+Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its code, its configuration and the libraries it relies on. Each finding was confirmed before it was fixed or accepted. For each category, this section says what protects Holdfast, what the walk fixed, which risks are accepted and why, and what staging adds (Staging, under Delivery).
 
 ### A01:2025 Broken Access Control
 
@@ -390,13 +392,13 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - A body of up to 16 KiB is read and parsed before a rate limit can refuse its request. The API never reads a streamed body sent to a route that takes none, and so neither limits nor buffers it.
   - The API sets no limit of its own on concurrent connections: on staging, the firewall and the proxy do. Nothing there limits the connections of all clients together, since whoever used such a limit up would shut everyone else out, and opening packets from made-up addresses would be enough. So several addresses together can still keep staging busy: four can hold all the places the proxy has at the API, by sending and reading as slowly as it allows. The firewall counts the connections it believes open, so a client that forges resets of its own can hold more than 32.
   - On staging, every service can reach the web interfaces of RabbitMQ, where its own user may not log in, and of Jaeger, which asks for no login and shows the traces of every service. The notifications service can reach Mailpit's, which holds the emails it sent.
-  - What staging's proxy answers itself, such as a redirect to HTTPS, a `413` for a body over 32 KiB, or a `502`, `503` or `504` while the API is away or busy, has no body, none of the API's headers and no access line.
+  - What staging's proxy answers itself, such as a redirect to HTTPS, a `413` for a body over 32 KiB, a `414` for an address over 4,000 characters, or a `502`, `503` or `504` while the API is away or busy, has at most a line of text for a body, none of the API's headers and no access line.
 - **On staging.**
-  - The firewall lets the internet open connections only to SSH and to the TLS proxy, and to the proxy at most 32 at a time from one address. Each connection carries one request at a time, so the cap holds for requests too. The proxy gives the API at most 100 requests at once, while the others wait, for up to 30 seconds; refuses a body over 32 KiB; and drops a client that sends or reads too slowly.
-  - The proxy is the only container that publishes a port, and the only one that can reach the internet or look up a name there. Each service has a Compose network of its own, with its database and whatever else it uses, so none reaches another's database. RabbitMQ's, Mailpit's and Jaeger's interfaces are published nowhere, and reached through SSH tunnels.
-  - Every secret is random. The first deploy makes them on the server, where they stay, in an env file that only the deploy user and root can read. RabbitMQ's users get theirs from a definitions file written there from the committed one, with only the local passwords replaced, so that staging loads the very topology, rights and limits the tests check: a user missing its topic permission may publish every type.
+  - The firewall lets the internet open connections only to SSH and to the TLS proxy, and to the proxy at most 32 at a time from one address. Each connection carries one request at a time, so the cap holds for requests too. The proxy gives the API at most 100 requests at once, while the others wait, for up to 30 seconds; refuses a body over 32 KiB or an address over 4,000 characters; and drops a client that sends or reads too slowly.
+  - The proxy is the only container that publishes a port. Only it and Alloy, which sends the logs away, can reach the internet or look up a name there. Alloy reads the logs from the server's journal, which it cannot write, and not from Docker's socket, which would give it the whole server (ADR-0025). Each service has a Compose network of its own, with its database and whatever else it uses, so none reaches another's database. RabbitMQ's, Mailpit's and Jaeger's interfaces are published nowhere, and reached through SSH tunnels.
+  - Every secret is random. The first deploy makes all but Grafana Cloud's token (Staging, step 6) on the server, where they stay, in an env file that only the deploy user and root can read. RabbitMQ's users get theirs from a definitions file written there from the committed one, with only the local passwords replaced, so that staging loads the very topology, rights and limits the tests check: a user missing its topic permission may publish every type.
   - `compose.staging.yaml` replaces the environment of every database and every Holdfast process whole. A secret forgotten there is missing, so whatever needs it does not start, in CI's rehearsal of the deploy first (Delivery), rather than running with the value anyone can read in `compose.yaml`.
-  - Every container runs as an unprivileged user, read-only and without Linux capabilities, with limits on its memory, CPU and processes, and with rotated logs. All but the migrations start again by themselves when they die.
+  - Every container runs as an unprivileged user, read-only and without Linux capabilities, with limits on its memory, CPU and processes, and with logs that cannot fill the disk. All but the migrations start again by themselves when they die.
 
 ### A03:2025 Software Supply Chain Failures
 
@@ -404,7 +406,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Fixed.**
   - `pip-audit` checks every third-party package in the lock, for every platform and development tools included, against the vulnerabilities PyPI lists, on every build, and every Monday in a workflow of its own (`make audit`). GitHub disables that weekly workflow once a public repository has gone 60 days without activity, until someone enables it again; CI itself has no schedule, so that it stays on. Its first run found known vulnerabilities in two packages, both now upgraded: dnspython, which email-validator brings into the booking and notifications services, though its flaw needed a DNS zone file, which Holdfast never parses; and filelock, which only development tools use.
   - CI builds each image once for a commit on `main` that passed, and publishes it with its SBOM, its provenance and a signed statement of the workflow and commit that built it. Grype scans every image, on pull requests too, and the ones published last again every Monday, and fails on any vulnerability of high or critical severity that has a fix (Delivery).
-  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, are pinned by digest, and CI starts the same ones before an update to them is merged: the test suites all but Jaeger and Caddy, and the rehearsal of the staging deploy all of them (Delivery).
+  - The images Compose runs beside Holdfast's own, such as Postgres and RabbitMQ, are pinned by digest, and CI starts the same ones before an update to them is merged: the test suites all but Jaeger, Caddy, Alloy and Loki, and the rehearsal of the staging deploy all of them (Delivery).
   - Dependabot proposes updates every week to the locked packages, the images the Dockerfile starts from and Compose runs, the actions and the hook repository, once a release is three days old, but for uv's image, whose registry gives no release date. It leaves Postgres on its major version, since a new one cannot read the old one's data. It keeps the image on Python 3.14, the version CI tests: moving to a newer Python is a change of its own.
   - The actions and the hook repository are pinned by commit, and the base image and uv's image by digest, rather than by tags that can move; and builds no longer fetch the Dockerfile frontend, `docker/dockerfile:1`, from a tag.
   - CI installs uv 0.13.12, which setup-uv checks against the checksum it carries, and Python 3.14.10, and its checkout leaves no token behind for the steps after it.
@@ -423,7 +425,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
   - Access tokens carry no audience, issuer or type. One service issues and checks them with one key, and every other token Holdfast makes is a random string rather than a JWT, so nothing else can pass for one.
   - Email and the connections between the containers are unencrypted: locally and on staging, they never leave one host's Docker networks.
   - Nothing here encrypts the staging server's disk, which some providers do and others do not. Staging holds test data only.
-  - A verification link's token travels in clear in the message that carries the email, through the outbox, RabbitMQ and the notifications service's job table, where a dead job keeps it for 30 days; and the access line and the trace of the request that opens the link record it, as does staging's proxy if the API leaves that request unanswered (ADR-0021).
+  - A verification link's token travels in clear in the message that carries the email, through the outbox, RabbitMQ and the notifications service's job table, where a dead job keeps it for 30 days; and the access line and the trace of the request that opens the link record it, as does staging's proxy if the API leaves that request unanswered (ADR-0021). No line leaves staging with it: Alloy blanks every query string, even behind a question mark that a client encoded.
 - **On staging.** The proxy serves TLS 1.2 or later, with a certificate from Let's Encrypt that it renews by itself, redirects HTTP to HTTPS, and sets `X-Forwarded-For` and `X-Forwarded-Proto`, which `FORWARDED_ALLOW_IPS` trusts from it alone.
 
 ### A05:2025 Injection
@@ -487,8 +489,14 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Accepted.**
   - Apart from the security events, no line or span names the user behind a request. A privileged change, such as a role change, leaves no line of its own, and a `403` leaves only its access line, which names no user, unless it refused a password change; the database shows what is, not who changed it.
   - A payment's outcome has no line of its own, and the ledger keeps no time of a refund; the provider's books do.
-  - The traceback of an unexpected database error can quote Postgres's DETAIL line, which may hold a value, such as an email address. An email the mail server refuses keeps its recipient's address in its job's last error, its log line and the trace of its attempt.
-- **Planned for staging.** Logs are shipped off the server and kept for a set period. Alerts fire on any ERROR line; the first failure of a money job; Redis failing to count; bursts of `401`, `429` and `503` on `/auth`; used refresh tokens and unreadable messages; `/health` failing; and containers restarting.
+  - The traceback of an unexpected database error can quote Postgres's DETAIL line, which may hold a whole row, such as a user's, with their email address and their password's hash. An email the mail server refuses keeps its recipient's address in its job's last error, its log line and the trace of its attempt. On staging, neither leaves the server.
+  - Staging's alerts see only the lines that leave it. If a database, RabbitMQ or Redis stops, they notice by what the API and the workers then log. But no alert tells of a worker that hangs, that someone stopped, or that is killed without a word, unless it then says more than 3 times in an hour that it is running. If Alloy restarts while Grafana Cloud is away, the lines it was holding never get there, though the server keeps them.
+  - One client can flood staging's logs, by asking for long paths as fast as it can. Within a day, it uses up the 50 GB that Grafana Cloud takes in a month for free, and until the next month only the alert on a silent `/health` still fires. Within an hour, it pushes all older lines out of the server's journal, which keeps at most 4 GB, and with them the exceptions that are nowhere else.
+  - Grafana Cloud pauses a free Grafana that nobody opens for a while, until somebody does or a deploy wakes it, and does not say whether its alerts go on meanwhile. Staging, under Delivery, says how to find out.
+- **On staging.**
+  - The lines of the API, the workers, the migrations and the proxy leave the server within seconds, for Grafana Cloud, which keeps them for 14 days. The server's token can only add lines there, so whoever breaks into the server cannot read or delete what has already left.
+  - What could quote a secret or an email address stays in the server's journal: exceptions, the messages of libraries, lines in plain text, the proxy's errors about a single request or handshake, and, of a request's address, its query string and everything from the first encoded character on. Of a request's headers, the proxy's other lines hold only the host and the transfer encoding. What leaves names users by id and clients by address, and shows the rest of each path as its client wrote it.
+  - Grafana Cloud emails when a process crashes or logs an error, a dead job and an unreadable message included, but not for the proxy's errors about a single request or handshake, nor for a lost trace; when a worker has been without RabbitMQ or its database for 5 minutes; at the first failure of a job that moves money or settles a payment; when Redis cannot count; when `/auth` answers more than 20 requests with `401`, `429` or `503` in 5 minutes; when a used refresh token comes back; when `/health` has had no good answer for 5 minutes, which is also how a server that is down, or whose lines no longer arrive, shows; and when the API, a worker or the proxy starts more than 3 times in an hour. Each deploy hands it these alerts, from `deploy/grafana/alerts.yaml`, and CI tries each of them (Delivery).
 
 ### A10:2025 Mishandling of Exceptional Conditions
 
@@ -500,7 +508,7 @@ Phase 7 walked Holdfast through the OWASP Top 10:2025, category by category: its
 - **Accepted.**
   - A money job still dies after about four hours of failing, leaving its booking charging or refunding until someone replays it, as Background work describes. After 30 days the job is deleted, with a warning, and the booking can only be settled by hand.
   - A job that crashes its worker's process, rather than raising, rolls back its own failure count with everything else, so it never becomes dead, and runs again each time a worker takes it (ADR-0012).
-- **Planned for staging.** Alerts fire on dead jobs, and on a money job's first failure (A09).
+- **On staging.** An alert fires on a dead job, on the first failure of a job that moves money, and on a worker that a job crashes over and over (A09).
 
 ## Testing
 
@@ -544,7 +552,7 @@ CI (`.github/workflows/ci.yml`) runs for every pull request and every push to `m
 | Audit the locked packages | Yes | Yes |
 | Build each service's image | Yes, and publishes none | Once, after both steps above pass, and publishes it |
 | Scan each service's image | Yes | The published one, by its digest |
-| Rehearse the deploy to staging | Yes, on CI's own machine | No |
+| Rehearse the deploy to staging, and try its alerts | Yes, on CI's own machine | No |
 | Deploy to staging | No | The published images, once every scan has passed, if a server is set up |
 
 The images are `ghcr.io/remoshan/holdfast-bookings`, `ghcr.io/remoshan/holdfast-notifications` and `ghcr.io/remoshan/holdfast-payments`. Each holds one service: its migrations, its worker and, for the booking service, the API. An image is tagged with its commit, and the one published last with `main` too, but whatever runs one names its digest, since a tag can move: repeating an older run, for example, moves `main` back to it. Published with each image are its SBOM, the list of every package in it; its provenance, which records how it was built and from which base image; and a statement, signed through Sigstore, that this repository's workflow built it from that commit (ADR-0023). To check an image, and to see what it holds:
@@ -563,11 +571,13 @@ ignore:
     reason: Fixed only in Python 3.15, and Holdfast never parses such a file.
 ```
 
-The rehearsal runs the script that the staging server runs, `deploy/staging/start.sh`, on a pull request's images, twice, so that a second version replaces a first. An account then registers through the TLS proxy, and its verification email must arrive. The rehearsal fails if a container crashed, as one does without a setting it needs, or if an old image is still running. It also tests an update to Caddy or Jaeger, which no test suite starts.
+The rehearsal runs the script that the staging server runs, `deploy/staging/start.sh`, on a pull request's images, twice, so that a second version replaces a first. An account then registers through the TLS proxy, and its verification email must arrive. The rehearsal fails if a container crashed, as one does without a setting it needs, or if an old image is still running.
+
+Next, `deploy/staging/alert-drill.sh` breaks that staging in the ways its alerts are for: it restarts RabbitMQ and a database, sends a used refresh token and a message nobody can read, guesses passwords, pays with a card the provider is slow over, fails a migration, restarts the API, the proxy and a worker over and over, and stops Redis. A Loki on CI's machine takes the lines Alloy sends and evaluates the alerts as Grafana Cloud does. Six must fire, for the services they should and no others. The two that take minutes are not waited for: the one about a worker cut off must be pending, and the one about silence is asked what it would say in ten minutes if no more lines came. A deploy or a short loss of RabbitMQ must set off none, and no email address and no token may be among the lines. The rehearsal also tests an update to Caddy, Jaeger, Alloy or Loki, which no test suite starts.
 
 ### Staging
 
-Staging runs all of Holdfast on one server, from `compose.yaml` and what `compose.staging.yaml` changes in it, behind Caddy, which terminates TLS (ADR-0024). Its name holds its address: sslip.io resolves `203-0-113-7.sslip.io` to `203.0.113.7`. For a deploy, CI logs in over SSH and names a commit of `main` and its images. The server fetches the commit, pulls the images, stops the old API and workers, migrates the databases and starts the new version, while Caddy holds requests for up to 30 seconds. Staging holds test data only: nothing backs it up, and its emails stay in a Mailpit of its own.
+Staging runs all of Holdfast on one server, from `compose.yaml` and what `compose.staging.yaml` changes in it, behind Caddy, which terminates TLS (ADR-0024). Its name holds its address: sslip.io resolves `203-0-113-7.sslip.io` to `203.0.113.7`. For a deploy, CI logs in over SSH and names a commit of `main` and its images. The server fetches the commit, pulls the images, stops the old API and workers, migrates the databases and starts the new version, while Caddy holds requests for up to 30 seconds. Staging holds test data only: nothing backs it up, and its emails stay in a Mailpit of its own. Its logs go to a free account at Grafana Cloud, once there is one, which emails you when something needs a look (A09, under Security).
 
 To set it up, with any provider whose servers take cloud-init user data:
 
@@ -581,13 +591,30 @@ To set it up, with any provider whose servers take cloud-init user data:
 3. In the repository's settings, create an environment named `staging`, let only the branch `main` deploy to it, and give it the secret `STAGING_SSH_KEY`, the whole contents of `holdfast-deploy`. Then delete that file.
 4. Also in the repository's settings, under Secrets and variables, Actions, Variables, create two variables of the repository, not of the environment: `STAGING_HOST_KEY`, the line in the server's `/etc/ssh/ssh_host_ed25519_key.pub`, and then `STAGING_HOST`, its name, such as `203-0-113-7.sslip.io`. Every push to `main` now deploys, and so does running all jobs of its last CI run again. Without `STAGING_HOST`, CI skips the deploy.
 5. Once CI has first published the images, check that the three packages are public, since the server pulls them without an account. If they are not, make them so, at the bottom of each package's settings, and run the deploy job again.
+6. For the logs and alerts, open a free account at <https://grafana.com>, which asks for no payment card. Its region, such as Germany, is where the logs are kept, and cannot be changed later. Until this step is done, staging runs all the same, and its logs stay on the server.
+   - On grafana.com, open your stack and then the details of its Loki, which show a URL and a user, a number.
+   - In the stack's own Grafana, whose address is like `https://<stack>.grafana.net`, open Administration, Users and access, Cloud access policies. Create a policy with the scope `logs:write` alone, and add a token to it.
+   - On the server, in staging's checkout (below), add these lines to `.env`, and then run `docker compose up --detach`:
+
+     ```ini
+     COMPOSE_PROFILES=logs
+     LOKI_URL=<the URL>/loki/api/v1/push
+     LOKI_USER=<the user>
+     LOKI_TOKEN=<the token>
+     ```
+   - In Grafana, open Alerts & IRM, Alerting, Notification configuration, Contact points, and create one named `Holdfast email`, of the type Email, with the address you opened the account with. Send its test, and save it.
+   - Under Administration, Users and access, Service accounts, add one with the role Editor, and a token to it. In the repository's settings, make that token the secret `GRAFANA_TOKEN` of the environment `staging`, and the address of the stack's Grafana the repository variable `GRAFANA_URL`. Every deploy now hands Grafana the alerts, so run the deploy job again.
+   - Try it: `docker compose stop bookings-api` on the server, and within ten minutes an email must say that `/health` gives no good answer. `docker compose start bookings-api` ends that.
+   - Try it again while Grafana is paused: Grafana Cloud pauses a free Grafana that nobody opens, and does not say whether its alerts go on meanwhile. Wait until the account's first 14 days, which are a trial, are over. Then leave Grafana closed and deploy nothing for a few days, until `https://<stack>.grafana.net/api/health` answers `404`; asking for that does not wake it. If no email comes then, open Grafana every few days, or have something else ask staging for `/health` too, such as an uptime monitor, which stands in for that one alert.
 
 On the server, `sudo --login --user deploy` and then `cd holdfast` lead to the checkout staging runs from. Plain `docker compose` commands work on staging there, since its `.env` names both Compose files and holds the secrets.
 
 | To | Do this |
 | --- | --- |
-| Read a process's log | `docker compose logs bookings-api`, on the server |
-| Find out why a deploy failed | Read the deploy job's log. If a container failed, `docker compose ps --all`, on the server, names it, and its own log says why. If none did, `docker compose logs caddy` says whether Caddy got its certificate. The API waits for its migration, so one that fails keeps it stopped until a deploy succeeds. |
+| Read a process's log | `docker compose logs bookings-api`, on the server. For the API, the workers, the migrations and the proxy, `journalctl COM_DOCKER_COMPOSE_SERVICE=bookings-api --output cat`, as the user your provider gave you, also shows the lines of containers that a deploy has replaced. |
+| Look into an alert | In Grafana, under Explore, with the data source `grafanacloud-<stack>-logs`, `{service_name="payments-worker"}` shows a service's lines, and `{job="holdfast"} \|= "<trace id>"` all that one request set off. What a line there calls `on the server`, the end of one cut at 1 KiB, and the proxy's errors about a single request or handshake are only in the log on the server. An email named `DatasourceError` means that Grafana could not query its own logs, not that staging has a fault. |
+| Change an alert | Edit `deploy/grafana/alerts.yaml`, `deploy/staging/alert-drill.sh`, which tries each of them, and the list in A09. The next deploy replaces the alerts in Grafana, where they cannot be edited. If Grafana is asleep then, and only a person can wake it, the deploy job says so in a warning: open Grafana in a browser, tick the box, and run the job again. |
+| Find out why a deploy failed | Read the deploy job's log. If only its last step failed, staging runs the new version, and Grafana the old alerts. If a container failed, `docker compose ps --all`, on the server, names it, and its own log says why. If none did, `docker compose logs caddy` says whether Caddy got its certificate. The API waits for its migration, so one that fails keeps it stopped until a deploy succeeds. |
 | Open the web interfaces | `ssh -L 9025:10.213.1.201:8025 -L 9672:10.213.1.202:15672 -L 9686:10.213.1.203:16686 ubuntu@<name>`, on your machine, as the user your provider gave you. Mailpit is then at <http://localhost:9025>, RabbitMQ at <http://localhost:9672>, for the user `holdfast` with the `RABBITMQ_HOLDFAST_PASSWORD` in `.env`, and Jaeger at <http://localhost:9686>. |
 | Go back to an older version | Run the deploy job of its CI run again, which GitHub allows for 30 days. If a migration came since, undo it first, on the server, while the newer version still runs: `docker compose run --rm bookings-migrate alembic downgrade <revision>`, with the newest revision the older version has, such as `0014`. The other services' migrations run in `notifications-migrate` and `payments-migrate`. |
 | Start again with nothing | `docker compose down --volumes`, on the server, and then the deploy job. This deletes the databases, and the certificate, of which Let's Encrypt gives one name five a week. |
@@ -762,10 +789,12 @@ holdfast-booking-platform/
 │       └── pyproject.toml
 ├── pacts/                         # the contracts between the services, which their tests write
 ├── deploy/
+│   ├── alloy/                     # sends staging's logs to Grafana Cloud
 │   ├── caddy/                     # staging's TLS proxy
+│   ├── grafana/                   # staging's alerts
 │   ├── postgres/                  # the roles a service's migrations, API and workers connect as
 │   ├── rabbitmq/                  # the broker's exchange, queues, bindings, users and their rights, and its caps
-│   └── staging/                   # sets up the server, and starts a version on it
+│   └── staging/                   # sets up the server, starts a version on it, and tries its alerts in CI
 ├── compose.yaml
 ├── compose.staging.yaml           # what staging changes in it
 ├── Dockerfile                     # builds the image of any one service
@@ -1182,7 +1211,7 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 </details>
 
 <details>
-<summary><strong>ADR-0024: CI names a commit of main and its images, and the staging server fetches and starts them itself</strong> (Accepted, 2026-12-23)</summary>
+<summary><strong>ADR-0024: CI names a commit of main and its images, and the staging server fetches and starts them itself</strong> (Accepted, 2026-12-23; amended 2026-12-25)</summary>
 
 **Context.** Phase 7 puts Holdfast on a server of its own, which runs the images CI published (ADR-0023) with the configuration in this repository. The repository and its CI logs are public. One person runs the server, so it must look after itself, and the key that deploys to it lies in GitHub, where a mistake in a workflow could give it away.
 
@@ -1193,11 +1222,33 @@ The `/health` endpoint is infrastructure, not a use case, so it checks the datab
 3. *The server watches the registry and updates itself.* No key at all, but it would also start an image whose scan failed, or one that needs a newer configuration than it has, and CI would never hear how a deploy went.
 4. *CI names a commit and three digests, and the server does the rest.*
 
-**Decision.** Option 4, on one virtual machine. The deploy key can run one script, which the server's setup put there. It takes a commit and three digests and nothing else, fetches `main` from GitHub, refuses a commit that is not on it, and starts that commit's configuration with images of Holdfast's own packages. The server makes its own secrets, so CI never holds any but the key.
+**Decision.** Option 4, on one virtual machine. The deploy key can run one script, which the server's setup put there. It takes a commit and three digests and nothing else, fetches `main` from GitHub, refuses a commit that is not on it, and starts that commit's configuration with images of Holdfast's own packages. The server makes its own secrets, so CI never holds any but the key. *Amended 2026-12-25:* CI also holds a token for Grafana Cloud (ADR-0025).
 
 Compose replaces the containers whose settings changed. It notices neither a changed file that a container mounts, nor that a container it keeps has lost its name on a network it made anew, so every container carries a hash of the configuration, and a change to that replaces them all. The old version stops before the migrations run, so its code never meets a newer schema, and Caddy holds requests meanwhile. Caddy also gets and renews the certificate by itself. It offers clients HTTP/1.1 only, one request at a time on a connection, since it cannot cap connections itself: the firewall's cap on one address then holds for requests too. The firewall is an nftables table of its own that sees each packet before Docker redirects it, since a firewall such as ufw never sees the ports that containers publish.
 
 **Consequences.** A stolen deploy key can move staging to another commit of `main` and other images of Holdfast's, and do nothing else. A deploy takes the API away for as long as it takes to stop the old version, migrate and start the new one; a request that waits for more than 30 seconds gets a `502`. A migration that fails leaves the API stopped, and a version older than the newest migration cannot start until that is undone. The images must be public, and GitHub may turn away the server, which has no account there, so it keeps trying for five minutes. The script and the firewall are not part of what is deployed, so a change to one takes a new server, or the same change by hand. The server trusts `main` whole: what a commit starts there may use Docker, and so can do all that root can. There is one server: while it restarts, for an update or a new kernel, staging is away for about a minute.
+
+</details>
+
+<details>
+<summary><strong>ADR-0025: Staging's logs leave through the server's journal, without what could quote a secret, and all its alerts come from them</strong> (Accepted, 2026-12-25)</summary>
+
+**Context.** The security walk found that staging's logs would live and die with the server, and that nobody would hear of a failing refund or a stolen token (A09). One small server runs all of Holdfast, one person runs the server, and staging should cost its rent and no more. The lines can hold private data: an exception quotes what it failed on, up to a whole row with an email address and a password's hash, and the address of a request can hold a verification link's token.
+
+**Options considered.**
+
+1. *Loki and Grafana on the server itself.* Nothing leaves it, but they would take a good part of its memory, fall silent together with what they watch, and lie open to whoever breaks in.
+2. *Grafana Cloud, with a collector that reads the containers' logs from Docker's socket.* The usual way, and the collector finds each container by itself. But whoever can reach the socket controls the server, even through a read-only mount, and a proxy that lets only reads through still shows the environment of every container, secrets included.
+3. *Grafana Cloud, with a log driver that sends to the collector, such as Docker's syslog or fluentd.* No socket, but by default no container starts while the collector is away. With `fluentd-async` one does, and its lines then wait in Docker's memory alone, not on disk.
+4. *Grafana Cloud, through the server's journal.* Docker writes to it with a driver of its own, and a collector needs only to read its files.
+
+**Decision.** Option 4. The API, the workers, the migrations and the proxy log to the journal, and Grafana Alloy sends their lines on to Loki in Grafana Cloud. It runs as contained as everything else, as a user who may read the journal and write nothing but how far it has read. The databases, RabbitMQ and the others keep Docker's own log files, so which services' lines leave is a list in `compose.staging.yaml`, not a filter that could let one slip.
+
+Alloy takes out what could quote a secret or an email address before it sends a line: the text of every exception, the messages of libraries, the proxy's errors about a single request or handshake, every query string, whatever follows an encoded character in a path, and every line that is not JSON, as when a process crashes. It does so whatever they hold, rather than looking for email addresses and tokens, which would let through the first one written in a way nobody thought of.
+
+The alerts are rules on those lines, in Loki's own format. CI starts a Loki that evaluates them and breaks a rehearsed staging in the ways they are for, and a deploy hands Grafana Cloud the same file, which Grafana turns into alerts of its own. There are no metrics beside the logs: whatever is worth an email already writes a line, but for a worker that stops in silence (A09). The proxy's health check asks for `/health` as a client would, every 30 seconds, and the API's line about it serves as staging's pulse. When the pulse stops, an alert fires, whether the server, the proxy, the API, its database, Alloy or its token is to blame.
+
+**Consequences.** A line that has left cannot be changed or deleted by whoever breaks into the server. Clients' addresses and users' ids do leave, and stay at Grafana Cloud for 14 days. An alert names a service and says what to look for, but an exception must be read on the server. A worker without RabbitMQ or its database logs an error every few seconds, as at every restart of the server, so those errors count only once they have gone on for 5 minutes. A restart can still send an email: if a worker is up before its database, its daily chores fail, and wait until the next day; and if someone logs in just as Redis stops, that login cannot be counted. While Grafana Cloud is away, Alloy keeps trying and reads no further, so lines wait in the journal, for up to a week. Those it holds are lost to Grafana if it restarts meanwhile, and so is whatever it sends with a token that Grafana Cloud refuses, though the server keeps them all. An alert depends on the words of a line, so a change to them can silence it. The drill in CI finds that out, but of the jobs that move money it fails only a charge. A client that floods staging with requests can use up what Grafana Cloud takes for free, and what the journal keeps (A09). The pulse is taken on the server, so it goes on if the internet cannot reach staging, because of its name or a firewall. Staging needs a Linux host with a journal, so Docker Desktop can no longer start it. CI also holds a token that can read the lines at Grafana Cloud and change what Grafana shows and alerts on, though nothing on the server. And Grafana Cloud's free tier pauses a Grafana that nobody opens, and does not say whether its alerts go on meanwhile, so that needs trying (Staging, under Delivery). A deploy wakes such a Grafana to hand it the alerts, and warns if only a person can.
 
 </details>
 

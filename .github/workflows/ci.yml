@@ -103,10 +103,19 @@ jobs:
       # Deploys twice, the second time under other names, as a newer version would come. Then the
       # email that verifies a new account must arrive, which takes every process but the payments
       # worker; the API and the three workers must run the second images; and no container may have
-      # crashed. curl cannot check localhost's certificate, which Caddy makes itself.
+      # crashed. curl cannot check localhost's certificate, which Caddy makes itself. The logs go to
+      # a Loki on the runner, by way of its journal, which Alloy finds only if it is kept on disk.
       - name: Rehearse the deploy to staging
         run: |
-          echo HOST=localhost > .env
+          sudo mkdir --parents /var/log/journal
+          sudo systemd-tmpfiles --create --prefix /var/log/journal
+          sudo journalctl --flush
+          cat > .env << EOF
+          HOST=localhost
+          COMPOSE_PROFILES=logs,rehearsal
+          LOKI_URL=http://loki:3100/loki/api/v1/push
+          SSL_CERT_FILE=/data/caddy/pki/authorities/local/root.crt
+          EOF
           for version in first second; do
             bash deploy/staging/start.sh holdfast-{bookings,notifications,payments}:$version
             curl --insecure --fail --no-progress-meter --retry 10 --retry-all-errors \
@@ -121,6 +130,8 @@ jobs:
             tee containers
           test "$(grep --count ':second running 0$' containers)" -eq 4
           test "$(grep --count ' 0$' containers)" -eq "$(wc --lines < containers)"
+      - name: Try staging's alerts
+        run: bash deploy/staging/alert-drill.sh
       - if: failure()
         run: docker compose logs
 
@@ -217,8 +228,8 @@ jobs:
           output-format: table
 
   # Has the staging server start the commit and the images just published, once a repository
-  # variable names the server. It runs nothing but the runner's own tools beside the key, and all the
-  # key can do on the server is deploy a commit of main (deploy/staging/cloud-init.yaml).
+  # variable names the server. It runs nothing but the runner's own tools beside the key, and all
+  # the key can do on the server is deploy a commit of main (deploy/staging/cloud-init.yaml).
   deploy:
     name: Deploy to staging
     if: vars.STAGING_HOST != ''
@@ -252,3 +263,28 @@ jobs:
       - run: >
           curl --fail --no-progress-meter --retry 30 --retry-delay 10 --retry-all-errors
           "https://$HOST/health"
+      # Hands Grafana Cloud this commit's alerts, in place of the last one's, once a repository
+      # variable names its address. A free Grafana that nobody opens falls asleep. Asking for its
+      # login page wakes it while curl tries again below, unless it first wants a person to tick a
+      # box, in a browser. Staging runs the new version all the same, so that is no failure.
+      - if: vars.GRAFANA_URL != ''
+        shell: bash
+        run: |
+          if [[ $(curl --silent --header 'Accept: application/json' "${GRAFANA_URL%/}/login") == *'Click on the checkbox'* ]]; then
+            echo "::warning::Grafana is asleep, so it keeps its old alerts. Open it in a browser, tick the box, and run this job again."
+            exit
+          fi
+          curl --fail --no-progress-meter --retry 8 --retry-delay 15 \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/deploy/grafana/alerts.yaml" |
+            sed 's/^groups:/Holdfast staging:/' |
+            curl --fail-with-body --no-progress-meter --retry 8 --retry-delay 15 --proto '=https' \
+              --data-binary @- \
+              --header "Authorization: Bearer $GRAFANA_TOKEN" \
+              --header "Content-Type: application/yaml" \
+              --header "X-Grafana-Alerting-Datasource-UID: grafanacloud-logs" \
+              --header "X-Grafana-Alerting-Exec-Err-State: Error" \
+              --header 'X-Grafana-Alerting-Notification-Settings: {"receiver": "Holdfast email"}' \
+              "${GRAFANA_URL%/}/api/convert/prometheus/config/v1/rules"
+        env:
+          GRAFANA_URL: ${{ vars.GRAFANA_URL }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}

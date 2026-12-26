@@ -17,7 +17,7 @@ ssh_pwauth: false
 
 # All from Ubuntu's own archive, whose security updates the server installs by itself.
 package_upgrade: true
-packages: [docker.io, docker-compose-v2, git, jq, nftables]
+packages: [docker.io, docker-compose-v2, git, jq, nftables, rsyslog]
 
 write_files:
   - path: /usr/local/bin/deploy-holdfast
@@ -125,5 +125,21 @@ write_files:
     content: |
       Unattended-Upgrade::Automatic-Reboot "true";
 
+  # The containers write to the journal through one service, Docker's. By default the journal takes
+  # only so many lines of a service in 30 seconds, so a flood of requests would keep the workers'
+  # lines out of it too. Its limit on size holds all the same.
+  - path: /etc/systemd/journald.conf.d/holdfast.conf
+    content: |
+      [Journal]
+      RateLimitIntervalSec=0
+
+  # Ubuntu copies the journal to files that have no limit on size. This leaves out the containers'
+  # lines, which count as a user's. SSH logins still go to /var/log/auth.log, where they last even
+  # if a flood of requests pushes them out of the journal.
+  - path: /etc/rsyslog.d/40-holdfast.conf
+    content: |
+      user.* stop
+
 runcmd:
   - systemctl enable --now holdfast-firewall.service
+  - systemctl restart systemd-journald rsyslog

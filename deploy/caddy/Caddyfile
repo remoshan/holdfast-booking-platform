@@ -8,6 +8,13 @@
 	# Written out below, so that the limits here cover port 80 as well.
 	auto_https disable_redirects
 
+	# Some of these lines leave the server, and a client can write anything into its headers.
+	log {
+		format filter {
+			request>headers delete
+		}
+	}
+
 	servers {
 		# One request at a time on each connection, so that the firewall's cap on a client's
 		# connections also caps the requests it has in hand.
@@ -34,6 +41,11 @@ http:// {
 	request_body {
 		max_size 32KiB
 	}
+	# The API's line about a request holds its address, at up to three times its length, and only
+	# then the status, which an alert counts. Docker writes a line in pieces of 16 KiB, and only the
+	# first leaves the server.
+	@long_address `size({uri}) > 4000`
+	respond @long_address 414
 	reverse_proxy bookings-api:8000 {
 		# How long a request waits for the API while a deploy migrates the database and replaces
 		# the API's container, or while the API has this many requests in hand.

@@ -33,8 +33,8 @@ updates:
       - dependency-name: astral-sh/uv
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
-  # The images Compose runs beside Holdfast's own. The test suites start all but Jaeger's and
-  # Caddy's, and CI starts those two as staging does.
+  # The images Compose runs beside Holdfast's own. The test suites start all but Jaeger, Caddy,
+  # Alloy and Loki, which CI starts as it rehearses the deploy to staging.
   - package-ecosystem: docker-compose
     directory: /
     schedule:

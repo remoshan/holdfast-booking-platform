@@ -12,11 +12,11 @@
 name: holdfast-staging
 
 # No container can write to its image, holds a Linux capability or can gain one. Each but the
-# migrations comes back when it dies or the machine restarts, and each keeps at most 100 MB of
-# logs, the driver's default.
+# migrations comes back when it dies or the machine restarts. Each keeps at most 100 MB of logs, the
+# driver's default, or shares the journal's limit with the others that write there.
 #
-# The label changes with this file and with the ones Caddy and RabbitMQ read as they start, so that
-# Compose then replaces every container. By itself, it would not notice that a mounted file
+# The label changes with this file and with the ones Caddy, RabbitMQ and Alloy read as they start,
+# so that Compose then replaces every container. By itself, it would not notice that a mounted file
 # changed, and would leave a container it keeps without its name on a network it makes anew.
 x-contained: &contained
   read_only: true
@@ -30,16 +30,29 @@ x-contained: &contained
   labels:
     holdfast.configuration: ${CONFIGURATION:?}
 
+# The containers whose lines may leave the server write them to its journal, under their service's
+# name, for Alloy to send on. The databases are not among them: what they write can quote an email
+# address. The journal keeps at most a tenth of the disk and 4 GB, its default. Docker Desktop has
+# no journal, so it cannot start these.
+x-shipped: &shipped
+  <<: *contained
+  logging:
+    driver: journald
+    options:
+      labels: com.docker.compose.service
+
 services:
   # Terminates TLS, with a certificate it gets for HOST and renews by itself. The one container the
-  # internet reaches, and the only one that reaches the internet. Only over IPv4: Docker would pass
-  # every IPv6 client on as one address, and they would share each other's rate limits.
+  # internet reaches. Only over IPv4: Docker would pass every IPv6 client on as one address, and
+  # they would share each other's rate limits.
   caddy:
-    <<: *contained
+    <<: *shipped
     image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     user: "1000:1000"
     environment:
-      HOST: ${HOST:?}
+      - HOST=${HOST:?}
+      # Set only by CI, whose rehearsal has to trust the certificate Caddy makes for localhost.
+      - SSL_CERT_FILE
     ports:
       - "0.0.0.0:80:80"
       - "0.0.0.0:443:443"
@@ -50,6 +63,15 @@ services:
       internet:
       proxy:
         ipv4_address: &caddy-address 10.213.0.200
+    # Every 30 seconds, the default, it asks itself for /health, as a client would. The API's line
+    # about its answer is staging's pulse: when it stops, an alert fires (StagingSilent, in
+    # deploy/grafana/alerts.yaml).
+    healthcheck:
+      test: ["CMD", "wget", "-qO/dev/null", "https://${HOST:?}/health"]
+    extra_hosts: ["${HOST:?}:127.0.0.1"]
+    # Clears away the process that wget leaves behind at each check. Caddy would let them add up to
+    # its limit of processes, in about two hours.
+    init: true
     mem_limit: 256m
 
   # The migrations connect to each database as the role that owns it, and the API and the workers
@@ -156,8 +178,45 @@ services:
       payments:
     mem_limit: 512m
 
-  bookings-migrate:
+  # Sends the shipped containers' lines to Grafana Cloud, once .env says where and names the profile
+  # `logs` (README, Staging). It reads them from the server's journal, which it cannot write:
+  # through Docker's socket, it would control the server.
+  alloy:
     <<: *contained
+    image: grafana/alloy:v1.23.0@sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74
+    profiles: [logs]
+    # Its own user, in the group that may read an Ubuntu server's logs, adm.
+    user: "473:4"
+    command: ["run", "/etc/alloy/config.alloy", "--storage.path=/var/lib/alloy/data", "--disable-reporting"]
+    environment: [LOKI_URL, LOKI_USER, LOKI_TOKEN]
+    volumes:
+      - ./deploy/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/log/journal:/var/log/journal:ro
+      # Keeps how far it has read.
+      - alloy-data:/var/lib/alloy/data
+    networks: [logs]
+    mem_limit: 256m
+
+  # Stands in for Grafana Cloud in CI's rehearsal of a deploy, and evaluates the alerts as it does.
+  loki:
+    <<: *contained
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+    profiles: [rehearsal]
+    user: "10001:10001"
+    command:
+      - -config.file=/etc/loki/local-config.yaml
+      - -reporting.enabled=false
+      - -ruler.evaluation-interval=5s
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./deploy/grafana/alerts.yaml:/loki/rules/fake/alerts.yaml:ro
+    tmpfs: ["/loki:uid=10001,gid=10001", /tmp]
+    networks: [logs]
+    mem_limit: 512m
+
+  bookings-migrate:
+    <<: *shipped
     image: ${BOOKINGS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -167,7 +226,7 @@ services:
     mem_limit: 256m
 
   bookings-api:
-    <<: *contained
+    <<: *shipped
     image: ${BOOKINGS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -184,7 +243,7 @@ services:
     mem_limit: 768m
 
   bookings-worker:
-    <<: *contained
+    <<: *shipped
     image: ${BOOKINGS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -196,7 +255,7 @@ services:
     mem_limit: 256m
 
   notifications-migrate:
-    <<: *contained
+    <<: *shipped
     image: ${NOTIFICATIONS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -206,7 +265,7 @@ services:
     mem_limit: 256m
 
   notifications-worker:
-    <<: *contained
+    <<: *shipped
     image: ${NOTIFICATIONS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -221,7 +280,7 @@ services:
     mem_limit: 256m
 
   payments-migrate:
-    <<: *contained
+    <<: *shipped
     image: ${PAYMENTS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -231,7 +290,7 @@ services:
     mem_limit: 256m
 
   payments-worker:
-    <<: *contained
+    <<: *shipped
     image: ${PAYMENTS_IMAGE:?}
     build: !reset null
     environment: !override
@@ -244,7 +303,10 @@ services:
 
 # A container on internal networks alone can neither reach the internet nor be reached from it.
 networks:
+  # Caddy alone.
   internet:
+  # Alloy, whose lines go to the internet.
+  logs:
   # Caddy and the API.
   proxy:
     internal: true
@@ -264,3 +326,4 @@ networks:
 
 volumes:
   caddy-data:
+  alloy-data:

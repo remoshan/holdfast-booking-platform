@@ -5,7 +5,7 @@
 #
 # .env, at the root of the checkout, holds what compose.staging.yaml takes, so that plain
 # `docker compose` commands work there too. HOST, the name clients reach staging by, must already
-# be in it. Each secret gets a random value the first time and keeps it.
+# be in it. Each secret but Grafana Cloud's token gets a random value the first time and keeps it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -30,7 +30,7 @@ set -o allexport
 source .env
 jq '.users[] |= (.password = (env["RABBITMQ_\(.name | ascii_upcase)_PASSWORD"] // error("no password for \(.name)")))' \
   deploy/rabbitmq/definitions.json > deploy/rabbitmq/definitions.staging.json
-configuration=$(cat compose.staging.yaml deploy/caddy/* deploy/rabbitmq/* | sha256sum)
+configuration=$(cat compose.staging.yaml deploy/{caddy,rabbitmq,alloy}/* | sha256sum)
 echo "CONFIGURATION=${configuration:0:12}" >> .env
 
 docker compose up --detach --remove-orphans --quiet-pull

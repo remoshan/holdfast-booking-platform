@@ -1,0 +1,110 @@
+// Sends the lines of the containers whose logs may leave staging (compose.staging.yaml) from the
+// server's journal to Grafana Cloud, or to whichever Loki LOKI_URL names.
+
+loki.source.journal "docker" {
+	path = "/var/log/journal"
+	// How far it goes back when it starts after a pause. Loki takes no line older than a week.
+	max_age = "168h"
+	// Only Docker's own process can write such entries, so no other program can pose as a container.
+	matches       = "_SYSTEMD_UNIT=docker.service"
+	labels        = {job = "holdfast"}
+	relabel_rules = loki.relabel.service.rules
+	forward_to    = [loki.process.redacted.receiver]
+}
+
+// Each stream of lines is named by its Compose service. What Docker says itself names none, and
+// stays on the server.
+loki.relabel "service" {
+	forward_to = []
+
+	rule {
+		source_labels = ["__journal_com_docker_compose_service"]
+		regex         = ".+"
+		action        = "keep"
+	}
+
+	// Docker cuts a line longer than 16 KiB into numbered pieces. Only the first makes sense alone.
+	rule {
+		source_labels = ["__journal_container_partial_ordinal"]
+		regex         = "1?"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__journal_com_docker_compose_service"]
+		target_label  = "service_name"
+	}
+}
+
+// Takes out whatever can quote a secret or an email address, which then stays in the server's
+// journal.
+loki.process "redacted" {
+	// The proxy's errors about a single request or handshake can quote what a client sent, and one
+	// client can cause thousands a second. No alert counts them.
+	stage.match {
+		selector = `{service_name="caddy"} |~ "\"logger\":\"http\\.log\\.error\"|\"msg\":\"tls-alpn challenge\""`
+		action   = "drop"
+	}
+
+	// An exception quotes what it failed on, such as a row with an email address and a password's
+	// hash.
+	stage.replace {
+		expression = `"exception": "((?:\\.|[^"\\])*)`
+		replace    = "on the server"
+	}
+
+	// So can the message of a library. Holdfast's own hold no email address and no secret (README,
+	// Logs), and alerts count what uvicorn says about each request and as the API starts.
+	stage.match {
+		selector = `{job="holdfast"} !~ "\"logger\": \"(holdfast\\.|uvicorn\\.(access|error\", \"message\": \"Application startup complete))"`
+
+		stage.replace {
+			expression = `"message": "((?:\\.|[^"\\])*)`
+			replace    = "on the server"
+		}
+	}
+
+	// So can the address of a request: a verification link's holds its token. No path of Holdfast's
+	// needs a percent sign, so what follows one is made up, or a query string whose question mark a
+	// client encoded.
+	stage.replace {
+		expression = `[?%]((?:\\.|[^ "\\])+)`
+		replace    = "redacted"
+	}
+
+	// Every line is JSON, but for a migration's warnings and the exception that ends a process.
+	stage.replace {
+		expression = `^([^{].*|{[^"].*)`
+		replace    = "A line in plain text, on the server"
+	}
+
+	// Grafana Cloud takes 50 GB a month for free. One client that asks for long paths as fast as it
+	// can would use that up in six hours; this makes it most of a day. Holdfast's own lines stay
+	// whole: no client chooses their length, and the trace id they are searched by comes after the
+	// message.
+	stage.match {
+		selector = `{job="holdfast"} !~ "\"logger\": \"holdfast\\."`
+
+		stage.truncate {
+			rule {
+				limit = "1KiB"
+			}
+		}
+	}
+
+	forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+loki.write "grafana_cloud" {
+	endpoint {
+		url = sys.env("LOKI_URL")
+
+		basic_auth {
+			username = sys.env("LOKI_USER")
+			password = sys.env("LOKI_TOKEN")
+		}
+
+		// For as long as Grafana Cloud is away, try again and read no further, rather than drop lines.
+		max_backoff_retries = 0
+	}
+}
