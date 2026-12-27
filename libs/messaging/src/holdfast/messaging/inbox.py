@@ -29,7 +29,8 @@ from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.records import JobRecord, JobStatus, ReceivedMessageRecord
 
 UNREADABLE = "unreadable"
-"""The kind of the dead job that keeps a delivery which is not a storable envelope."""
+"""The kind of the dead job that keeps a delivery the service does not accept: one that is not a
+storable envelope, that the service its type names did not send, or that RabbitMQ dead-lettered."""
 DEAD_LETTERED = (
     "RabbitMQ dead-lettered this delivery, which Holdfast never asks it to do: whoever gave the"
     " queue it left a dead-letter route, by its arguments or by a policy, chose where it went."
@@ -44,7 +45,8 @@ logger = logging.getLogger(__name__)
 
 
 class UnreadableMessageError(Exception):
-    """A delivery that is not an envelope the service can store."""
+    """A delivery the service does not accept: not an envelope it can store, not sent by the
+    service its type names, or dead-lettered by RabbitMQ."""
 
 
 async def receive(session: AsyncSession, body: bytes, sender: str | None, now: datetime) -> None:
@@ -79,10 +81,10 @@ async def bury(
     error: UnreadableMessageError,
     now: datetime,
 ) -> UUID:
-    """Keep an unreadable delivery as a dead job, with its body, its sender and why it could not be
-    read, rather than lose it or retry it for ever, and return the job's id. Until it is deleted,
-    as every dead job is after DEAD_JOB_RETENTION, requeuing the job reads the body again, as sent
-    by the same user, in the trace in hand when it was buried."""
+    """Keep an unreadable delivery as a dead job, with its body, its sender and why it was not
+    accepted, rather than lose it or retry it for ever, and return the job's id. Until it is
+    deleted, as every dead job is after DEAD_JOB_RETENTION, requeuing the job reads the body again,
+    as sent by the same user, in the trace in hand when it was buried."""
     job = JobRecord(
         kind=UNREADABLE,
         payload={"body": _storable_text(body.decode(errors="replace")), "sender": sender},
@@ -99,7 +101,7 @@ async def bury(
 
 async def receive_again(session: AsyncSession, payload: jobs.Payload, now: datetime) -> None:
     """Run the receive step again for a buried delivery that someone requeued, as after a fix.
-    If it still cannot be read, the job fails like any other: requeuing never lets a message in
+    If it is still refused, the job fails like any other: requeuing never lets a message in
     that its sender had no right to send."""
     await receive(session, payload["body"].encode(), payload.get("sender"), now)
 

@@ -97,7 +97,7 @@ async def test_the_service_sends_every_message_as_its_consumers_expect(
                 "a command to refund a booking": sent["bookings.refund_booking", paid["id"]],
                 # Sent when `user` registered.
                 "a verification requested event": sent[
-                    "bookings.verification_requested", user["id"]
+                    "bookings.verification_requested", user["email"]
                 ],
             }
         )
@@ -115,11 +115,11 @@ def _path(booking: Json) -> str:
 
 async def _sent(app: FastAPI) -> dict[tuple[str, str], Message]:
     """Every message waiting in the outbox, wrapped as the relay wraps it, by its type and the
-    booking or user it is about."""
+    booking or email address it is about."""
     async with app.state.sessions() as session:
         rows = await session.scalars(select(OutboxRecord))
         return {
-            (row.type, row.data.get("booking_id", row.data.get("user_id"))): {
+            (row.type, row.data.get("booking_id", row.data.get("recipient"))): {
                 "contents": outbox.envelope_of(row).model_dump_json().encode(),
                 "metadata": None,
                 "content_type": "application/json",

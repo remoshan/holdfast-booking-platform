@@ -42,7 +42,7 @@ class ReminderDue(BookingDetails):
 
 
 class PaymentFailed(BookingDetails):
-    """The booker's payment was declined, so the booking was not made and nothing was taken."""
+    """The payment was declined, so the booking was not made and nothing was taken."""
 
     price: int
     """What the booking would have cost, in minor units of the currency."""

@@ -11,36 +11,38 @@ from uuid import uuid4
 import aio_pika
 import pytest
 from aio_pika import Message
-from aio_pika.abc import AbstractIncomingMessage
 from opentelemetry import baggage, context, trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanContext, SpanKind, StatusCode
-from pydantic import BaseModel
 from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from holdfast.messaging import inbox, tracing
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.inbox import UNREADABLE, consume
 from holdfast.messaging.jobs import Payload, enqueue, run_next_job
-from holdfast.messaging.outbox import get_exchange, publish, relay
+from holdfast.messaging.outbox import get_exchange, publish
 from holdfast.messaging.records import JobRecord, JobStatus
-from tests.support import SENDER, StoredJobs, eventually
+from tests.support import (
+    SENDER,
+    Ping,
+    Sessions,
+    StoredJobs,
+    eventually,
+    has_jobs,
+    relay_once,
+    take_all,
+)
 
 pytestmark = pytest.mark.anyio
 
-type Sessions = async_sessionmaker[AsyncSession]
 type Spans = Callable[[], list[ReadableSpan]]
 
 RECORDED = InMemorySpanExporter()
 tracer = trace.get_tracer("tests")
-
-
-class Ping(BaseModel):
-    number: int
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -71,13 +73,29 @@ async def test_a_message_continues_the_trace_of_the_change_that_sent_it(
         async with sessions() as session, session.begin():
             await publish(session, "test.ping", Ping(number=1))
 
-    await _relay(sessions, rabbitmq_url)
+    await relay_once(sessions, rabbitmq_url)
 
-    [message] = await _take_all(rabbitmq_url, queue)
+    [message] = await take_all(rabbitmq_url, queue)
     [published] = _named(spans(), "publish test.ping")
     assert published.kind is SpanKind.PRODUCER
     assert _is_child(published, change.get_span_context())
     assert message.headers["traceparent"] == _traceparent(published)
+
+
+async def test_a_publish_that_fails_is_an_error_and_the_next_one_a_span_of_its_own(
+    sessions: Sessions, rabbitmq_url: str, spans: Spans
+) -> None:
+    """No queue takes the message, so RabbitMQ returns it at every pass of the relay."""
+    with tracer.start_as_current_span("change") as change:
+        async with sessions() as session, session.begin():
+            await publish(session, "test.unbound", Ping(number=1))
+
+    for _ in range(2):
+        await relay_once(sessions, rabbitmq_url)
+
+    attempts = _named(spans(), "publish test.unbound")
+    assert [attempt.status.status_code for attempt in attempts] == [StatusCode.ERROR] * 2
+    assert all(_is_child(attempt, change.get_span_context()) for attempt in attempts)
 
 
 async def test_a_job_runs_in_the_trace_of_the_work_that_queued_it(
@@ -231,7 +249,7 @@ async def test_a_delivery_is_received_in_the_trace_its_headers_carry(
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
-    await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
+    await _consume_until(rabbitmq_url, sessions, queue, lambda: has_jobs(stored_jobs))
 
     [received] = _named(spans(), "receive test.ping")
     [job] = await stored_jobs()
@@ -249,7 +267,7 @@ async def test_an_unreadable_delivery_is_buried_in_the_trace_its_headers_carry(
         headers = tracing.current()
     await _deliver(rabbitmq_url, b"not an envelope", headers)
 
-    await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
+    await _consume_until(rabbitmq_url, sessions, queue, lambda: has_jobs(stored_jobs))
 
     [received] = _named(spans(), "receive test.ping")
     [buried] = await stored_jobs()
@@ -288,7 +306,7 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
     try:
-        await _consume_until(rabbitmq_url, sessions, queue, lambda: _has_jobs(stored_jobs))
+        await _consume_until(rabbitmq_url, sessions, queue, lambda: has_jobs(stored_jobs))
     finally:
         logging.getLogger(inbox.__name__).removeHandler(written)
 
@@ -341,13 +359,6 @@ def _traceparent(span: ReadableSpan) -> str:
     return f"00-{named.trace_id:032x}-{named.span_id:016x}-{named.trace_flags:02x}"
 
 
-async def _relay(sessions: Sessions, rabbitmq_url: str) -> int:
-    """One pass of the relay, on a connection of its own."""
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        exchange = await get_exchange(await connection.channel(on_return_raises=True))
-        return await relay(sessions, exchange, SENDER, asyncio.Event())
-
-
 async def _deliver(rabbitmq_url: str, body: bytes, headers: dict[str, str] | None) -> None:
     """Publish a test.ping straight to the exchange, as the service that sends it, carrying the
     headers given."""
@@ -369,16 +380,3 @@ async def _consume_until(
         finally:
             stopping.set()
             await consumer
-
-
-async def _has_jobs(stored_jobs: StoredJobs) -> bool:
-    return bool(await stored_jobs())
-
-
-async def _take_all(rabbitmq_url: str, queue: str) -> list[AbstractIncomingMessage]:
-    messages = []
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        declared = await (await connection.channel()).get_queue(queue)
-        while (message := await declared.get(no_ack=True, fail=False)) is not None:
-            messages.append(message)
-    return messages

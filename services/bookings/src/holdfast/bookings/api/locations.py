@@ -24,8 +24,8 @@ Address = Annotated[
 
 
 def _time_zone(name: object) -> ZoneInfo:
-    """An IANA time zone. Unlike pydantic's own type, it never repeats the input in its error, as
-    a problem never does (ADR-0004)."""
+    """An IANA time zone. Unlike pydantic's own type, it never repeats the input in its error: a
+    validation problem repeats no value from the body (ADR-0004)."""
     if isinstance(name, str):
         with contextlib.suppress(KeyError, ValueError, OSError):
             return ZoneInfo(name)

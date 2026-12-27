@@ -65,6 +65,16 @@ async def test_validation_problems_point_at_each_invalid_input(client: AsyncClie
     assert [error.get("pointer") for error in problem["errors"]] == ["#/slug", "#/colour"]
 
 
+async def test_a_body_that_is_not_json_is_pointed_at_as_a_whole(
+    anonymous_client: AsyncClient,
+) -> None:
+    """How far the parser read is no place in the body that a JSON pointer could name."""
+    response = await anonymous_client.post("/auth/login", content=b'{"email": }', headers=JSON_BODY)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert [error["pointer"] for error in response.json()["errors"]] == ["#"]
+
+
 async def test_openapi_documents_errors_as_problem_details(client: AsyncClient) -> None:
     schema = (await client.get("/openapi.json")).json()
 
@@ -76,22 +86,9 @@ async def test_openapi_documents_errors_as_problem_details(client: AsyncClient) 
 async def test_an_unexpected_error_is_logged_and_hidden_behind_a_500_with_the_security_headers(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    app = create_app(
-        ApiSettings(
-            database_url="postgresql+asyncpg://unused@localhost/unused",
-            jwt_secret="a-secret-used-only-by-the-test-suite",
-            redis_url="redis://unused:6379/0",
-            public_url="http://test",
-        )
-    )
-
-    @app.get("/explode")
-    async def explode() -> None:
-        raise RuntimeError("connection string with a password")
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/explode")
+    app = _app_failing_with(RuntimeError("connection string with a password"))
+    async with _client_of(app, raise_app_exceptions=False) as client:
+        response = await client.get("/fail")
 
     assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
     assert response.headers["Content-Type"] == PROBLEM_MEDIA_TYPE
@@ -103,12 +100,12 @@ async def test_an_unexpected_error_is_logged_and_hidden_behind_a_500_with_the_se
     assert isinstance(logged.exc_info[1], RuntimeError)
 
 
-async def test_validation_problems_never_repeat_the_input(
+async def test_validation_problems_repeat_no_value_from_the_body(
     anonymous_client: AsyncClient, client: AsyncClient, organisation: Json, location_request: Json
 ) -> None:
-    """ADR-0004: a problem points at each invalid input without repeating its value, which could
-    be a secret typed into the wrong field. Pydantic's own messages would repeat a time zone, or a
-    part of an email address."""
+    """ADR-0004: a validation problem points at each invalid input and repeats no value from the
+    body, since it could be a secret typed into the wrong field. Pydantic's own messages would
+    repeat a time zone, or a part of an email address."""
     registration = await anonymous_client.post(
         "/auth/register",
         json={"email": "ada@hunter2" + chr(0xA9) + "secret.com", "password": "a long passphrase"},

@@ -33,8 +33,8 @@ async def get_current_user(actor_id: CurrentUserId, session: DatabaseSession) ->
 async def list_upcoming_bookings(
     page_query: PageQuery, actor_id: CurrentUserId, session: DatabaseSession
 ) -> PageResponse[BookingResponse]:
-    """List your bookings that have not ended yet, soonest first, in every organisation you
-    belong to."""
+    """List your held and confirmed bookings that have not ended yet, soonest first, in every
+    organisation you belong to."""
     page = await bookings.list_upcoming_bookings(
         session, actor_id, page_query.after, page_query.limit
     )

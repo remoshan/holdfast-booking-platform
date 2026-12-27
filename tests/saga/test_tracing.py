@@ -1,8 +1,9 @@
 """A booking traced end to end through the three services. Paying for it, the command to charge it,
 the charge, its outcome, the confirmation and the email that tells its booker are spans of one
 trace, each the child of the span that caused it; and a hold that runs out is part of the trace of
-the request that made the booking, which names it. No request continues a trace its client names,
-and the API's lines about a booking or an unexpected error name the trace of their request."""
+the request that made the booking, which names it. No request continues a trace its client names, a
+health check leaves no span, and the API's lines about a booking or an unexpected error name the
+trace of their request."""
 
 import logging
 from collections.abc import Callable, Iterator
@@ -136,6 +137,13 @@ async def test_a_request_continues_no_trace_that_its_client_names(
     assert f"{_trace_id(request):032x}" != CLIENT_TRACE_ID
     assert request.context is not None
     assert not request.context.trace_state
+
+
+async def test_a_health_check_leaves_no_span(system: System, spans: Spans) -> None:
+    """Health checks never stop, and would bury the rest."""
+    await system.check_health()
+
+    assert [span.name for span in spans() if span.kind is SpanKind.SERVER] == []
 
 
 async def test_the_line_about_a_booking_names_the_trace_of_its_request(

@@ -45,8 +45,8 @@ def _email_address(value: object, handler: ValidatorFunctionWrapHandler) -> str:
     try:
         return str(handler(value))
     except ValidationError:
-        # The validator's reasons can quote a whole part of the address, and a problem never
-        # repeats the input (ADR-0004).
+        # The validator's reasons can quote a whole part of the address, and a validation problem
+        # repeats no value from the body (ADR-0004).
         raise ValueError("Must be an email address, such as name@example.com.") from None
 
 

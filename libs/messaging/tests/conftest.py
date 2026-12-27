@@ -13,12 +13,7 @@ import aio_pika
 import pytest
 from aio_pika import ExchangeType
 from sqlalchemy import make_url, select, text
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
@@ -26,7 +21,7 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 from holdfast.messaging import inbox, worker
 from holdfast.messaging.outbox import EXCHANGE
 from holdfast.messaging.records import Base, JobRecord, OutboxRecord
-from tests.support import SENDER, Count, FaultyLink, StoredJobs, declare_queue
+from tests.support import SENDER, Count, FaultyLink, Sessions, StoredJobs, declare_queue
 
 # The images Compose runs, digests included, so that the suite tests exactly them.
 COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
@@ -75,12 +70,12 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
 
 
 @pytest.fixture
-def sessions(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+def sessions(engine: AsyncEngine) -> Sessions:
     return async_sessionmaker(engine)
 
 
 @pytest.fixture
-def stored_jobs(sessions: async_sessionmaker[AsyncSession]) -> StoredJobs:
+def stored_jobs(sessions: Sessions) -> StoredJobs:
     """Every job in the table, dead ones included, the earliest due first."""
 
     async def stored_jobs() -> list[JobRecord]:
@@ -91,7 +86,7 @@ def stored_jobs(sessions: async_sessionmaker[AsyncSession]) -> StoredJobs:
 
 
 @pytest.fixture
-def outbox_rows(sessions: async_sessionmaker[AsyncSession]) -> Count:
+def outbox_rows(sessions: Sessions) -> Count:
     """How many messages wait in the outbox."""
 
     async def outbox_rows() -> int:
@@ -139,8 +134,7 @@ async def queue(rabbitmq_url: str) -> AsyncIterator[str]:
     """A queue of the test's own, bound to test.ping, as the broker's definitions declare and bind
     each service's queue; the queue is deleted afterwards."""
     name = f"test-{uuid4()}"
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), name, ["test.ping"])
+    await declare_queue(rabbitmq_url, name, "test.ping")
     yield name
     async with await aio_pika.connect(rabbitmq_url) as connection:
         channel = await connection.channel()

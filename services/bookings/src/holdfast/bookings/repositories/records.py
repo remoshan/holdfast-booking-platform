@@ -1,13 +1,11 @@
 """SQLAlchemy table mappings. Repositories translate these records into domain entities."""
 
 from datetime import datetime
-from enum import StrEnum
 from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
-    Enum,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -29,6 +27,7 @@ from holdfast.messaging.records import (
     OutboxRecord,
     ReceivedMessageRecord,
     add_tables_to,
+    string_enum,
 )
 
 ACTIVE_BOOKING = "status NOT IN ({})".format(
@@ -48,19 +47,6 @@ class EntityRecord(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, server_default=func.uuidv7())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
-def _string_enum(enum: type[StrEnum], name: str) -> Enum:
-    """Store enum values as text guarded by a CHECK constraint, which is easier to extend later
-    than a native Postgres enum."""
-    return Enum(
-        enum,
-        name=name,
-        native_enum=False,
-        create_constraint=True,
-        length=32,
-        values_callable=lambda members: [member.value for member in members],
-    )
 
 
 class UserRecord(EntityRecord):
@@ -111,7 +97,7 @@ class MembershipRecord(Base):
     )
     # The primary key leads with organisation_id; finding a user's organisations needs this.
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True, index=True)
-    role: Mapped[Role] = mapped_column(_string_enum(Role, "membership_role"))
+    role: Mapped[Role] = mapped_column(string_enum(Role, "membership_role"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # Joined into every query, so a membership always arrives with its member's email.
     user: Mapped[UserRecord] = relationship(lazy="joined", innerjoin=True)
@@ -144,7 +130,7 @@ class ResourceRecord(EntityRecord):
     organisation_id: Mapped[UUID]
     location_id: Mapped[UUID]
     name: Mapped[str]
-    kind: Mapped[ResourceKind] = mapped_column(_string_enum(ResourceKind, "resource_kind"))
+    kind: Mapped[ResourceKind] = mapped_column(string_enum(ResourceKind, "resource_kind"))
     capacity: Mapped[int]
     hourly_price: Mapped[int]
 
@@ -202,12 +188,12 @@ class BookingRecord(EntityRecord):
     resource_id: Mapped[UUID]
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
     period: Mapped[Range[datetime]] = mapped_column(TSTZRANGE)
-    status: Mapped[BookingStatus] = mapped_column(_string_enum(BookingStatus, "booking_status"))
+    status: Mapped[BookingStatus] = mapped_column(string_enum(BookingStatus, "booking_status"))
     price: Mapped[int]
     hold_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     idempotency_key: Mapped[str | None] = mapped_column(String(255))
     payment_status: Mapped[PaymentStatus | None] = mapped_column(
-        _string_enum(PaymentStatus, "payment_status")
+        string_enum(PaymentStatus, "payment_status")
     )
 
 

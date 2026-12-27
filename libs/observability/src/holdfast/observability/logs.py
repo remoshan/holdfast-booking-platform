@@ -25,7 +25,7 @@ so the value ends with its request."""
 class JsonFormatter(logging.Formatter):
     """A record as one line of JSON: when, how severe, which logger, the message, the service, the
     client whose request it was written for, the trace and span it was written in, and the
-    traceback of its exception, each of the last three if any."""
+    traceback of its exception, each of the last four if any."""
 
     def __init__(self, service: str | None = None) -> None:
         super().__init__()

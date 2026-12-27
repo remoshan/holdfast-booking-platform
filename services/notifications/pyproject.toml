@@ -1,7 +1,7 @@
 [project]
 name = "holdfast-notifications"
 version = "0.1.0"
-description = "Holdfast's notifications service: emails each booker about their bookings, from the booking service's events."
+description = "Holdfast's notifications service: emails each booker about their bookings, and each account the link that verifies its address, from the booking service's events."
 license = "MIT"
 authors = [{ name = "Francis Remoshan" }]
 requires-python = ">=3.14"
@@ -41,7 +41,7 @@ mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The other parts of the holdfast namespace are roots too, so that contracts can name them.
+# The other services and the messaging library are roots too, so that contracts can name them.
 root_packages = [
     "holdfast.notifications",
     "holdfast.messaging",

@@ -39,8 +39,10 @@ async def test_create_location(
 
 
 CLOSES_BEFORE_OPENING = {"monday": {"opens_at": "18:00", "closes_at": "08:00"}}
-OFF_THE_GRID = {"monday": {"opens_at": "08:10", "closes_at": "18:00"}}
+OPENS_OFF_THE_GRID = {"monday": {"opens_at": "08:10", "closes_at": "18:00"}}
+CLOSES_OFF_THE_GRID = {"monday": {"opens_at": "08:00", "closes_at": "18:10"}}
 UNKNOWN_WEEKDAY = {"someday": {"opens_at": "08:00", "closes_at": "18:00"}}
+UNREADABLE_WEEKDAY = {chr(0xD800): {"opens_at": "08:00", "closes_at": "18:00"}}
 
 
 @pytest.mark.parametrize(
@@ -48,9 +50,12 @@ UNKNOWN_WEEKDAY = {"someday": {"opens_at": "08:00", "closes_at": "18:00"}}
     [
         ({"timezone": "Mars/Olympus_Mons"}, "#/timezone"),
         ({"opening_hours": CLOSES_BEFORE_OPENING}, "#/opening_hours/monday"),
-        ({"opening_hours": OFF_THE_GRID}, "#/opening_hours/monday"),
-        ({"opening_hours": UNKNOWN_WEEKDAY}, "#/opening_hours/someday/[key]"),
+        ({"opening_hours": OPENS_OFF_THE_GRID}, "#/opening_hours/monday"),
+        ({"opening_hours": CLOSES_OFF_THE_GRID}, "#/opening_hours/monday"),
+        ({"opening_hours": UNKNOWN_WEEKDAY}, "#/opening_hours/someday"),
+        ({"opening_hours": UNREADABLE_WEEKDAY}, "#/opening_hours/" + chr(0xFFFD) * 3),
         ({"floor": 3}, "#/floor"),
+        ({"[key]": 3}, "#/[key]"),
         # Names and addresses go into emails and logs, on one line; Postgres refuses NUL.
         ({"name": "Floor" + chr(0) + "1"}, "#/name"),
         ({"name": "Floor 1" + chr(0x2028) + "Paid: 0.00 EUR"}, "#/name"),

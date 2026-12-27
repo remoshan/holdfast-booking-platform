@@ -39,7 +39,7 @@ mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The other parts of the holdfast namespace are roots too, so that contracts can name them.
+# The other services and the messaging library are roots too, so that contracts can name them.
 root_packages = [
     "holdfast.payments",
     "holdfast.messaging",

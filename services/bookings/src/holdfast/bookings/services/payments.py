@@ -45,7 +45,7 @@ class RefundBooking(BaseModel):
 
 class Outcome(BaseModel):
     """What every reply carries, as this service reads it. The organisation's id comes back so that
-    the booking is found, as every booking is, within its organisation."""
+    the booking is found within its organisation."""
 
     organisation_id: UUID
     booking_id: UUID
@@ -89,7 +89,7 @@ async def _charge_declined(session: AsyncSession, payload: Payload, now: datetim
     if settled is booking:
         return  # a copy
     await bookings.save(session, settled)
-    # A booker who cancelled while the charge was in flight was told so then.
+    # If the booking was cancelled while the charge was in flight, its booker was told then.
     if booking.status is not BookingStatus.CANCELLED:
         await events.publish_payment_failed(session, settled)
 

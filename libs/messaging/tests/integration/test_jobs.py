@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging.jobs import (
     FIRST_RETRY_DELAY,
@@ -21,11 +21,9 @@ from holdfast.messaging.jobs import (
     run_next_job,
 )
 from holdfast.messaging.records import JobRecord, JobStatus
-from tests.support import WAIT_SECONDS, StoredJobs
+from tests.support import WAIT_SECONDS, Sessions, StoredJobs
 
 pytestmark = pytest.mark.anyio
-
-type Sessions = async_sessionmaker[AsyncSession]
 
 
 async def test_a_failing_job_is_retried_later_until_its_last_attempt_leaves_it_dead(

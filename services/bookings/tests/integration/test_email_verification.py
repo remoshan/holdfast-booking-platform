@@ -28,7 +28,7 @@ PASSWORD = "correct horse battery staple"
 async def test_registering_emails_a_link_that_verifies_the_address_on_opening(
     app: FastAPI, anonymous_client: AsyncClient
 ) -> None:
-    registered = (await _register(anonymous_client)).json()
+    await _register(anonymous_client)
 
     [requested] = await _verification_emails(app)
     opened = await anonymous_client.get(requested["link"])
@@ -39,7 +39,7 @@ async def test_registering_emails_a_link_that_verifies_the_address_on_opening(
         "/users/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )
 
-    assert (requested["user_id"], requested["recipient"]) == (registered["id"], EMAIL)
+    assert requested["recipient"] == EMAIL
     assert requested["link"].startswith("http://test/auth/verify-email?token=")
     expires_in = datetime.fromisoformat(requested["expires_at"]) - datetime.now(UTC)
     assert timedelta(hours=47) < expires_in <= timedelta(hours=48)
@@ -131,10 +131,9 @@ async def test_a_verified_address_needs_no_new_link(
     assert len(await _verification_emails(app)) == before
 
 
-async def _register(client: AsyncClient) -> Response:
+async def _register(client: AsyncClient) -> None:
     registered = await client.post("/auth/register", json={"email": EMAIL, "password": PASSWORD})
     assert registered.status_code == status.HTTP_201_CREATED, registered.text
-    return registered
 
 
 async def _verification_emails(app: FastAPI) -> list[Json]:

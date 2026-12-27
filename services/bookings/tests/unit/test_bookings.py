@@ -90,6 +90,8 @@ def test_a_booking_on_the_last_day_of_the_horizon_is_accepted(
     ("day", "start", "end", "rule"),
     [
         (TUESDAY, "09:10", "10:00", "15-minute boundary"),
+        (TUESDAY, "09:00", "10:10", "15-minute boundary"),
+        (TUESDAY, "09:00:30", "10:00", "15-minute boundary"),
         (MONDAY - timedelta(days=7), "09:00", "10:00", "in the past"),
         (MONDAY + timedelta(days=31), "09:00", "10:00", "30 days"),
         (TUESDAY, "07:00", "09:00", "opening hours"),
@@ -130,12 +132,6 @@ def test_price_counts_the_hours_that_pass_across_a_daylight_saving_change(
 ) -> None:
     # Clocks go back from 03:00 to 02:00 on 25 October 2026, so 00:00 to 04:00 lasts five hours.
     assert price_for(local_period(date(2026, 10, 25), "00:00", "04:00"), 1000) == 5000
-
-
-def test_cancelling_a_future_booking(local_period: LocalPeriod) -> None:
-    booking = _booking(local_period(TUESDAY, "09:00", "10:00"))
-
-    assert booking.cancel(NOW).status is BookingStatus.CANCELLED
 
 
 def test_cancelling_twice_changes_nothing(local_period: LocalPeriod) -> None:

@@ -21,7 +21,7 @@ from holdfast.bookings.services.auth import IssuedTokens
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-# OWASP ASVS V2.1: at least 12 characters, and at least 64 allowed. The cap bounds hashing work.
+# OWASP ASVS 4.0 V2.1: at least 12 characters, and at least 64 allowed. The cap bounds hashing work.
 NewPassword = Annotated[str, StringConstraints(min_length=12, max_length=128)]
 
 

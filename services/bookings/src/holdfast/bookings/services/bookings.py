@@ -110,7 +110,8 @@ async def list_bookings(
 async def list_upcoming_bookings(
     session: AsyncSession, actor_id: UUID, after: UUID | None, limit: int
 ) -> Page[Booking]:
-    """The caller's own bookings that have not ended, across the organisations they belong to."""
+    """The caller's own held and confirmed bookings that have not ended, soonest first, across the
+    organisations they belong to."""
     async with session.begin():
         return await bookings.list_upcoming(session, actor_id, datetime.now(UTC), after, limit)
 

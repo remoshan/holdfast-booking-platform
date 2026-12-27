@@ -50,9 +50,9 @@ send."""
 
 
 async def test_each_queue_is_bound_to_exactly_the_types_its_service_handles() -> None:
-    """The services no longer bind their queues, so the definitions must keep up with the code: a
-    type bound to no queue would wait in its sender's outbox, and one bound to the wrong queue
-    would fail there as a job no handler takes."""
+    """Only the definitions bind the queues, so they must keep up with the code: a type bound to no
+    queue would wait in its sender's outbox, and one bound to the wrong queue would fail there as a
+    job no handler takes."""
     bound: defaultdict[str, set[str]] = defaultdict(set)
     for binding in DEFINITIONS["bindings"]:
         assert (binding["source"], binding["destination_type"]) == (EXCHANGE, "queue")

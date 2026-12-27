@@ -55,7 +55,7 @@ class ReminderDue(BookingDetails):
 
 
 class PaymentFailed(BookingDetails):
-    """The booker's charge was declined, so the booking was not made and nothing was taken."""
+    """The payment was declined, so the booking was not made and nothing was taken."""
 
     price: int
     """What the booking would have cost, in minor units of the currency."""
@@ -72,7 +72,6 @@ class VerificationRequested(BaseModel):
     """A link that verifies an account's email address, to be emailed to it: when the account
     registers, and whenever its user asks for a new one."""
 
-    user_id: UUID
     recipient: str
     link: str
     """Opening it verifies the address."""
@@ -82,9 +81,7 @@ class VerificationRequested(BaseModel):
 async def publish_verification_requested(
     session: AsyncSession, user: User, link: str, expires_at: datetime
 ) -> None:
-    requested = VerificationRequested(
-        user_id=user.id, recipient=user.email, link=link, expires_at=expires_at
-    )
+    requested = VerificationRequested(recipient=user.email, link=link, expires_at=expires_at)
     await outbox.publish(session, VERIFICATION_REQUESTED, requested)
 
 

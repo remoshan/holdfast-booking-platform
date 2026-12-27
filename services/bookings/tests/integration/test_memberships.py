@@ -55,7 +55,7 @@ async def test_add_member_twice_is_rejected(
     assert response.status_code == status.HTTP_409_CONFLICT
 
 
-async def test_admins_add_members_but_not_admins(
+async def test_admins_cannot_add_other_admins(
     client: AsyncClient, organisation: Json, add_member: Factory, create_user: Factory
 ) -> None:
     admin = await add_member(organisation["id"], "admin")

@@ -47,7 +47,7 @@ def _verify(password_hash: str | None, password: str) -> bool:
 
 
 def password_needs_rehash(password_hash: str) -> bool:
-    """Whether the hash was made with weaker settings than today's and should be replaced."""
+    """Whether the hash was made with settings other than today's, and should be replaced."""
     return _password_hasher.check_needs_rehash(password_hash)
 
 

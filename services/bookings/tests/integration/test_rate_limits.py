@@ -1,9 +1,9 @@
 """Rate limits: too many attempts to register or log in from one client, or to log in to one
-account or change its password, too many refreshes of one sign-in, too many member additions,
-organisations, locations and resources from one client or by one user, and too many booking
-requests by one member, are refused with 429 and Retry-After until their window ends; and while
-Redis cannot count, the limits that guard accounts refuse with 503, and the rest let requests
-through unlimited."""
+account, change its password or have it sent verification emails, too many refreshes of one
+sign-in, too many member additions, organisations, locations and resources from one client or by
+one user, and too many booking requests by one user, are refused with 429 and Retry-After until
+their window ends; and while Redis cannot count, the limits that guard accounts refuse with 503,
+and the rest let requests through unlimited."""
 
 import asyncio
 import hashlib
@@ -102,15 +102,15 @@ async def test_too_many_registrations_from_one_client_are_refused(
     assert [response.status_code for response in responses] == [201, 201, 429]
 
 
-async def test_too_many_booking_requests_by_one_member_are_refused(
+async def test_too_many_booking_requests_by_one_user_are_refused(
     book: Callable[..., Awaitable[Response]],
     add_member: Callable[..., Awaitable[Json]],
     organisation: Json,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every request counts, whether it books or not, and another member's count apart."""
+    """Every request counts, whether it books or not, and another user's count apart."""
     member = await add_member(organisation["id"], "member")
-    _limit_to_two(monkeypatch, "BOOKING_PER_MEMBER")
+    _limit_to_two(monkeypatch, "BOOKING_PER_USER")
 
     responses = [
         await book(start, end) for start, end in [("09:00", "10:00")] * 2 + [("11:00", "12:00")]
@@ -376,8 +376,9 @@ async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_an
     at: Callable[..., str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Neither password guessing nor checking which emails have accounts may speed up while Redis
-    is away, and booking, setting up and staying signed in must not stop."""
+    """Neither guessing passwords, nor checking which emails have accounts, nor flooding a mailbox
+    may speed up while Redis is away, and booking, setting up and staying signed in must not
+    stop."""
     # Nothing listens on port 1, so every connection attempt fails at once.
     app = create_app(
         ApiSettings(
@@ -403,6 +404,12 @@ async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_an
             json={"email": "bea@example.com", "role": "member"},
             headers=user["headers"],
         )
+        changing_the_password = await client.post(
+            "/auth/password",
+            json={"current_password": PASSWORD, "new_password": "a brand new passphrase"},
+            headers=user["headers"],
+        )
+        asking_for_a_link = await client.post("/auth/verification-email", headers=user["headers"])
         creating = await client.post(
             "/organisations",
             json={"name": "Beta", "slug": "beta", "currency": "EUR"},
@@ -417,13 +424,19 @@ async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_an
             "/auth/refresh", json={"refresh_token": user["refresh_token"]}
         )
 
-    refused = (logging_in, registering, adding_a_member)
-    assert [response.status_code for response in refused] == [503, 503, 503]
+    refused = (
+        logging_in,
+        registering,
+        adding_a_member,
+        changing_the_password,
+        asking_for_a_link,
+    )
+    assert [response.status_code for response in refused] == [503] * len(refused)
     assert logging_in.headers["Retry-After"] == "5"
     let_through = (booking, creating, setting_up, refreshing)
     assert [response.status_code for response in let_through] == [201, 201, 201, 200]
     assert "count a hit on the login-client limit; refusing it" in caplog.text
-    assert "count a hit on the booking-member limit; letting it through" in caplog.text
+    assert "count a hit on the booking-user limit; letting it through" in caplog.text
     assert "count a hit on the member-addition-client limit; refusing it" in caplog.text
 
 

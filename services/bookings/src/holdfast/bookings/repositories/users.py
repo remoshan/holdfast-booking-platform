@@ -50,8 +50,9 @@ async def password_hash_of(session: AsyncSession, user_id: UUID) -> str:
 
 
 async def lock_password_hash(session: AsyncSession, user_id: UUID) -> str | None:
-    """The user's password hash, locked until the transaction ends, so that changing it waits;
-    signing in, which only refers to the user, does not."""
+    """The user's password hash, locked until the transaction ends, so that another login or
+    password change of theirs waits. Adding a row that only refers to the user, such as a booking,
+    does not."""
     password_hash: str | None = await session.scalar(
         select(UserRecord.password_hash)
         .where(UserRecord.id == user_id)

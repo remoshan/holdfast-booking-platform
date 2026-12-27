@@ -7,6 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -27,9 +28,16 @@ type Json = dict[str, Any]
 @pytest.fixture(autouse=True)
 def unlimited_booking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        rate_limits, "BOOKING_PER_MEMBER", replace(rate_limits.BOOKING_PER_MEMBER, hits=sys.maxsize)
+        rate_limits, "BOOKING_PER_USER", replace(rate_limits.BOOKING_PER_USER, hits=sys.maxsize)
     )
     monkeypatch.setattr(bookings, "MAX_UPCOMING_BOOKINGS", sys.maxsize)
+
+
+@pytest.fixture
+def slots() -> list[tuple[str, str]]:
+    """Forty back-to-back 15-minute slots, which fill the 08:00 to 18:00 opening hours exactly."""
+    times = [f"{minutes // 60:02}:{minutes % 60:02}" for minutes in range(8 * 60, 18 * 60 + 1, 15)]
+    return list(pairwise(times))
 
 
 @pytest.fixture

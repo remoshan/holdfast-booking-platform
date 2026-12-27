@@ -33,12 +33,9 @@ WAIT_SECONDS = 30
 
 @pytest.fixture
 async def channel(rabbitmq_url: BrokerUrl) -> AsyncIterator[AbstractChannel]:
-    """A channel to the broker as its administrator. The service's queue, which the broker's
-    definitions declare and bind, is emptied afterwards."""
+    """A channel to the broker as its administrator."""
     async with await aio_pika.connect(rabbitmq_url("holdfast")) as connection:
-        channel = await connection.channel()
-        yield channel
-        await (await channel.get_queue(worker.QUEUE)).purge()
+        yield await connection.channel()
 
 
 async def test_a_charge_delivered_twice_charges_once_and_replies_once(

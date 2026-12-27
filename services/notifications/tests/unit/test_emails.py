@@ -113,7 +113,7 @@ def test_a_failed_payment_says_nothing_was_charged_and_what_the_booking_would_ha
     email = emails.payment_failed(event)
 
     assert email.subject == "Payment failed: Room 1, Tue 03 Nov at 09:00"
-    assert "Your payment was declined, so this booking was not made and nothing was charged:" in (
+    assert "The payment was declined, so this booking was not made and nothing was charged:" in (
         email.body
     )
     assert "  Price: 12.345 KWD\n" in email.body
@@ -126,7 +126,7 @@ def test_a_refund_says_how_much_was_refunded() -> None:
     email = emails.refund_issued(event)
 
     assert email.subject == "Refund issued: Room 1, Tue 03 Nov at 09:00"
-    assert "Your payment for this booking has been refunded in full:" in email.body
+    assert "The payment for this booking has been refunded in full:" in email.body
     assert "  Refunded: 20.00 EUR\n" in email.body
     assert email.message_id == f"<refund_issued.{event.booking_id}@holdfast>"
 

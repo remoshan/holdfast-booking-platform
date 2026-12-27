@@ -177,7 +177,9 @@ async def save(session: AsyncSession, booking: Booking) -> None:
     """Write what a booking's transitions change: its status and its payment's."""
     await session.execute(
         update(BookingRecord)
-        .where(BookingRecord.id == booking.id)
+        .where(
+            BookingRecord.organisation_id == booking.organisation_id, BookingRecord.id == booking.id
+        )
         .values(status=booking.status, payment_status=booking.payment_status)
     )
 

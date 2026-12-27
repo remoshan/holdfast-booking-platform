@@ -13,7 +13,7 @@ from holdfast.bookings.domain.periods import GRID_MINUTES, Period, is_on_grid
 BOOKING_HORIZON_DAYS = 30
 """Bookings can start at most this many days after today, in the location's calendar."""
 HOLD_DURATION = timedelta(minutes=10)
-"""How long a booking that costs something holds its slot while the booker pays for it."""
+"""How long a booking that costs something holds its slot, waiting to be paid for."""
 MAX_UPCOMING_BOOKINGS = 30
 """How many active bookings that have not ended one member may hold in one organisation: about one
 a day across the booking horizon, so that no one can claim most of its calendar in small pieces.

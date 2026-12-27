@@ -118,5 +118,5 @@ STATEMENT_TIMEOUT = timedelta(seconds=10)
 
 
 def _is_a_health_check(scope: MutableMapping[str, Any]) -> bool:
-    """Health checks come every few seconds, and their traces would only bury the rest."""
+    """Health checks never stop, and their traces would only bury the rest."""
     return bool(scope.get("path") == "/health")

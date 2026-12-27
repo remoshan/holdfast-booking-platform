@@ -7,7 +7,6 @@ service its type names did not send, or that RabbitMQ dead-lettered, which no re
 
 import asyncio
 import logging
-from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -15,8 +14,7 @@ from uuid import uuid4
 import aio_pika
 import pytest
 from aio_pika import Message
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import select, text
 
 from holdfast.messaging import inbox
 from holdfast.messaging.envelope import Envelope
@@ -28,23 +26,28 @@ from holdfast.messaging.inbox import (
     receive,
     receive_again,
 )
-from holdfast.messaging.jobs import Handler, Payload, run_next_job
+from holdfast.messaging.jobs import Payload, run_next_job
 from holdfast.messaging.outbox import EXCHANGE, get_exchange
 from holdfast.messaging.records import JobRecord, JobStatus, ReceivedMessageRecord
-from holdfast.messaging.worker import Messaging, run_worker
+from holdfast.messaging.worker import Messaging
 from tests.support import (
     SENDER,
     FaultyLink,
+    Sessions,
     StoredJobs,
     Worker,
+    count_received,
     declare_queue,
+    envelope_recorder,
     eventually,
+    has_jobs,
+    has_no_jobs,
+    make_worker,
+    messages_ready,
     running,
 )
 
 pytestmark = pytest.mark.anyio
-
-type Sessions = async_sessionmaker[AsyncSession]
 
 
 async def test_a_message_becomes_one_job_however_many_copies_arrive(
@@ -115,7 +118,7 @@ async def test_a_delivery_stored_but_not_acknowledged_comes_back_and_makes_one_j
 
     assert dropped
     assert [payload["id"] for payload in handled] == [str(envelope.id)]
-    assert await _count(sessions, ReceivedMessageRecord) == 1
+    assert await count_received(sessions) == 1
 
 
 async def test_without_its_database_a_consumer_holds_its_delivery_until_it_can_store_it(
@@ -143,7 +146,7 @@ async def test_without_its_database_a_consumer_holds_its_delivery_until_it_can_s
     assert jobs_while_away == []
     assert len(handled) == 1
     assert await _no_messages_left(rabbitmq_url, queue)
-    assert not [record for record in caplog.records if "lost RabbitMQ" in record.getMessage()]
+    assert not [record for record in caplog.records if "connecting" in record.getMessage()]
 
 
 async def test_a_worker_stopped_while_it_cannot_store_a_delivery_hands_it_back(
@@ -162,7 +165,7 @@ async def test_a_worker_stopped_while_it_cannot_store_a_delivery_hands_it_back(
         await eventually(lambda: _no_messages_left(rabbitmq_url, queue))
         await asyncio.sleep(0.5)  # The consumer keeps failing to store it meanwhile.
 
-    assert await _ready(rabbitmq_url, queue) == 1
+    assert await messages_ready(rabbitmq_url, queue) == 1
     assert await stored_jobs() == []
 
 
@@ -181,7 +184,7 @@ async def test_a_consumer_whose_queue_is_deleted_subscribes_again_once_it_is_bac
         await eventually(lambda: _was_handled(handled))
         async with await aio_pika.connect(rabbitmq_url) as connection:
             await (await connection.channel()).queue_delete(queue)
-        await _bind(rabbitmq_url, queue)
+        await declare_queue(rabbitmq_url, queue, "test.ping")
         await eventually(lambda: _is_consumed(rabbitmq_url, queue))
         await _deliver(rabbitmq_url, second.model_dump_json().encode())
         await eventually(lambda: _handled_twice(handled))
@@ -223,7 +226,7 @@ async def test_an_unreadable_delivery_is_kept_as_a_dead_job_and_not_delivered_ag
 
     async with running(_consumer(database_url, rabbitmq_url, queue, handled)):
         await _deliver(rabbitmq_url, b"not an envelope", message_id="message-1")
-        await eventually(lambda: _has_jobs(stored_jobs))
+        await eventually(lambda: has_jobs(stored_jobs))
 
     [buried] = await stored_jobs()
     assert (buried.kind, buried.status, buried.payload) == (
@@ -257,7 +260,7 @@ async def test_a_message_its_types_service_did_not_send_is_refused_before_its_id
             )
 
     assert await stored_jobs() == []
-    assert await _count(sessions, ReceivedMessageRecord) == 0
+    assert await count_received(sessions) == 0
 
 
 @pytest.mark.parametrize(
@@ -281,7 +284,7 @@ async def test_a_delivery_its_types_service_did_not_send_is_kept_as_a_dead_job(
     handled: list[Payload] = []
     forged = Envelope(id=uuid4(), type=message_type, time=datetime.now(UTC), data={"number": 1})
     real = Envelope(id=forged.id, type="test.ping", time=datetime.now(UTC), data={"number": 2})
-    await _bind(rabbitmq_url, queue, ["test.ping", "other.ping"])
+    await declare_queue(rabbitmq_url, queue, "test.ping", "other.ping")
 
     async with running(_consumer(database_url, rabbitmq_url, queue, handled)):
         await _deliver(
@@ -337,7 +340,9 @@ async def test_requeuing_a_buried_delivery_never_lets_in_a_message_its_sender_co
         )
 
     ran = await run_next_job(
-        sessions, {UNREADABLE: receive_again, "test.ping": _recorder(handled)}, datetime.now(UTC)
+        sessions,
+        {UNREADABLE: receive_again, "test.ping": envelope_recorder(handled)},
+        datetime.now(UTC),
     )
 
     [job] = await stored_jobs()
@@ -345,7 +350,7 @@ async def test_requeuing_a_buried_delivery_never_lets_in_a_message_its_sender_co
     assert handled == []
     assert (job.kind, job.status, job.attempts) == (UNREADABLE, JobStatus.QUEUED, 1)
     assert "Only test sends test.ping; this one came from other." in (job.last_error or "")
-    assert await _count(sessions, ReceivedMessageRecord) == 0
+    assert await count_received(sessions) == 0
 
 
 async def test_a_buried_delivery_that_can_be_read_after_a_fix_is_received_once_requeued(
@@ -373,7 +378,7 @@ async def test_a_buried_delivery_that_can_be_read_after_a_fix_is_received_once_r
 
     async with running(_consumer(database_url, rabbitmq_url, queue, handled)):
         await eventually(lambda: _was_handled(handled))
-        await eventually(lambda: _queue_is_empty(stored_jobs))
+        await eventually(lambda: has_no_jobs(stored_jobs))
 
     assert [payload["id"] for payload in handled] == [str(envelope.id)]
 
@@ -410,7 +415,7 @@ async def test_a_delivery_rabbitmq_dead_lettered_is_kept_as_a_dead_job_without_a
                 body = genuine.model_dump_json().encode()
                 message = Message(body, message_id=str(genuine.id), user_id=SENDER)
                 await channel.default_exchange.publish(message, routing_key=parking)
-            await eventually(lambda: _has_jobs(stored_jobs))
+            await eventually(lambda: has_jobs(stored_jobs))
     finally:
         async with await aio_pika.connect(rabbitmq_url) as connection:
             await (await connection.channel()).queue_delete(parking)
@@ -444,37 +449,11 @@ async def _do_nothing(*_: object) -> None:
     pass
 
 
-def _recorder(handled: list[Payload]) -> Handler:
-    async def record(session: AsyncSession, payload: Payload, now: datetime) -> None:
-        handled.append(payload)
-
-    return record
-
-
 def _consumer(database_url: str, rabbitmq_url: str, queue: str, handled: list[Payload]) -> Worker:
     """A worker that receives test.ping messages and records each one it handles."""
-    messaging = Messaging(rabbitmq_url, queue, {"test.ping": _recorder(handled)}, publishes=False)
-
-    async def run(stopping: asyncio.Event) -> None:
-        await run_worker(
-            database_url=database_url,
-            jobs={},
-            longest_job=timedelta(0),
-            daily=[],
-            messaging=messaging,
-            stopping=stopping,
-        )
-
-    return run
-
-
-async def _bind(
-    rabbitmq_url: str, queue: str, message_types: Collection[str] = ("test.ping",)
-) -> None:
-    """Declare the test's queue and bind it to the types given, as the broker does from its
-    definitions: again once a test deleted it, or to more types than the fixture's one."""
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), queue, message_types)
+    messages = {"test.ping": envelope_recorder(handled)}
+    messaging = Messaging(rabbitmq_url, queue, messages, publishes=False)
+    return make_worker(database_url, messaging=messaging)
 
 
 async def _deliver(
@@ -494,19 +473,7 @@ async def _deliver(
 
 
 async def _no_messages_left(rabbitmq_url: str, queue: str) -> bool:
-    """Whether the queue holds nothing ready for a consumer. A delivery that a consumer holds,
-    unacknowledged, is not ready; one it gave back, or that a closed connection returned, is."""
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        declared = await (await connection.channel()).declare_queue(queue, passive=True)
-        result = declared.declaration_result
-        return result is not None and result.message_count == 0
-
-
-async def _ready(rabbitmq_url: str, queue: str) -> int:
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        declared = await (await connection.channel()).declare_queue(queue, passive=True)
-        result = declared.declaration_result
-        return 0 if result is None else result.message_count or 0
+    return await messages_ready(rabbitmq_url, queue) == 0
 
 
 async def _is_consumed(rabbitmq_url: str, queue: str) -> bool:
@@ -526,16 +493,3 @@ async def _was_handled(handled: list[Payload]) -> bool:
 
 async def _handled_twice(handled: list[Payload]) -> bool:
     return len(handled) == 2
-
-
-async def _queue_is_empty(stored_jobs: StoredJobs) -> bool:
-    return not await stored_jobs()
-
-
-async def _has_jobs(stored_jobs: StoredJobs) -> bool:
-    return bool(await stored_jobs())
-
-
-async def _count(sessions: Sessions, record: type[ReceivedMessageRecord]) -> int:
-    async with sessions() as session:
-        return await session.scalar(select(func.count()).select_from(record)) or 0

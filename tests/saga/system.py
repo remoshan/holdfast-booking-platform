@@ -272,6 +272,11 @@ class System:
         )
         return Booker(self._api, headers, organisation["id"], room["id"])
 
+    async def check_health(self) -> None:
+        """Ask the API for its health, as a proxy in front of it does all the time."""
+        response = await self._api.get("/health")
+        assert response.status_code == 200, response.text
+
     async def replay_dead_jobs(self, service: Service) -> None:
         """Run each of the service's dead jobs again, with the README's statement."""
         async with self._engines[service].begin() as connection:
@@ -480,8 +485,16 @@ class System:
                 settings = BookingsSettings(database_url=url, rabbitmq_url=broker)
                 await bookings_worker.run_worker(settings, self._stopping)
             case Service.PAYMENTS:
+                # The provider's trouble is pinned off, whatever the shell exports for trying
+                # failures out.
                 await payments_worker.run_worker(
-                    PaymentsSettings(database_url=url, rabbitmq_url=broker), self._stopping
+                    PaymentsSettings(
+                        database_url=url,
+                        rabbitmq_url=broker,
+                        provider_delay_seconds=0,
+                        provider_failure_rate=0,
+                    ),
+                    self._stopping,
                 )
             case Service.NOTIFICATIONS:
                 await notifications_worker.run_worker(

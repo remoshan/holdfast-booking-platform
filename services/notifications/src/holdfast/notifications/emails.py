@@ -84,7 +84,7 @@ def payment_failed(event: PaymentFailed) -> Email:
         event,
         "payment_failed",
         "Payment failed",
-        "Your payment was declined, so this booking was not made and nothing was charged:",
+        "The payment was declined, so this booking was not made and nothing was charged:",
         [f"Price: {format_amount(event.price, event.currency)}"],
         "If you still want it, please book it again.\n\n",
     )
@@ -95,7 +95,7 @@ def refund_issued(event: RefundIssued) -> Email:
         event,
         "refund_issued",
         "Refund issued",
-        "Your payment for this booking has been refunded in full:",
+        "The payment for this booking has been refunded in full:",
         [f"Refunded: {format_amount(event.amount, event.currency)}"],
         "",
     )
@@ -138,7 +138,8 @@ def _email(
     timezone = ZoneInfo(event.timezone)
     start = event.start.astimezone(timezone)
     end = event.end.astimezone(timezone)
-    # A name may contain line breaks, but an email header must stay on one line.
+    # The API refuses line breaks in names now, but one stored before may hold some, and an email
+    # header must stay on one line.
     resource_name = " ".join(event.resource_name.split())
     lines = [
         resource_name,

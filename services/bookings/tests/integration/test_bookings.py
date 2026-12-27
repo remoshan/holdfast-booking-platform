@@ -607,7 +607,10 @@ async def test_a_booking_at_either_end_of_the_calendar_is_invalid_input(
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert response.json()["errors"] == [
-        {"detail": "start and end must fall between the years 1 and 9999.", "pointer": "#"}
+        {
+            "detail": "start and end must fall between 0001-01-02 and 9999-12-30, in UTC.",
+            "pointer": "#",
+        }
     ]
 
 

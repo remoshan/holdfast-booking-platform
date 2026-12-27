@@ -1,4 +1,4 @@
-"""Expected failures raised by the domain and services; the API maps each one to an HTTP problem."""
+"""Expected failures, whichever layer raises them; the API maps each one to an HTTP problem."""
 
 from uuid import UUID
 

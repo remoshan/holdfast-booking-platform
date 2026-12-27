@@ -97,9 +97,10 @@ services:
 
   # Carries the messages between services. It declares the exchange, the services' queues and
   # their bindings from deploy/rabbitmq. Each service logs in as a user of its own, which may only
-  # read from its queue and publish its own types, and a service accepts each type of message only
-  # from the user named like the service that sends it. Its management UI, on this machine only,
-  # shows the queues and the messages waiting in them, to the administrator, holdfast.
+  # read from its queue and, if the service sends messages, publish its own types, and a service
+  # accepts each type of message only from the user named like the service that sends it. Its
+  # management UI, on this machine only, shows the queues and the messages waiting in them, to the
+  # administrator, holdfast.
   rabbitmq:
     image: rabbitmq:4.4-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
     # The node takes its name, and with it the folder its data lives in, from the hostname.

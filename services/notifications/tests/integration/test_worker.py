@@ -2,14 +2,13 @@
 as emails, received by the worker logged in as the service's own user."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 import aio_pika
 import pytest
-from aio_pika.abc import AbstractChannel
 
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.outbox import get_exchange
@@ -29,18 +28,7 @@ type BrokerUrl = Callable[[str], str]
 WAIT_SECONDS = 30
 
 
-@pytest.fixture
-async def channel(rabbitmq_url: BrokerUrl) -> AsyncIterator[AbstractChannel]:
-    """A channel to the broker as its administrator. The service's queue, which the broker's
-    definitions declare and bind, is emptied afterwards."""
-    async with await aio_pika.connect(rabbitmq_url("holdfast")) as connection:
-        channel = await connection.channel()
-        yield channel
-        await (await channel.get_queue(worker.QUEUE)).purge()
-
-
 async def test_a_confirmation_delivered_twice_is_emailed_once(
-    channel: AbstractChannel,
     database_url: str,
     rabbitmq_url: BrokerUrl,
     mailer: Mailer,

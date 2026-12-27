@@ -1,4 +1,4 @@
-"""Every error leaves the API as an RFC 9457 problem details document."""
+"""Every error leaves the API as an RFC 9457 problem details document, except /health's own 503."""
 
 import logging
 from collections.abc import Callable, Coroutine, Mapping
@@ -189,6 +189,10 @@ def _database_unavailable(error: Exception) -> bool:
 def _field_error(error: Mapping[str, Any]) -> dict[str, str]:
     """Point at the invalid input: a JSON pointer into the body, or a parameter or header name."""
     source, *path = error["loc"]
+    if error["type"] == "json_invalid":
+        path = []  # How far the body could be read as JSON, not a place in it.
+    elif path[-1:] == ["[key]"] and error["type"] in {"enum", "string_unicode"}:
+        path.pop()  # Pydantic's mark for an invalid key. A field of that name has other errors.
     cause = error.get("ctx", {}).get("error")
     detail = str(cause) if error["type"] == "value_error" and cause else error["msg"]
     if source == "body":

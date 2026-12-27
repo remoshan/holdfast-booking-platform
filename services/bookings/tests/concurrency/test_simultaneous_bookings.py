@@ -22,11 +22,6 @@ SIMULTANEOUS_REQUESTS = 50
 POOLED_CONNECTIONS = 5  # SQLAlchemy's default pool_size: idle connections the pool keeps open
 
 
-def _clock(minutes_after_opening: int) -> str:
-    hours, minutes = divmod(8 * 60 + minutes_after_opening, 60)
-    return f"{hours:02}:{minutes:02}"
-
-
 async def _open_pooled_connections(client: AsyncClient) -> None:
     """Connect before the race, as a running server would have.
 
@@ -79,11 +74,9 @@ async def test_simultaneous_retries_with_one_idempotency_key_make_one_booking(
 
 
 async def test_simultaneous_requests_for_different_slots_all_succeed(
-    client: AsyncClient, book: Book, members: Members
+    client: AsyncClient, book: Book, slots: list[tuple[str, str]], members: Members
 ) -> None:
     """Each from a member of its own, so that they reach the INSERT together."""
-    # Forty back-to-back 15-minute slots fill the 08:00 to 18:00 opening hours exactly.
-    slots = [(_clock(offset), _clock(offset + 15)) for offset in range(0, 10 * 60, 15)]
     racers = await members(len(slots))
     await _open_pooled_connections(client)
 

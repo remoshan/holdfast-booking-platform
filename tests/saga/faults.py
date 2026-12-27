@@ -211,26 +211,23 @@ class MessageTap:
         monkeypatch.setattr(outbox, "_publish", tapped)
 
 
-async def publish_as(
-    rabbitmq_url: Callable[[str], str], sender: str, messages: Iterable[Envelope]
-) -> None:
-    """Publish each message straight to the exchange as `sender`, logged in as that user: RabbitMQ
+async def publish_as(rabbitmq_url: Callable[[str], str], sender: str, message: Envelope) -> None:
+    """Publish a message straight to the exchange as `sender`, logged in as that user: RabbitMQ
     lets a message name no other as its sender. `rabbitmq_url` gives the broker's URL for a
     user."""
     async with await aio_pika.connect(rabbitmq_url(sender)) as connection:
         exchange = await outbox.get_exchange(await connection.channel())
-        for message in messages:
-            await exchange.publish(
-                Message(
-                    message.model_dump_json().encode(),
-                    message_id=str(message.id),
-                    type=message.type,
-                    content_type="application/json",
-                    delivery_mode=DeliveryMode.PERSISTENT,
-                    user_id=sender,
-                ),
-                routing_key=message.type,
-            )
+        await exchange.publish(
+            Message(
+                message.model_dump_json().encode(),
+                message_id=str(message.id),
+                type=message.type,
+                content_type="application/json",
+                delivery_mode=DeliveryMode.PERSISTENT,
+                user_id=sender,
+            ),
+            routing_key=message.type,
+        )
 
 
 async def deliver_again(rabbitmq_url: Callable[[str], str], messages: Iterable[Envelope]) -> None:
@@ -238,4 +235,4 @@ async def deliver_again(rabbitmq_url: Callable[[str], str], messages: Iterable[E
     after the first, once the receiver's inbox had forgotten it."""
     for message in messages:
         copy = message.model_copy(update={"id": uuid4(), "time": datetime.now(UTC)})
-        await publish_as(rabbitmq_url, sender_of(copy.type), [copy])
+        await publish_as(rabbitmq_url, sender_of(copy.type), copy)

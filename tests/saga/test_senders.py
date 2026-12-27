@@ -48,7 +48,7 @@ async def test_a_charge_outcome_the_payments_service_did_not_send_settles_nothin
         data={"organisation_id": booking["organisation_id"], "booking_id": booking["id"]},
     )
 
-    await publish_as(system.infrastructure.rabbitmq_url, "bookings", [forged])
+    await publish_as(system.infrastructure.rabbitmq_url, "bookings", forged)
     await system.eventually(lambda: _forgery_is(system, "dead"), "the forgery to be buried")
     await system.replay_dead_jobs(Service.BOOKINGS)
     await system.eventually(lambda: _forgery_is(system, "queued"), "the replay to fail")

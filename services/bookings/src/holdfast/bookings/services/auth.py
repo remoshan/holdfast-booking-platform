@@ -1,5 +1,5 @@
-"""Use cases for accounts: registering, logging in, refreshing tokens, logging out, changing the
-password and logging out everywhere.
+"""Use cases for accounts: registering, verifying the email address, logging in, refreshing
+tokens, logging out, changing the password and logging out everywhere.
 
 They log the security events among them: each registration, email address verified, login,
 failed or not, logout, used refresh token sent again, password change, refused or not, and

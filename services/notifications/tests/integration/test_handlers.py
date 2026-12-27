@@ -49,7 +49,7 @@ type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
         ),
     ],
 )
-async def test_each_event_is_emailed_to_the_booker(
+async def test_each_booking_event_is_emailed_to_the_booker(
     sessions: Sessions,
     mailer: Mailer,
     inbox: Inbox,
@@ -124,7 +124,6 @@ async def test_a_verification_link_that_expired_before_it_could_be_sent_is_dropp
 
 def _verification(expires_at: datetime) -> Json:
     return {
-        "user_id": str(uuid4()),
         "recipient": "bea@example.com",
         "link": "http://127.0.0.1:8000/auth/verify-email?token=abc",
         "expires_at": expires_at.isoformat(),

@@ -14,6 +14,7 @@ dependencies = [
     "holdfast-messaging",
     "holdfast-observability",
     "opentelemetry-api>=1.46.1",
+    "pydantic>=2.14.2",
     "pydantic-settings>=2.16.2",
     "pyjwt>=2.15.1",
     "redis>=8.2.0",
@@ -42,12 +43,12 @@ script_location = "%(here)s/migrations"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src", "tests", "migrations", "scripts"]
-# Name modules after their path (tests.unit.conftest), so the two conftest.py files don't clash.
+# Name modules after their path (tests.unit.conftest), so the conftest.py files don't clash.
 mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The other parts of the holdfast namespace are roots too, so that contracts can forbid them by
+# The other services and the messaging library are roots too, so that contracts can forbid them by
 # name: seen from the booking service alone, they are part of an external namespace that
 # import-linter cannot see into.
 root_packages = [

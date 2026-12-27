@@ -1,14 +1,17 @@
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import pytest
+from argon2 import PasswordHasher, profiles
 from fastapi import FastAPI, status
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
+from holdfast.bookings.core import security
 from holdfast.bookings.core.security import SIGN_IN_LIFETIME, hash_random_token, verify_password
 from holdfast.bookings.repositories import users
 from holdfast.bookings.repositories.records import RefreshTokenRecord
@@ -75,6 +78,23 @@ async def test_log_in(anonymous_client: AsyncClient, user: Json) -> None:
     assert tokens["access_token"]
     assert tokens["refresh_token"]
     assert response.headers["Cache-Control"] == "no-store"
+
+
+async def test_logging_in_rehashes_a_password_hashed_with_other_settings(
+    app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As the first login after Argon2's settings change does. The new hash lets its user in
+    too."""
+    changed = PasswordHasher.from_parameters(replace(profiles.CHEAPEST, time_cost=2))
+    monkeypatch.setattr(security, "_password_hasher", changed)
+    credentials = {"email": user["email"], "password": PASSWORD}
+
+    logins = [await anonymous_client.post("/auth/login", json=credentials) for _ in range(2)]
+
+    async with app.state.sessions() as session:
+        stored = await users.password_hash_of(session, UUID(user["id"]))
+    assert [login.status_code for login in logins] == [200, 200]
+    assert not changed.check_needs_rehash(stored)
 
 
 @pytest.mark.parametrize(

@@ -56,7 +56,7 @@ class BookingRequest(RequestSchema):
         except OverflowError:
             period = None
         if period is None or period.start < _EARLIEST or period.end > _LATEST:
-            raise ValueError("start and end must fall between the years 1 and 9999.")
+            raise ValueError("start and end must fall between 0001-01-02 and 9999-12-30, in UTC.")
         return self
 
     def to_period(self) -> Period:
@@ -107,7 +107,7 @@ class PaymentRequest(RequestSchema):
         max_length=255,
         pattern=r"^[A-Za-z0-9_]+$",
         description=(
-            "The token the payment provider's checkout gave the booker. Card details never reach"
+            "The token the payment provider's checkout gave whoever pays. Card details never reach"
             " Holdfast. The simulated provider charges pm_card_ok and declines pm_card_declined;"
             " pm_card_slow is charged, but answers too late the first time."
         ),
@@ -129,9 +129,9 @@ async def book_resource(
     """Book the resource for the caller. A booking that costs something is held for 10 minutes
     and must be paid for within them, or it expires and frees the slot. A booker whose email
     address is not verified yet is refused with 403 (email-not-verified); POST
-    /auth/verification-email sends them a new link. Too many booking requests by one member are
+    /auth/verification-email sends them a new link. Too many booking requests by one user are
     refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_MEMBER, str(actor_id))
+    await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_USER, str(actor_id))
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )

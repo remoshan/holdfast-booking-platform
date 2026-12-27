@@ -1,7 +1,8 @@
-"""The worker every service runs, as many instances side by side as it likes: its job loop and its
-daily housekeeping, and, for a service that talks to RabbitMQ, the relay that sends its messages
-and the consumer that receives them. Only as many relays and consumers reach RabbitMQ as the
-broker lets the service's user connect; the others keep trying, while their job loops run.
+"""The worker every service runs, as many instances side by side as it likes: its job loop, its
+daily housekeeping, the consumer that receives messages from the service's queue and, if the
+service sends any, the relay that publishes them from its outbox. Only as many relays and consumers
+reach RabbitMQ as the broker lets the service's user connect; the others keep trying, while their
+job loops run.
 
 Each loop carries on after an error, so the job loop never depends on RabbitMQ: while the broker
 is away, a service keeps running its jobs, and its messages wait in its outbox and in its queue.
@@ -66,7 +67,7 @@ async def run_worker(
     jobs: Mapping[str, Handler],
     longest_job: timedelta,
     daily: Sequence[DailyTask],
-    messaging: Messaging | None,
+    messaging: Messaging,
     stopping: asyncio.Event,
 ) -> None:
     """Run a service's worker until `stopping` is set, then let each loop finish what it holds:
@@ -75,14 +76,10 @@ async def run_worker(
 
     `jobs` has a handler for each kind of the service's own jobs, and `longest_job` is how long
     the slowest of them, or of its message handlers, can take."""
-    handlers = dict(jobs)
-    chores = [delete_old_dead_jobs, *daily]
-    if messaging is not None and messaging.messages:
-        if clashes := handlers.keys() & messaging.messages.keys():
-            raise ValueError(f"Both a job kind and a message type: {', '.join(sorted(clashes))}.")
-        handlers |= messaging.messages
-        handlers[UNREADABLE] = receive_again
-        chores.insert(0, forget_received)
+    if clashes := jobs.keys() & messaging.messages.keys():
+        raise ValueError(f"Both a job kind and a message type: {', '.join(sorted(clashes))}.")
+    handlers = {**jobs, **messaging.messages, UNREADABLE: receive_again}
+    chores = [forget_received, delete_old_dead_jobs, *daily]
     limit = idle_in_transaction_limit(longest_job)
     engine = create_async_engine(
         database_url,
@@ -107,21 +104,19 @@ async def run_worker(
             if not await relay(sessions, exchange, sender, stopping):
                 await _sleep(POLL_INTERVAL, stopping)
 
+    async def consume_queue(connection: AbstractConnection) -> None:
+        await consume(connection, sessions, messaging.queue, stopping)
+
     logger.info("The worker is running")
     try:
         async with asyncio.TaskGroup() as group:
             group.create_task(_run_jobs(sessions, handlers, stopping))
             group.create_task(_run_daily(sessions, chores, stopping))
-            if messaging is not None and messaging.publishes:
+            if messaging.publishes:
                 group.create_task(
                     _keep_connected("relay", messaging.rabbitmq_url, relay_outbox, stopping)
                 )
-            if messaging is not None and messaging.messages:
-                queue = messaging.queue
-
-                async def consume_queue(connection: AbstractConnection) -> None:
-                    await consume(connection, sessions, queue, stopping)
-
+            if messaging.messages:
                 group.create_task(
                     _keep_connected("consumer", messaging.rabbitmq_url, consume_queue, stopping)
                 )
@@ -185,7 +180,7 @@ async def _keep_connected(
 ) -> None:
     """Do `work` on a connection to RabbitMQ, and connect again whenever it fails or the connection
     closes, until told to stop. Every new connection looks the exchange up, or subscribes to the
-    queue, again; a broker that lost either is refused until its definitions declare it again."""
+    queue, again; a broker that lost either refuses, until its definitions declare it again."""
     while not stopping.is_set():
         try:
             async with await aio_pika.connect(
@@ -200,7 +195,7 @@ async def _keep_connected(
                 raise
             logger.warning("The %s's connection to RabbitMQ went silent; connecting again", name)
         except Exception:
-            logger.exception("The %s lost RabbitMQ; connecting again shortly", name)
+            logger.exception("The %s hit an error; connecting to RabbitMQ again shortly", name)
         else:
             if stopping.is_set():
                 return

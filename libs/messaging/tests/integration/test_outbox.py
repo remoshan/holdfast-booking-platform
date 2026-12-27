@@ -11,24 +11,28 @@ import aio_pika
 import pytest
 from aio_pika import DeliveryMode
 from aio_pika.abc import AbstractExchange, AbstractIncomingMessage
-from pydantic import BaseModel
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
 
 from holdfast.messaging import outbox
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.inbox import receive
 from holdfast.messaging.outbox import get_exchange, publish, relay
-from holdfast.messaging.records import OutboxRecord, ReceivedMessageRecord
-from tests.support import SENDER, WAIT_SECONDS, Count, FaultyLink, StoredJobs, declare_queue
+from holdfast.messaging.records import OutboxRecord
+from tests.support import (
+    SENDER,
+    WAIT_SECONDS,
+    Count,
+    FaultyLink,
+    Ping,
+    Sessions,
+    StoredJobs,
+    count_received,
+    declare_queue,
+    relay_once,
+    take_all,
+)
 
 pytestmark = pytest.mark.anyio
-
-type Sessions = async_sessionmaker[AsyncSession]
-
-
-class Ping(BaseModel):
-    number: int
 
 
 async def test_a_message_is_sent_only_if_its_transaction_commits(
@@ -41,9 +45,9 @@ async def test_a_message_is_sent_only_if_its_transaction_commits(
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=2))
 
-    published = await _relay(sessions, rabbitmq_url)
+    published = await relay_once(sessions, rabbitmq_url)
 
-    [message] = await _take_all(rabbitmq_url, queue)
+    [message] = await take_all(rabbitmq_url, queue)
     envelope = Envelope.model_validate_json(message.body)
     assert published == 1
     assert (envelope.type, envelope.data) == ("test.ping", {"number": 2})
@@ -81,10 +85,10 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
         await publish(session, "test.ping", Ping(number=1))
 
     with pytest.raises(ConnectionError):
-        await _relay(sessions, rabbitmq_url)
+        await relay_once(sessions, rabbitmq_url)
     rows_after_the_lost_commit = await outbox_rows()
-    await _relay(sessions, rabbitmq_url)
-    copies = await _take_all(rabbitmq_url, queue)
+    await relay_once(sessions, rabbitmq_url)
+    copies = await take_all(rabbitmq_url, queue)
     for copy in copies:
         async with sessions() as session, session.begin():
             await receive(session, copy.body, copy.user_id, datetime.now(UTC))
@@ -93,7 +97,7 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     assert len(copies) == 2
     assert len({copy.message_id for copy in copies}) == 1
     assert [job.payload["data"] for job in await stored_jobs()] == [{"number": 1}]
-    assert await _count(sessions, ReceivedMessageRecord) == 1
+    assert await count_received(sessions) == 1
     assert await outbox_rows() == 0
 
 
@@ -115,7 +119,7 @@ async def test_a_confirm_that_aiormq_gave_up_on_rolls_the_page_back_as_a_lost_co
         await publish(session, "test.ping", Ping(number=1))
 
     with pytest.raises(ConnectionError):
-        await _relay(sessions, rabbitmq_url)
+        await relay_once(sessions, rabbitmq_url)
 
     assert await outbox_rows() == 1
 
@@ -135,12 +139,12 @@ async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
             await publish(session, "test.unbound", Ping(number=number))
         await publish(session, "test.ping", Ping(number=3))
 
-    first_pass = await _relay(sessions, rabbitmq_url)
-    routed_at_once = await _take_all(rabbitmq_url, queue)
+    first_pass = await relay_once(sessions, rabbitmq_url)
+    routed_at_once = await take_all(rabbitmq_url, queue)
     waiting = await outbox_rows()
-    await _bind(rabbitmq_url, queue, "test.unbound")
-    second_pass = await _relay(sessions, rabbitmq_url)
-    routed_later = await _take_all(rabbitmq_url, queue)
+    await declare_queue(rabbitmq_url, queue, "test.unbound")
+    second_pass = await relay_once(sessions, rabbitmq_url)
+    routed_later = await take_all(rabbitmq_url, queue)
 
     assert (first_pass, waiting, second_pass) == (1, 3, 3)
     assert _numbers(routed_at_once) == [3]
@@ -171,7 +175,7 @@ async def test_a_relay_logged_in_as_another_service_leaves_its_messages_waiting(
 
     assert published == 0
     assert await outbox_rows() == 1
-    assert await _take_all(rabbitmq_url, queue) == []
+    assert await take_all(rabbitmq_url, queue) == []
     assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
         (
             logging.ERROR,
@@ -205,42 +209,16 @@ async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_
         rows_while_silent = await outbox_rows()
         open_transactions = await _idle_in_transaction(sessions)
         rabbitmq_link.restore()
-    published_later = await _relay(sessions, rabbitmq_url)
+    published_later = await relay_once(sessions, rabbitmq_url)
 
     assert (rows_while_silent, open_transactions) == (1, 0)
     assert published_later == 1
-    assert _numbers(await _take_all(rabbitmq_url, queue))[-1:] == [1]
+    assert _numbers(await take_all(rabbitmq_url, queue))[-1:] == [1]
     assert await outbox_rows() == 0
-
-
-async def _relay(sessions: Sessions, rabbitmq_url: str) -> int:
-    """One pass of the relay, on a connection of its own."""
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        exchange = await get_exchange(await connection.channel(on_return_raises=True))
-        return await relay(sessions, exchange, SENDER, asyncio.Event())
-
-
-async def _bind(rabbitmq_url: str, queue: str, *message_types: str) -> None:
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), queue, message_types)
-
-
-async def _take_all(rabbitmq_url: str, queue: str) -> list[AbstractIncomingMessage]:
-    messages = []
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        declared = await (await connection.channel()).get_queue(queue)
-        while (message := await declared.get(no_ack=True, fail=False)) is not None:
-            messages.append(message)
-    return messages
 
 
 def _numbers(messages: list[AbstractIncomingMessage]) -> list[int]:
     return [Envelope.model_validate_json(message.body).data["number"] for message in messages]
-
-
-async def _count(sessions: Sessions, record: type[ReceivedMessageRecord]) -> int:
-    async with sessions() as session:
-        return await session.scalar(select(func.count()).select_from(record)) or 0
 
 
 async def _idle_in_transaction(sessions: Sessions) -> int:

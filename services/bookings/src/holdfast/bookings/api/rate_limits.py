@@ -1,6 +1,6 @@
 """How often a client may register or log in, a user change their password or ask for a
 verification email, a sign-in refresh its tokens, a client or a user add members or create
-organisations, locations and resources, or a member book, before the API answers 429 Too Many
+organisations, locations and resources, or a user book, before the API answers 429 Too Many
 Requests, with Retry-After saying how many seconds to wait.
 
 The limits on registering, logging in, changing the password, verification emails and adding
@@ -27,10 +27,8 @@ REGISTRATION_PER_CLIENT = RateLimit(
 )
 """Stops one client creating accounts by the thousand, and tying up the threads that hash
 passwords, which logging in waits on too."""
-BOOKING_PER_MEMBER = RateLimit(
-    "booking-member", hits=20, window=timedelta(minutes=1), fails_open=True
-)
-"""Stops one member flooding resources with bookings, and so with holds."""
+BOOKING_PER_USER = RateLimit("booking-user", hits=20, window=timedelta(minutes=1), fails_open=True)
+"""Stops one user flooding resources with bookings, and so with holds."""
 PASSWORD_CHANGE_PER_USER = RateLimit(
     "password-change-user", hits=10, window=timedelta(minutes=15), fails_open=False
 )

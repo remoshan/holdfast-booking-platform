@@ -60,7 +60,8 @@ async def test_a_password_matches_only_its_own_hash() -> None:
 
 @pytest.mark.anyio
 async def test_a_missing_hash_never_matches() -> None:
-    assert not await verify_password(None, PASSWORD)
+    """Not even the password that the stand-in hash is made from."""
+    assert not await verify_password(None, "a password that belongs to no account")
 
 
 @pytest.mark.anyio

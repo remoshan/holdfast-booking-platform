@@ -1,6 +1,6 @@
-"""Security events: each login, failed or not, registration, logout, password change and reuse
-of a spent refresh token leaves a log line that names users and sign-ins by id, and never an email
-address or a password, and that names the client of its request."""
+"""Security events: each login, failed or not, registration, verified email address, logout,
+password change and reuse of a spent refresh token leaves a log line that names users and sign-ins
+by id, and never an email address or a password, and that names the client of its request."""
 
 import json
 import logging
