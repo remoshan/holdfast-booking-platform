@@ -13,7 +13,7 @@ dependencies = [
     "holdfast-observability",
     "pydantic>=2.14.2",
     "pydantic-settings>=2.16.2",
-    "sqlalchemy[asyncio]>=2.1.6",
+    "sqlalchemy[asyncio]>=2.1.10",
     "tzdata>=2026.6",
 ]
 
