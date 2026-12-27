@@ -1,7 +1,9 @@
 """Fixtures for the suites that run against Postgres: a disposable database migrated to head and
-emptied after every test, signed-in clients, and factories for the entities most tests need."""
+emptied after every test, a Redis for the rate limits, emptied likewise, signed-in clients, and
+factories for the entities most tests need."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import count
@@ -16,25 +18,34 @@ from alembic.config import Config
 from argon2 import PasswordHasher, profiles
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import Connection, inspect, select, text
+from redis.asyncio import Redis
+from sqlalchemy import Connection, delete, inspect, make_url, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 
-from holdfast.bookings.core import security
+from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.main import create_app
 from holdfast.bookings.repositories.records import Base
-from holdfast.bookings.services import jobs, payments
+from holdfast.bookings.services import events, jobs, payments
 from holdfast.messaging import inbox
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord, OutboxRecord
 
 WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
 """What the worker runs: the service's own jobs, and the payments service's outcomes."""
-POSTGRES_IMAGE = "postgres:18-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[REDIS_IMAGE] = set(re.findall(r"image: (redis:\S+)", COMPOSE))
+POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
 JWT_SECRET = "a-secret-used-only-by-the-test-suite"
+PUBLIC_URL = "http://test"
+"""Where the suite's apps say clients reach them: the clients' own base URL, so that a link the
+API emails opens through them."""
 PASSWORD = "correct horse battery staple"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -53,35 +64,79 @@ def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(security, "_password_hasher", cheapest)
 
 
+@pytest.fixture(autouse=True)
+def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
+    connection through Docker on a busy machine can take longer, which would fail a test for
+    the machine's sake, so the suite gives Redis a few seconds."""
+    monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
+
+
 @pytest.fixture(scope="session")
-def database_url() -> Iterator[str]:
-    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
+def superuser_url() -> Iterator[str]:
+    """The test database, with the two roles deploy/postgres gives a service, migrated to head by
+    its owner. Only what the suite does to the database itself connects as the superuser."""
+    container = (
+        PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
+        .with_volume_mapping(POSTGRES_ROLES, "/docker-entrypoint-initdb.d/roles.sql")
+        .with_env("OWNER_PASSWORD", "owner")
+        .with_env("APP_PASSWORD", "app")
+    )
+    with container as postgres:
         url = postgres.get_connection_url()
         command.upgrade(_alembic_config(url), "head")
         yield url
 
 
+@pytest.fixture(scope="session")
+def owner_url(superuser_url: str) -> str:
+    """The database as its migrations connect to it: as the role that owns it."""
+    return _as_role("owner", superuser_url)
+
+
+@pytest.fixture(scope="session")
+def database_url(superuser_url: str) -> str:
+    """The database as the API and the worker connect to it: as the role that may only read and
+    write rows."""
+    return _as_role("app", superuser_url)
+
+
+def _as_role(role: str, superuser_url: str) -> str:
+    """The database's URL for its owner or its app role, whose password is its name."""
+    url = make_url(superuser_url)
+    role_url = url.set(username=f"{url.database}_{role}", password=role)
+    return role_url.render_as_string(hide_password=False)
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    with RedisContainer(REDIS_IMAGE) as redis:
+        yield f"redis://{redis.get_container_host_ip()}:{redis.get_exposed_port(redis.port)}/0"
+
+
 @pytest.fixture
-async def alembic_config(database_url: str) -> AsyncIterator[Config]:
+async def alembic_config(superuser_url: str) -> AsyncIterator[Config]:
     """Runs migrations against the test database. Alembic's env.py starts an event loop of its
     own, so async tests call its commands through asyncio.to_thread. A test that fails while
     the database is at another revision would break every test after it, so the schema is
     rebuilt from scratch afterwards."""
-    config = _alembic_config(database_url)
+    config = _alembic_config(superuser_url)
     yield config
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(superuser_url)
     try:
         async with engine.begin() as connection:
             await connection.execute(text("DROP SCHEMA public CASCADE"))
-            await connection.execute(text("CREATE SCHEMA public"))
+            # As Postgres makes it in a new database.
+            await connection.execute(text("CREATE SCHEMA public AUTHORIZATION pg_database_owner"))
+            await connection.execute(text("GRANT USAGE ON SCHEMA public TO PUBLIC"))
     finally:
         await engine.dispose()
     await asyncio.to_thread(command.upgrade, config, "head")
 
 
-def _alembic_config(database_url: str) -> Config:
+def _alembic_config(superuser_url: str) -> Config:
     config = Config(toml_file=str(PYPROJECT_PATH))
-    config.attributes["database_url"] = database_url
+    config.attributes["database_url"] = _as_role("owner", superuser_url)
     return config
 
 
@@ -90,20 +145,33 @@ def _client(app: FastAPI, headers: dict[str, str] | None = None) -> AsyncClient:
 
 
 @pytest.fixture
-async def app(database_url: str) -> AsyncIterator[FastAPI]:
-    app = create_app(ApiSettings(database_url=database_url, jwt_secret=JWT_SECRET))
+async def app(database_url: str, redis_url: str) -> AsyncIterator[FastAPI]:
+    app = create_app(
+        ApiSettings(
+            database_url=database_url,
+            jwt_secret=JWT_SECRET,
+            redis_url=redis_url,
+            public_url=PUBLIC_URL,
+        )
+    )
     async with app.router.lifespan_context(app):
         yield app
         async with app.state.engine.begin() as connection:
             await connection.run_sync(_empty_all_tables)
+    # So that the requests of one test count against no limit in the next.
+    async with Redis.from_url(redis_url) as redis:
+        await redis.flushdb()
 
 
 def _empty_all_tables(connection: Connection) -> None:
-    """Empty every table the records describe that exists. A migration test can leave the schema
-    at an older revision, without the newer tables, until its own cleanup rebuilds the schema."""
+    """Delete the rows of every table the records describe that exists, those that refer to
+    another table's first, since the API's role may not truncate one. A migration test can leave
+    the schema at an older revision, without the newer tables, until its own cleanup rebuilds
+    the schema."""
     existing = set(inspect(connection).get_table_names())
-    tables = [table.name for table in Base.metadata.sorted_tables if table.name in existing]
-    connection.execute(text(f"TRUNCATE {', '.join(tables)}"))
+    for table in reversed(Base.metadata.sorted_tables):
+        if table.name in existing:
+            connection.execute(delete(table))
 
 
 @pytest.fixture
@@ -119,12 +187,17 @@ def stored_jobs(app: FastAPI) -> Callable[[], Awaitable[list[JobRecord]]]:
 
 @pytest.fixture
 def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
-    """The messages waiting in the outbox, events and commands alike, the oldest first, each as its
-    type and data."""
+    """The messages about bookings waiting in the outbox, events and commands alike, the oldest
+    first, each as its type and data. The verification emails that registering sends are left
+    out: every user the suite registers sends one."""
 
     async def published() -> list[tuple[str, Json]]:
         async with app.state.sessions() as session:
-            rows = await session.scalars(select(OutboxRecord).order_by(OutboxRecord.id))
+            rows = await session.scalars(
+                select(OutboxRecord)
+                .where(OutboxRecord.type != events.VERIFICATION_REQUESTED)
+                .order_by(OutboxRecord.id)
+            )
             return [(row.type, row.data) for row in rows]
 
     return published
@@ -132,13 +205,14 @@ def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
 
 @pytest.fixture
 def receive(app: FastAPI) -> Callable[[str, Json, datetime], Awaitable[None]]:
-    """Store a message as the worker's consumer does when one arrives, each time as a new message,
-    so that the inbox lets every copy through."""
+    """Store a message, sent by the service its type names, as the worker's consumer does when one
+    arrives, each time as a new message, so that the inbox lets every copy through."""
 
     async def receive(message_type: str, data: Json, now: datetime) -> None:
         envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
+        body = envelope.model_dump_json().encode()
         async with app.state.sessions() as session, session.begin():
-            await inbox.receive(session, envelope.model_dump_json().encode(), now)
+            await inbox.receive(session, body, sender_of(message_type), now)
 
     return receive
 
@@ -171,13 +245,14 @@ def settle(
 
 @pytest.fixture
 async def until_a_query_waits_for_a_lock(
-    database_url: str,
+    superuser_url: str,
 ) -> AsyncIterator[Callable[..., Awaitable[None]]]:
     """Wait until a query is blocked on a lock, such as one that the test's open transaction
     holds, so the test knows a concurrent request has reached that point. Given a number, wait
     until at least that many queries are blocked. It watches on a connection of its own, so
-    requests that hold every pooled connection while they wait cannot keep it waiting too."""
-    engine = create_async_engine(database_url)
+    requests that hold every pooled connection while they wait cannot keep it waiting too, and as
+    the superuser, who sees what every role's queries wait for, a migration's among them."""
+    engine = create_async_engine(superuser_url)
 
     async def until_a_query_waits_for_a_lock(at_least: int = 1) -> None:
         async with engine.connect() as connection, asyncio.timeout(LOCK_WAIT_SECONDS):
@@ -206,20 +281,54 @@ async def anonymous_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 @pytest.fixture
 async def client_without_database() -> AsyncIterator[AsyncClient]:
     # Nothing listens on port 1, so every connection attempt fails.
-    unreachable = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast"
-    app = create_app(ApiSettings(database_url=unreachable, jwt_secret=JWT_SECRET))
+    app = create_app(
+        ApiSettings(
+            database_url="postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast",
+            jwt_secret=JWT_SECRET,
+            redis_url="redis://127.0.0.1:1/0",
+            public_url=PUBLIC_URL,
+        )
+    )
     async with app.router.lifespan_context(app), _client(app) as client:
         yield client
 
 
 @pytest.fixture
-def create_user(anonymous_client: AsyncClient) -> Factory:
-    """Register and log in a user. The result carries their tokens and an Authorization header."""
+def verification_link(app: FastAPI) -> Callable[[str], Awaitable[str]]:
+    """The latest link the API sent an address to verify it, read from the message in the outbox
+    that carries it to the notifications service."""
 
-    async def create_user(email: str = "ada@example.com") -> Json:
+    async def verification_link(email: str) -> str:
+        async with app.state.sessions() as session:
+            data = await session.scalar(
+                select(OutboxRecord.data)
+                .where(
+                    OutboxRecord.type == events.VERIFICATION_REQUESTED,
+                    OutboxRecord.data["recipient"].astext == email,
+                )
+                .order_by(OutboxRecord.id.desc())
+                .limit(1)
+            )
+        assert data is not None, f"No verification email went to {email}"
+        return str(data["link"])
+
+    return verification_link
+
+
+@pytest.fixture
+def create_user(
+    anonymous_client: AsyncClient, verification_link: Callable[[str], Awaitable[str]]
+) -> Factory:
+    """Register and log in a user, who opens the link emailed to them unless told not to. The
+    result carries their tokens and an Authorization header."""
+
+    async def create_user(email: str = "ada@example.com", verified: bool = True) -> Json:
         credentials = {"email": email, "password": PASSWORD}
         registered = await anonymous_client.post("/auth/register", json=credentials)
         assert registered.status_code == 201, registered.text
+        if verified:
+            opened = await anonymous_client.get(await verification_link(email))
+            assert opened.status_code == 200, opened.text
         tokens = (await anonymous_client.post("/auth/login", json=credentials)).json()
         account: Json = registered.json()
         return account | {

@@ -1,8 +1,9 @@
 """Persistence for users."""
 
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.bookings.domain.errors import ConflictError, NotFoundError
@@ -39,11 +40,75 @@ async def find_credentials(session: AsyncSession, email: str) -> tuple[User, str
     return None if record is None else (_to_user(record), record.password_hash)
 
 
+async def password_hash_of(session: AsyncSession, user_id: UUID) -> str:
+    password_hash: str | None = await session.scalar(
+        select(UserRecord.password_hash).where(UserRecord.id == user_id)
+    )
+    if password_hash is None:
+        raise NotFoundError("User", user_id)
+    return password_hash
+
+
+async def lock_password_hash(session: AsyncSession, user_id: UUID) -> str | None:
+    """The user's password hash, locked until the transaction ends, so that another login or
+    password change of theirs waits. Adding a row that only refers to the user, such as a booking,
+    does not."""
+    password_hash: str | None = await session.scalar(
+        select(UserRecord.password_hash)
+        .where(UserRecord.id == user_id)
+        .with_for_update(key_share=True)
+    )
+    return password_hash
+
+
 async def update_password_hash(session: AsyncSession, user_id: UUID, password_hash: str) -> None:
     await session.execute(
         update(UserRecord).where(UserRecord.id == user_id).values(password_hash=password_hash)
     )
 
 
+async def send_verification(
+    session: AsyncSession, user_id: UUID, token_hash: str, expires_at: datetime
+) -> bool:
+    """Record a new link to verify the user's email address, in place of any earlier one, so
+    that only the latest works. Return False, recording nothing, if the address is verified
+    already."""
+    sent = await session.scalar(
+        update(UserRecord)
+        .where(UserRecord.id == user_id, UserRecord.email_verified_at.is_(None))
+        .values(verification_token_hash=token_hash, verification_token_expires_at=expires_at)
+        .returning(UserRecord.id)
+    )
+    return sent is not None
+
+
+async def verify_email(
+    session: AsyncSession, token_hash: str, now: datetime
+) -> tuple[UUID, datetime] | None:
+    """Mark the email address the link was sent to as verified, and return its user and when the
+    address was verified, or None if the link is unknown, replaced by a later one, or expired
+    before it was opened. Opening it again changes nothing, even once it has expired."""
+    verified = (
+        await session.execute(
+            update(UserRecord)
+            .where(
+                UserRecord.verification_token_hash == token_hash,
+                or_(
+                    UserRecord.verification_token_expires_at > now,
+                    UserRecord.email_verified_at.is_not(None),
+                ),
+            )
+            .values(email_verified_at=func.coalesce(UserRecord.email_verified_at, now))
+            .returning(UserRecord.id, UserRecord.email_verified_at)
+        )
+    ).one_or_none()
+    return None if verified is None else (verified.id, verified.email_verified_at)
+
+
 def _to_user(record: UserRecord) -> User:
-    return User(id=record.id, email=record.email, created_at=record.created_at)
+    return User(
+        id=record.id,
+        email=record.email,
+        created_at=record.created_at,
+        email_verified_at=record.email_verified_at,
+    )

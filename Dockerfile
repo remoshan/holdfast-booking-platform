@@ -1,12 +1,13 @@
-# syntax=docker/dockerfile:1
-
 # Builds the image of one service, named by SERVICE, such as bookings:
 #   docker build --build-arg SERVICE=bookings .
 # The image installs only that service and its dependencies. Compose sets each process's command.
+# Every image it starts from is pinned by digest, which Dependabot keeps up to date.
 
-FROM python:3.14-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS builder
 ARG SERVICE
-COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /bin/uv
+COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0
 WORKDIR /app
 
@@ -21,7 +22,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable --package "holdfast-${SERVICE}"
 
 
-FROM python:3.14-slim
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 ARG SERVICE
 RUN useradd --system --no-create-home holdfast
 WORKDIR /app

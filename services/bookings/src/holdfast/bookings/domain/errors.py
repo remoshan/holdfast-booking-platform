@@ -1,4 +1,4 @@
-"""Expected failures raised by the domain and services; the API maps each one to an HTTP problem."""
+"""Expected failures, whichever layer raises them; the API maps each one to an HTTP problem."""
 
 from uuid import UUID
 
@@ -12,7 +12,13 @@ class AuthenticationError(DomainError):
 
 
 class PermissionDeniedError(DomainError):
-    """The caller belongs to the organisation, but their role does not allow the action."""
+    """The caller is known but may not do this: their role in the organisation is too low, or the
+    current password they gave is wrong."""
+
+
+class EmailNotVerifiedError(PermissionDeniedError):
+    """The caller has not yet opened a link emailed to their address, so may not book: anyone
+    can register with someone else's address, and bookings send it emails."""
 
 
 class NotFoundError(DomainError):
@@ -30,6 +36,10 @@ class InvalidBookingError(DomainError):
 
 class BookingConflictError(ConflictError):
     """The requested period overlaps an active booking of the same resource."""
+
+
+class TooManyBookingsError(ConflictError):
+    """The member already holds as many upcoming bookings in the organisation as anyone may."""
 
 
 class IdempotencyKeyReusedError(DomainError):

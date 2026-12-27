@@ -28,16 +28,14 @@ type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 RACING_WORKERS = 4
 
 
-def _clock(minutes_after_opening: int) -> str:
-    hours, minutes = divmod(8 * 60 + minutes_after_opening, 60)
-    return f"{hours:02}:{minutes:02}"
-
-
 async def test_racing_workers_run_each_job_exactly_once(
-    app: FastAPI, book: Book, free_resource: Json, published: Published
+    app: FastAPI,
+    book: Book,
+    free_resource: Json,
+    slots: list[tuple[str, str]],
+    published: Published,
 ) -> None:
-    # Forty back-to-back 15-minute slots fill the opening hours: forty reminders to send.
-    slots = [(_clock(offset), _clock(offset + 15)) for offset in range(0, 10 * 60, 15)]
+    """Forty bookings, and so forty reminders to send."""
     booked = [
         (await book(start, end, resource_id=free_resource["id"])).json() for start, end in slots
     ]
@@ -62,6 +60,7 @@ async def test_racing_workers_run_each_job_exactly_once(
 async def test_racing_workers_settle_each_payment_once_as_its_hold_runs_out(
     app: FastAPI,
     book: Book,
+    slots: list[tuple[str, str]],
     pay: Callable[..., Awaitable[Response]],
     receive: Callable[[str, Json, datetime], Awaitable[None]],
     published: Published,
@@ -70,7 +69,6 @@ async def test_racing_workers_settle_each_payment_once_as_its_hold_runs_out(
     the holds run out. Each outcome falls due with its own booking's expiry, one just before and
     the next together, so that the two race on different workers. Each booking ends confirmed if
     its hold lasted, or else expired and refunded exactly once."""
-    slots = [(_clock(offset), _clock(offset + 15)) for offset in range(0, 10 * 60, 15)]
     booked = [(await book(start, end)).json() for start, end in slots]
     for booking in booked:
         await pay(booking)

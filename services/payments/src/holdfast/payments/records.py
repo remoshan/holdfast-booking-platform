@@ -5,7 +5,7 @@ from datetime import datetime
 from enum import StrEnum, auto
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, MetaData, String, func
+from sqlalchemy import CheckConstraint, DateTime, MetaData, String, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from holdfast.messaging.records import (
@@ -14,6 +14,7 @@ from holdfast.messaging.records import (
     OutboxRecord,
     ReceivedMessageRecord,
     add_tables_to,
+    string_enum,
 )
 
 
@@ -29,7 +30,8 @@ class ChargeStatus(StrEnum):
 
 class ChargeRecord(Base):
     """The ledger: the outcome of each booking's charge, kept for good. A row is written only once
-    the provider has answered, in the transaction that sends the reply, so every row is final."""
+    the provider has answered, in the transaction that sends the reply, so no row waits for an
+    answer; a refund later changes its status."""
 
     __tablename__ = "charges"
     __table_args__ = (CheckConstraint("amount > 0", name="amount_positive"),)
@@ -38,17 +40,7 @@ class ChargeRecord(Base):
     amount: Mapped[int]
     """In minor units of the currency."""
     currency: Mapped[str] = mapped_column(String(3))
-    # Text guarded by a CHECK constraint, as the library's job statuses are.
-    status: Mapped[ChargeStatus] = mapped_column(
-        Enum(
-            ChargeStatus,
-            name="charge_status",
-            native_enum=False,
-            create_constraint=True,
-            length=32,
-            values_callable=lambda members: [member.value for member in members],
-        )
-    )
+    status: Mapped[ChargeStatus] = mapped_column(string_enum(ChargeStatus, "charge_status"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

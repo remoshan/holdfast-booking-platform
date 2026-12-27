@@ -34,17 +34,6 @@ type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
 type Wait = Callable[[], Awaitable[None]]
 
-WAIT_SECONDS = 10
-"""How long a test waits for something that should happen at once."""
-
-
-@pytest.fixture
-def worker_settings(database_url: str) -> WorkerSettings:
-    """Nothing listens at the broker's address: the worker's jobs and chores need none."""
-    return WorkerSettings(
-        database_url=database_url, rabbitmq_url="amqp://holdfast:holdfast@127.0.0.1:1/"
-    )
-
 
 async def test_a_hold_that_runs_out_expires_and_frees_its_slot(
     app: FastAPI,
@@ -253,33 +242,30 @@ async def test_a_booker_who_has_left_the_organisation_gets_no_reminder(
 
 
 async def test_the_worker_deletes_ended_sign_ins(
-    app: FastAPI, anonymous_client: AsyncClient, user: Json, worker_settings: WorkerSettings
+    app: FastAPI, anonymous_client: AsyncClient, user: Json, database_url: str
 ) -> None:
     """It does so as soon as it starts."""
     await anonymous_client.post("/auth/logout", json={"refresh_token": user["refresh_token"]})
-    assert await _count_refresh_tokens(app) == 1
+    tokens_before = await _count_refresh_tokens(app)
+    settings = WorkerSettings(
+        database_url=database_url,
+        # Nothing listens there: the worker's jobs and chores need no broker.
+        rabbitmq_url="amqp://bookings:bookings@127.0.0.1:1/",
+    )
 
-    async def purged() -> bool:
-        return await _count_refresh_tokens(app) == 0
-
-    await _run_worker_until(worker_settings, purged)
-
-    assert await _count_refresh_tokens(app) == 0
-
-
-async def _run_worker_until(settings: WorkerSettings, done: Callable[[], Awaitable[bool]]) -> None:
-    """Run the worker until `done` returns true, then stop it as a signal would."""
     stopping = asyncio.Event()
     running = asyncio.create_task(worker.run_worker(settings, stopping))
     try:
-        async with asyncio.timeout(WAIT_SECONDS):
+        async with asyncio.timeout(10):
             while True:
-                if await done():
+                if await _count_refresh_tokens(app) == 0:
                     break
                 await asyncio.sleep(0.05)
     finally:
         stopping.set()
         await running
+
+    assert tokens_before == 1
 
 
 async def _reminders_due(published: Published) -> list[Json]:

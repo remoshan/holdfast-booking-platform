@@ -47,7 +47,7 @@ class _AnswerLost(Provider):
         raise ConnectionError("The provider's answer was lost.")
 
 
-def _failing_once(provider: Provider, acted: bool) -> Provider:
+def _failing(provider: Provider, acted: bool) -> Provider:
     """A provider whose calls fail: before it does anything, or after, with the answer lost."""
     if acted:
         return _AnswerLost(provider.sessions)
@@ -170,7 +170,7 @@ async def test_a_failed_charge_attempt_is_retried_under_the_same_key(
     now = datetime.now(UTC)
     await receive(CHARGE_BOOKING, charge_command(booking_id, card), now)
 
-    await run_next_job(sessions, handlers(_failing_once(provider, acted)), now)
+    await run_next_job(sessions, handlers(_failing(provider, acted)), now)
     [failed] = await stored_jobs()
     after_failure = (await ledger(), len(await provider_books()), await published())
     await run_next_job(sessions, handlers(provider), now + FIRST_RETRY_DELAY)
@@ -288,7 +288,7 @@ async def test_a_failed_refund_attempt_is_retried_and_refunds_once(
     await run_next_job(sessions, handlers(provider), now)
     await receive(REFUND_BOOKING, about_booking(booking_id), now)
 
-    await run_next_job(sessions, handlers(_failing_once(provider, acted)), now)
+    await run_next_job(sessions, handlers(_failing(provider, acted)), now)
     [unrefunded] = await ledger()
     [after_failure] = await provider_books()
     replies_after_failure = await published()

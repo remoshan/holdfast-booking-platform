@@ -9,7 +9,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class DatabaseSettings(BaseSettings):
     """What every process needs, migrations included."""
 
-    model_config = SettingsConfigDict(frozen=True)
+    # A value the settings refuse never reaches the error, and so the log: some are secrets.
+    model_config = SettingsConfigDict(frozen=True, hide_input_in_errors=True)
 
     database_url: PostgresDsn
     """SQLAlchemy URL using the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db."""
@@ -17,7 +18,8 @@ class DatabaseSettings(BaseSettings):
 
 class WorkerSettings(DatabaseSettings):
     rabbitmq_url: AmqpDsn
-    """The broker the worker receives the booking service's events from."""
+    """The broker the worker receives the booking service's events from, logged in to as the
+    service's own user, notifications."""
     smtp_host: str = Field(min_length=1)
     """Mail server that relays the emails, such as a local Mailpit."""
     smtp_port: int = Field(ge=1, le=65535)

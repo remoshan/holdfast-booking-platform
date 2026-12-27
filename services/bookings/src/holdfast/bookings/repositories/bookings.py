@@ -4,7 +4,7 @@ bookings of one user."""
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, Function, exists, func, select, tuple_, update
+from sqlalchemy import DateTime, Function, exists, func, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import Range, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, aliased
@@ -131,6 +131,36 @@ async def list_upcoming(
     return await fetch_sorted_page(session, sorted_query, BookingRecord.id, limit, _to_booking)
 
 
+async def lock_bookings_of(session: AsyncSession, organisation_id: UUID, user_id: UUID) -> None:
+    """Hold, until the transaction ends, a lock that the member's other bookings in the
+    organisation wait for, so that counting their upcoming bookings and adding one are one step.
+
+    It is an advisory lock, which only booking takes, rather than a lock on the membership's row:
+    one strong enough to make the member's bookings take turns would also make changing their
+    role, removing them or their leaving wait for their bookings in flight.
+    """
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:member, 0))"),
+        {"member": f"bookings of {user_id} in {organisation_id}"},
+    )
+
+
+async def count_upcoming(
+    session: AsyncSession, organisation_id: UUID, user_id: UUID, now: datetime
+) -> int:
+    """How many of the user's active bookings in the organisation have not ended by `now`. The
+    index on a user's active bookings by end time finds them without reading the rest."""
+    upcoming: int | None = await session.scalar(
+        select(func.count()).where(
+            BookingRecord.user_id == user_id,
+            BookingRecord.organisation_id == organisation_id,
+            BookingRecord.status.not_in(INACTIVE_STATUSES),
+            _end_of(BookingRecord.period) > now,
+        )
+    )
+    return upcoming or 0
+
+
 async def active_periods(session: AsyncSession, resource_id: UUID, window: Period) -> list[Period]:
     """The periods of the resource's active bookings that overlap the window."""
     ranges = await session.scalars(
@@ -147,7 +177,9 @@ async def save(session: AsyncSession, booking: Booking) -> None:
     """Write what a booking's transitions change: its status and its payment's."""
     await session.execute(
         update(BookingRecord)
-        .where(BookingRecord.id == booking.id)
+        .where(
+            BookingRecord.organisation_id == booking.organisation_id, BookingRecord.id == booking.id
+        )
         .values(status=booking.status, payment_status=booking.payment_status)
     )
 

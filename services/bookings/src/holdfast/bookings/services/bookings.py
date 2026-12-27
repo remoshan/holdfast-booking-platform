@@ -9,19 +9,21 @@ from holdfast.bookings.domain.bookings import (
     Booking,
     BookingStatus,
     PaymentStatus,
+    check_booking_cap,
     check_booking_rules,
     hold_expiry,
     price_for,
 )
 from holdfast.bookings.domain.errors import (
     BookingConflictError,
+    EmailNotVerifiedError,
     IdempotencyKeyReusedError,
     NotFoundError,
 )
 from holdfast.bookings.domain.memberships import Membership
 from holdfast.bookings.domain.pagination import Page
 from holdfast.bookings.domain.periods import Period
-from holdfast.bookings.repositories import bookings, locations, resources
+from holdfast.bookings.repositories import bookings, locations, resources, users
 from holdfast.bookings.services import events, jobs, payments
 from holdfast.bookings.services.permissions import require_membership
 
@@ -34,14 +36,22 @@ async def book_resource(
     period: Period,
     idempotency_key: str | None,
 ) -> Booking:
-    """Book the resource for the caller. A booking that costs something is held while it is paid
-    for, and released if its hold runs out first.
+    """Book the resource for the caller, once their email address is verified. A booking that
+    costs something is held while it is paid for, and released if its hold runs out first.
 
     A request that repeats an earlier request's idempotency key gets the booking the earlier
     one made, instead of booking again.
     """
     async with session.begin():
         await require_membership(session, organisation_id, actor_id)
+        if (await users.get(session, actor_id)).email_verified_at is None:
+            raise EmailNotVerifiedError(
+                "Verify your email address before booking: open the link emailed to you, or "
+                "ask for a new one at POST /auth/verification-email."
+            )
+        # Held until the booking commits, so that the member's next booking in the organisation
+        # counts this one, and a retry finds the booking that its first attempt made.
+        await bookings.lock_bookings_of(session, organisation_id, actor_id)
         earlier = await _booking_made_earlier(
             session, actor_id, idempotency_key, organisation_id, resource_id, period
         )
@@ -51,6 +61,7 @@ async def book_resource(
         location = await locations.get(session, organisation_id, resource.location_id)
         now = datetime.now(UTC)
         check_booking_rules(period, location, now)
+        check_booking_cap(await bookings.count_upcoming(session, organisation_id, actor_id, now))
         price = price_for(period, resource.hourly_price)
         try:
             booking = await bookings.add(
@@ -64,13 +75,13 @@ async def book_resource(
                 idempotency_key,
             )
         except BookingConflictError:
-            # The clash may be with a concurrent request that sent the same key and won.
-            earlier = await _booking_made_earlier(
+            # Retries in this organisation take turns on the member's lock, so the lookup above
+            # found their booking. The same key sent at the same moment for another organisation
+            # can still win the key's unique index: that is a reused key, not a taken slot.
+            await _booking_made_earlier(
                 session, actor_id, idempotency_key, organisation_id, resource_id, period
             )
-            if earlier is None:
-                raise
-            return earlier
+            raise
         if booking.status is BookingStatus.HELD:
             await jobs.schedule_hold_expiry(session, booking)
         else:
@@ -99,7 +110,8 @@ async def list_bookings(
 async def list_upcoming_bookings(
     session: AsyncSession, actor_id: UUID, after: UUID | None, limit: int
 ) -> Page[Booking]:
-    """The caller's own bookings that have not ended, across the organisations they belong to."""
+    """The caller's own held and confirmed bookings that have not ended, soonest first, across the
+    organisations they belong to."""
     async with session.begin():
         return await bookings.list_upcoming(session, actor_id, datetime.now(UTC), after, limit)
 

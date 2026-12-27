@@ -11,7 +11,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from fastapi import FastAPI
 from httpx import AsyncClient, Response
-from sqlalchemy import Connection, delete, text, update
+from sqlalchemy import Connection, delete, select, text, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -211,7 +211,9 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
         )
 
     await asyncio.to_thread(command.downgrade, alembic_config, "0008")
-    kinds_kept = [job.kind for job in await stored_jobs()]
+    # The kinds alone: the table lacks columns that later migrations added to the record.
+    async with app.state.sessions() as session:
+        kinds_kept = list(await session.scalars(select(JobRecord.kind)))
     engine = create_async_engine(database_url)
     try:
         with pytest.raises(IntegrityError):
@@ -264,10 +266,18 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
             ["ix_bookings_active_user_id_end_rebuilt"],
             id="0007",
         ),
+        pytest.param(
+            "0013",
+            # Undoing 0014 keeps its columns, as a failed run would.
+            ["CREATE UNIQUE INDEX uq_users_verification_token_hash ON users (id)"],
+            {"uq_users_verification_token_hash": "WHERE (verification_token_hash IS NOT NULL)"},
+            [],
+            id="0014",
+        ),
     ],
 )
 async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
-    database_url: str,
+    owner_url: str,
     alembic_config: Config,
     revision_before: str,
     leftovers: list[str],
@@ -278,7 +288,7 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
     possibly half built. The leftovers here carry the right names and the wrong definitions:
     running the migration again must replace them, not keep them."""
     await asyncio.to_thread(command.downgrade, alembic_config, revision_before)
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(owner_url)
     try:
         async with engine.begin() as connection:
             for leftover in leftovers:
@@ -290,7 +300,7 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
             rows = await connection.execute(
                 text(
                     "SELECT indexname, indexdef FROM pg_indexes"
-                    " WHERE tablename IN ('bookings', 'memberships')"
+                    " WHERE tablename IN ('bookings', 'memberships', 'users')"
                 )
             )
             indexes: dict[str, str] = dict(rows.all())
@@ -303,8 +313,27 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
     assert differences == []
 
 
+async def test_undoing_the_verification_migration_and_applying_it_again_keeps_verifications(
+    database_url: str, alembic_config: Config, user: Json
+) -> None:
+    """Otherwise a rollback and roll-forward would lock every account out of booking, until each
+    asked for a new link."""
+    await asyncio.to_thread(command.downgrade, alembic_config, "0013")
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
+
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            verified_at = await connection.scalar(
+                text("SELECT email_verified_at FROM users WHERE id = :id"), {"id": UUID(user["id"])}
+            )
+    finally:
+        await engine.dispose()
+    assert verified_at is not None
+
+
 async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_one_fails(
-    database_url: str,
+    owner_url: str,
     alembic_config: Config,
     book: Callable[..., Awaitable[Response]],
     free_resource: Json,
@@ -314,7 +343,7 @@ async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_o
     database that still says 0006."""
     await book("09:00", "10:00", resource_id=free_resource["id"])
     await asyncio.to_thread(command.downgrade, alembic_config, "0006")
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(owner_url)
     try:
         async with engine.begin() as connection:
             # Migration 0008 queues the reminder this booking lacks, which the check refuses.
@@ -355,8 +384,11 @@ async def test_undoing_the_payment_migrations_waits_for_money_in_flight(
         await settle("charge_succeeded", booking)
         await client.post(f"/organisations/{organisation['id']}/bookings/{booking['id']}/cancel")
 
-    with pytest.raises(RuntimeError, match="in flight: 1"):
+    with pytest.raises(RuntimeError, match=r"in flight: 1\. Run `alembic upgrade head`"):
         await asyncio.to_thread(command.downgrade, alembic_config, "0010")
+    # The refused undo leaves the database at 0011, without the trace columns the code writes,
+    # so the money settles once the later migrations are applied again, as the refusal says.
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
     await settle(settled_by, booking)
     await asyncio.to_thread(command.downgrade, alembic_config, "0010")
 

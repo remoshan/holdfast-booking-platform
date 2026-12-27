@@ -3,10 +3,11 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from holdfast.bookings.domain.users import RefreshTokenFamily
+from holdfast.bookings.domain.users import RefreshTokenFamily, StoredRefreshToken
 from holdfast.bookings.repositories.records import RefreshTokenRecord
 
 
@@ -21,15 +22,23 @@ async def add(
     await session.flush()
 
 
+async def family_of(session: AsyncSession, token_hash: str) -> UUID | None:
+    family_id: UUID | None = await session.scalar(
+        select(RefreshTokenRecord.family_id).where(RefreshTokenRecord.token_hash == token_hash)
+    )
+    return family_id
+
+
 async def consume(
     session: AsyncSession, token_hash: str, now: datetime
 ) -> RefreshTokenFamily | None:
     """Mark a live token as used and return its family, or None if the token is unknown,
-    already used, revoked or expired.
+    already used, revoked or expired, or its sign-in has been ended.
 
     The check and the change are one UPDATE, so two requests that send the same token at once
     cannot both succeed.
     """
+    revoked_in_family = aliased(RefreshTokenRecord)
     consumed = (
         await session.execute(
             update(RefreshTokenRecord)
@@ -38,12 +47,26 @@ async def consume(
                 RefreshTokenRecord.used_at.is_(None),
                 RefreshTokenRecord.revoked_at.is_(None),
                 RefreshTokenRecord.expires_at > now,
+                # Every revocation ends whole sign-ins. A token minted by a refresh that
+                # committed while its sign-in was being revoked escapes that UPDATE, which
+                # cannot see rows inserted after it began; but the token it replaced was
+                # revoked, so its sign-in is refused here.
+                ~exists().where(
+                    revoked_in_family.family_id == RefreshTokenRecord.family_id,
+                    revoked_in_family.revoked_at.is_not(None),
+                ),
             )
             .values(used_at=now)
-            .returning(RefreshTokenRecord.family_id, RefreshTokenRecord.user_id)
+            .returning(
+                RefreshTokenRecord.family_id,
+                RefreshTokenRecord.user_id,
+                RefreshTokenRecord.expires_at,
+            )
         )
     ).one_or_none()
-    return None if consumed is None else RefreshTokenFamily(consumed.family_id, consumed.user_id)
+    if consumed is None:
+        return None
+    return RefreshTokenFamily(consumed.family_id, consumed.user_id, consumed.expires_at)
 
 
 async def purge_ended_families(session: AsyncSession, now: datetime) -> None:
@@ -72,15 +95,36 @@ async def purge_ended_families(session: AsyncSession, now: datetime) -> None:
     )
 
 
-async def revoke_family_of(session: AsyncSession, token_hash: str, now: datetime) -> None:
-    """Revoke every token in the given token's family. Unknown tokens change nothing."""
-    family_id = (
-        select(RefreshTokenRecord.family_id)
-        .where(RefreshTokenRecord.token_hash == token_hash)
-        .scalar_subquery()
-    )
+async def revoke_all_of(session: AsyncSession, user_id: UUID, now: datetime) -> None:
+    """Revoke every token of every sign-in of the user, so that each sign-in ends at once."""
     await session.execute(
         update(RefreshTokenRecord)
-        .where(RefreshTokenRecord.family_id == family_id, RefreshTokenRecord.revoked_at.is_(None))
+        .where(RefreshTokenRecord.user_id == user_id, RefreshTokenRecord.revoked_at.is_(None))
         .values(revoked_at=now)
     )
+
+
+async def revoke_family_of(
+    session: AsyncSession, token_hash: str, now: datetime
+) -> StoredRefreshToken | None:
+    """Revoke every token in the given token's family, and return the token, or None if it is
+    unknown, which changes nothing."""
+    token = (
+        await session.execute(
+            select(
+                RefreshTokenRecord.family_id,
+                RefreshTokenRecord.user_id,
+                RefreshTokenRecord.used_at.is_not(None).label("used"),
+            ).where(RefreshTokenRecord.token_hash == token_hash)
+        )
+    ).one_or_none()
+    if token is None:
+        return None
+    await session.execute(
+        update(RefreshTokenRecord)
+        .where(
+            RefreshTokenRecord.family_id == token.family_id, RefreshTokenRecord.revoked_at.is_(None)
+        )
+        .values(revoked_at=now)
+    )
+    return StoredRefreshToken(token.family_id, token.user_id, token.used)

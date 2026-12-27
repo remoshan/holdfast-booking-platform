@@ -31,6 +31,11 @@ def check_type(message_type: str) -> str:
     return message_type
 
 
+def sender_of(message_type: str) -> str:
+    """The service that sends messages of a type, which the type names before its dot."""
+    return message_type.partition(".")[0]
+
+
 def _check_storable(value: object, depth: int = 0) -> None:
     """Refuse what Postgres cannot store in jsonb, or the envelope cannot serialise. Storing an
     envelope that passed can then fail only because the database is unavailable, never because of

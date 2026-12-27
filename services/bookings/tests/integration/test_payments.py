@@ -128,8 +128,8 @@ async def test_a_decline_that_lands_after_the_hold_ran_out_still_tells_the_booke
     published: Published,
     arrived: timedelta,
 ) -> None:
-    """They pressed Pay in time and are waiting for an answer. The booking ends expired either way,
-    so its fate never depends on whether the outcome or the expiry ran first."""
+    """Someone pressed Pay in time, and the booker is waiting for an answer. The booking ends
+    expired either way, so its fate never depends on whether the outcome or the expiry ran first."""
     held = (await book("09:00", "10:00")).json()
     hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
     await pay(held)

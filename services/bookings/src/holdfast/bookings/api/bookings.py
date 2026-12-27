@@ -1,13 +1,16 @@
 """Bookings: claims on a resource for a period of time."""
 
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request, Response, status
+from opentelemetry import trace
 from pydantic import AwareDatetime, Field, model_validator
 
-from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import RequestSchema, ResponseSchema
 from holdfast.bookings.domain.bookings import Booking, BookingStatus, PaymentStatus
@@ -15,6 +18,10 @@ from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.services import bookings as service
 
 router = APIRouter(prefix="/organisations/{organisation_id}", tags=["bookings"])
+logger = logging.getLogger(__name__)
+
+BOOKING_ID = "holdfast.booking.id"
+"""The span attribute that names the booking a request made, paid for or cancelled."""
 
 IdempotencyKey = Annotated[
     str | None,
@@ -30,14 +37,26 @@ IdempotencyKey = Annotated[
 ]
 
 
+# Every instant a day or more inside the calendar's ends can be placed in UTC, and in any time
+# zone a location has, none of which is a day away from UTC; nearer the ends, one cannot.
+_EARLIEST = datetime.min.replace(tzinfo=UTC) + timedelta(days=1)
+_LATEST = datetime.max.replace(tzinfo=UTC) - timedelta(days=1)
+
+
 class BookingRequest(RequestSchema):
     start: AwareDatetime
     end: AwareDatetime
 
     @model_validator(mode="after")
-    def check_end_after_start(self) -> Self:
+    def check_period(self) -> Self:
         if self.end <= self.start:
             raise ValueError("end must be later than start.")
+        try:
+            period = self.to_period()
+        except OverflowError:
+            period = None
+        if period is None or period.start < _EARLIEST or period.end > _LATEST:
+            raise ValueError("start and end must fall between 0001-01-02 and 9999-12-30, in UTC.")
         return self
 
     def to_period(self) -> Period:
@@ -88,7 +107,7 @@ class PaymentRequest(RequestSchema):
         max_length=255,
         pattern=r"^[A-Za-z0-9_]+$",
         description=(
-            "The token the payment provider's checkout gave the booker. Card details never reach"
+            "The token the payment provider's checkout gave whoever pays. Card details never reach"
             " Holdfast. The simulated provider charges pm_card_ok and declines pm_card_declined;"
             " pm_card_slow is charged, but answers too late the first time."
         ),
@@ -102,15 +121,21 @@ async def book_resource(
     body: BookingRequest,
     actor_id: CurrentUserId,
     session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
     request: Request,
     response: Response,
     idempotency_key: IdempotencyKey = None,
 ) -> BookingResponse:
     """Book the resource for the caller. A booking that costs something is held for 10 minutes
-    and must be paid for within them, or it expires and frees the slot."""
+    and must be paid for within them, or it expires and frees the slot. A booker whose email
+    address is not verified yet is refused with 403 (email-not-verified); POST
+    /auth/verification-email sends them a new link. Too many booking requests by one user are
+    refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_USER, str(actor_id))
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )
+    _name_the_booking(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -161,6 +186,7 @@ async def pay_for_booking(
     booking = await service.pay_for_booking(
         session, actor_id, organisation_id, booking_id, body.payment_method
     )
+    _name_the_booking(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -175,4 +201,13 @@ async def cancel_booking(
     payment_status refunding, which becomes refunded once the payments service has made the refund.
     Cancelling a booking that is already cancelled or expired returns it unchanged."""
     booking = await service.cancel_booking(session, actor_id, organisation_id, booking_id)
+    _name_the_booking(booking)
     return BookingResponse.from_booking(booking)
+
+
+def _name_the_booking(booking: Booking) -> None:
+    """Name the booking on the request's span and in its log, so that every trace and log line
+    the booking set off can be found by its id: its making, its payment and its cancellation,
+    with all they queued and sent."""
+    trace.get_current_span().set_attribute(BOOKING_ID, str(booking.id))
+    logger.info("Booking %s is %s", booking.id, booking.status)

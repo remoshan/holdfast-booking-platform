@@ -1,7 +1,9 @@
 """The payments service's worker: takes the booking service's commands to charge and refund
 bookings, carries them out through the provider, and publishes each outcome, until stopped.
 
-Run it with `python -m holdfast.payments.worker`. Any number of workers can run side by side.
+Run it with `python -m holdfast.payments.worker`. Any number of workers can run side by side,
+though only as many send and receive messages as the limits on the service's RabbitMQ user let
+connect.
 """
 
 import asyncio
@@ -11,6 +13,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from holdfast.messaging import worker as messaging_worker
 from holdfast.messaging.worker import Messaging
+from holdfast.observability.logs import configure_logging
+from holdfast.observability.tracing import configure_tracing
 from holdfast.payments.config import WorkerSettings
 from holdfast.payments.handlers import PROVIDER_TIMEOUT, handlers
 from holdfast.payments.provider import Provider
@@ -21,7 +25,7 @@ QUEUE = "payments"
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
     # The provider keeps its books apart from the jobs' transactions, on an engine of its own.
-    provider_engine = create_async_engine(str(settings.database_url))
+    provider_engine = create_async_engine(str(settings.database_url), hide_parameters=True)
     provider = Provider(
         async_sessionmaker(provider_engine),
         delay=timedelta(seconds=settings.provider_delay_seconds),
@@ -47,6 +51,8 @@ async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
 
 
 def main() -> None:
+    configure_logging()
+    configure_tracing()
     messaging_worker.main(lambda stopping: run_worker(WorkerSettings(), stopping))
 
 

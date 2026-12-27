@@ -1,19 +1,42 @@
-"""What the library's tests share besides fixtures: a link that fails on demand, and a way to wait
-for the code under test."""
+"""What the library's tests share besides fixtures: a link that fails on demand, a worker to run and
+a way to wait for it, and what it takes to look into the broker's queues and the library's
+tables."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta
 from typing import Any, Self
 
-from holdfast.messaging.records import JobRecord
+import aio_pika
+from aio_pika.abc import AbstractIncomingMessage
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from holdfast.messaging.jobs import Handler, Payload
+from holdfast.messaging.outbox import get_exchange, relay
+from holdfast.messaging.records import JobRecord, ReceivedMessageRecord
+from holdfast.messaging.worker import DailyTask, Messaging, run_worker
 
 WAIT_SECONDS = 10
 """How long a test waits for something that should happen almost at once."""
+SENDER = "test"
+"""The RabbitMQ user the suites log in as, which sends the test.* messages they publish, as a
+service sends the types its name begins."""
+NO_MESSAGES = Messaging("", "", {}, publishes=False)
+"""Neither sends nor receives messages, so its worker needs no broker."""
 
+type Sessions = async_sessionmaker[AsyncSession]
 type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
 type Count = Callable[[], Awaitable[int]]
 type Worker = Callable[[asyncio.Event], Coroutine[Any, Any, None]]
+
+
+class Ping(BaseModel):
+    """The data of the messages the suites publish."""
+
+    number: int
 
 
 class FaultyLink:
@@ -94,6 +117,91 @@ class FaultyLink:
             pass
         finally:
             writer.close()  # So the transfer in the other direction ends too.
+
+
+async def declare_queue(rabbitmq_url: str, queue: str, *message_types: str) -> None:
+    """Declare a durable classic queue and bind it to the message types given, as the broker's
+    definitions do for each service's queue: the library never declares one."""
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        channel = await connection.channel()
+        exchange = await get_exchange(channel)
+        declared = await channel.declare_queue(
+            queue, durable=True, arguments={"x-queue-type": "classic"}
+        )
+        for message_type in message_types:
+            await declared.bind(exchange, routing_key=message_type)
+
+
+async def messages_ready(rabbitmq_url: str, queue: str) -> int:
+    """How many messages the queue holds ready for a consumer. A delivery that a consumer holds,
+    unacknowledged, is not ready; one it gave back, or that a closed connection returned, is."""
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        declared = await (await connection.channel()).declare_queue(queue, passive=True)
+        result = declared.declaration_result
+        assert result is not None
+        assert result.message_count is not None
+        return result.message_count
+
+
+async def take_all(rabbitmq_url: str, queue: str) -> list[AbstractIncomingMessage]:
+    """Take every message out of the queue."""
+    messages = []
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        declared = await (await connection.channel()).get_queue(queue)
+        while (message := await declared.get(no_ack=True, fail=False)) is not None:
+            messages.append(message)
+    return messages
+
+
+async def relay_once(sessions: Sessions, rabbitmq_url: str) -> int:
+    """One pass of the relay, on a connection of its own."""
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        exchange = await get_exchange(await connection.channel(on_return_raises=True))
+        return await relay(sessions, exchange, SENDER, asyncio.Event())
+
+
+async def count_received(sessions: Sessions) -> int:
+    """How many ids of received messages the inbox remembers."""
+    async with sessions() as session:
+        return await session.scalar(select(func.count()).select_from(ReceivedMessageRecord)) or 0
+
+
+async def has_jobs(stored_jobs: StoredJobs) -> bool:
+    return bool(await stored_jobs())
+
+
+async def has_no_jobs(stored_jobs: StoredJobs) -> bool:
+    return not await stored_jobs()
+
+
+def envelope_recorder(handled: list[Payload]) -> Handler:
+    """A message handler that adds each envelope it is given to `handled`."""
+
+    async def record(session: AsyncSession, payload: Payload, now: datetime) -> None:
+        handled.append(payload)
+
+    return record
+
+
+def make_worker(
+    database_url: str,
+    jobs: Mapping[str, Handler] | None = None,
+    *,
+    messaging: Messaging = NO_MESSAGES,
+    daily: Sequence[DailyTask] = (),
+    longest_job: timedelta = timedelta(0),
+) -> Worker:
+    async def run(stopping: asyncio.Event) -> None:
+        await run_worker(
+            database_url=database_url,
+            jobs=jobs or {},
+            longest_job=longest_job,
+            daily=daily,
+            messaging=messaging,
+            stopping=stopping,
+        )
+
+    return run
 
 
 async def eventually(condition: Callable[[], Awaitable[bool]]) -> None:

@@ -10,42 +10,48 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from pydantic import BaseModel
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging import inbox, worker
 from holdfast.messaging.jobs import Handler, Payload, enqueue, run_next_job
 from holdfast.messaging.outbox import publish
-from holdfast.messaging.records import ReceivedMessageRecord
-from holdfast.messaging.worker import (
-    DailyTask,
-    Messaging,
-    run_worker,
+from holdfast.messaging.records import JobRecord, JobStatus, ReceivedMessageRecord
+from holdfast.messaging.worker import Messaging
+from tests.support import (
+    WAIT_SECONDS,
+    Count,
+    FaultyLink,
+    Ping,
+    Sessions,
+    StoredJobs,
+    count_received,
+    envelope_recorder,
+    eventually,
+    has_no_jobs,
+    make_worker,
+    running,
 )
-from tests.support import WAIT_SECONDS, Count, FaultyLink, StoredJobs, Worker, eventually, running
 
 pytestmark = pytest.mark.anyio
 
-type Sessions = async_sessionmaker[AsyncSession]
 
-
-class Ping(BaseModel):
-    number: int
-
-
-async def test_a_worker_without_messaging_runs_its_jobs_and_daily_chores(
+async def test_a_worker_without_messages_runs_its_jobs_and_daily_chores(
     database_url: str, sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """It needs no broker at all, and does its chores as soon as it starts."""
+    """It needs no broker at all, and does its chores as soon as it starts, deleting jobs long dead
+    among them."""
     ran: list[str] = []
 
     async def chore(session: AsyncSession) -> None:
         ran.append("chore")
 
+    async with sessions() as session, session.begin():
+        await enqueue(session, "long_dead", {}, datetime.now(UTC) - timedelta(days=31))
+        await session.execute(update(JobRecord).values(status=JobStatus.DEAD))
     await _queue(sessions, "local")
 
-    async with running(_worker(database_url, {"local": _recorder(ran)}, daily=[chore])):
+    async with running(make_worker(database_url, {"local": _recorder(ran)}, daily=[chore])):
         await eventually(lambda: _both_ran(ran))
 
     assert sorted(ran) == ["chore", "local"]
@@ -61,19 +67,18 @@ async def test_jobs_run_and_messages_wait_while_rabbitmq_is_unreachable(
     outbox_rows: Count,
 ) -> None:
     """The worker keeps running jobs while the broker is down. Its messages wait in the outbox,
-    and go out, and come in, once the broker is back: the queue they need is declared on
-    reconnecting."""
+    and go out, and come in, once the broker is back."""
     ran: list[str] = []
     handled: list[Payload] = []
     messaging = Messaging(
-        rabbitmq_url_through, queue, {"test.ping": _envelope_recorder(handled)}, publishes=True
+        rabbitmq_url_through, queue, {"test.ping": envelope_recorder(handled)}, publishes=True
     )
     rabbitmq_link.cut()
     await _queue(sessions, "local")
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
 
-    async with running(_worker(database_url, {"local": _recorder(ran)}, messaging=messaging)):
+    async with running(make_worker(database_url, {"local": _recorder(ran)}, messaging=messaging)):
         await eventually(lambda: _ran(ran))
         await asyncio.sleep(0.5)  # The relay keeps failing to connect meanwhile.
         waiting = await outbox_rows()
@@ -98,7 +103,7 @@ async def test_a_worker_told_to_stop_finishes_the_job_in_hand(
     await _queue(sessions, "local")
 
     async with asyncio.timeout(WAIT_SECONDS):
-        await _worker(database_url, {"local": stop_halfway})(stopping)
+        await make_worker(database_url, {"local": stop_halfway})(stopping)
 
     assert await stored_jobs() == []
 
@@ -119,10 +124,34 @@ async def test_the_worker_carries_on_after_an_error(
     monkeypatch.setattr(worker, "run_next_job", fail_the_first_time)
     await _queue(sessions, "local")
 
-    async with running(_worker(database_url, {"local": _recorder([])})):
-        await eventually(lambda: _queue_is_empty(stored_jobs))
+    async with running(make_worker(database_url, {"local": _recorder([])})):
+        await eventually(lambda: has_no_jobs(stored_jobs))
 
     assert calls >= 2
+
+
+async def test_a_failed_statement_leaves_its_values_out_of_the_job_and_its_log_line(
+    database_url: str,
+    sessions: Sessions,
+    stored_jobs: StoredJobs,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A job's last_error, kept as long as the job, and its log line hold the statement but not
+    the values it carried, such as a booker's email."""
+    # In a variable, since the traceback in the log quotes the line that runs the statement.
+    email = "booker@example.com"
+
+    async def fail_with_a_value(session: AsyncSession, *_: Any) -> None:
+        await session.execute(text("INSERT INTO no_such_table VALUES (:email)"), {"email": email})
+
+    await _queue(sessions, "local")
+
+    async with running(make_worker(database_url, {"local": fail_with_a_value})):
+        await eventually(lambda: _failed_once(stored_jobs))
+
+    [job] = await stored_jobs()
+    assert "no_such_table" in (job.last_error or "")
+    assert "booker@example.com" not in (job.last_error or "") + caplog.text
 
 
 @pytest.mark.parametrize(
@@ -155,8 +184,10 @@ async def test_the_worker_runs_jobs_in_sessions_that_postgres_ends_if_they_are_l
 
     await _queue(sessions, "local")
 
-    async with running(_worker(database_url, {"local": record_the_limit}, longest_job=longest_job)):
-        await eventually(lambda: _queue_is_empty(stored_jobs))
+    async with running(
+        make_worker(database_url, {"local": record_the_limit}, longest_job=longest_job)
+    ):
+        await eventually(lambda: has_no_jobs(stored_jobs))
 
     assert limits == [limit_ms]
 
@@ -174,10 +205,10 @@ async def test_a_worker_reconnects_once_a_connection_that_went_silent_is_given_u
     must take that as a lost connection and connect again, not end for good."""
     handled: list[Payload] = []
     messaging = Messaging(
-        rabbitmq_url_through, queue, {"test.ping": _envelope_recorder(handled)}, publishes=True
+        rabbitmq_url_through, queue, {"test.ping": envelope_recorder(handled)}, publishes=True
     )
 
-    async with running(_worker(database_url, {}, messaging=messaging)):
+    async with running(make_worker(database_url, messaging=messaging)):
         async with sessions() as session, session.begin():
             await publish(session, "test.ping", Ping(number=1))
         await eventually(lambda: _ran(handled))
@@ -200,28 +231,27 @@ async def test_an_operation_aiormq_gave_up_on_does_not_end_the_consumer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """aiormq fails a call waiting on a connection it gave up on with CancelledError, which is not
-    a cancellation of the consumer's task. Here the first declaration of the queue fails that way:
-    the consumer must connect again and declare it, so that the message waiting in the outbox finds
-    its queue."""
-    declare_queue = inbox.declare_queue
+    a cancellation of the consumer's task. Here the consumer's first subscription fails that way:
+    it must connect again and subscribe, so that the message waiting in the outbox reaches it."""
+    consume = inbox.consume
     given_up = False
 
-    async def give_up_the_first_time(*args: Any) -> Any:
+    async def give_up_the_first_time(*args: Any) -> None:
         nonlocal given_up
         if not given_up:
             given_up = True
             raise asyncio.CancelledError
-        return await declare_queue(*args)
+        await consume(*args)
 
-    monkeypatch.setattr(inbox, "declare_queue", give_up_the_first_time)
+    monkeypatch.setattr(worker, "consume", give_up_the_first_time)
     handled: list[Payload] = []
     messaging = Messaging(
-        rabbitmq_url, queue, {"test.ping": _envelope_recorder(handled)}, publishes=True
+        rabbitmq_url, queue, {"test.ping": envelope_recorder(handled)}, publishes=True
     )
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
 
-    async with running(_worker(database_url, {}, messaging=messaging)):
+    async with running(make_worker(database_url, messaging=messaging)):
         await eventually(lambda: _ran(handled))
 
     assert given_up
@@ -234,7 +264,7 @@ async def test_a_worker_whose_task_is_cancelled_ends_instead_of_connecting_again
     still end it."""
     messaging = Messaging(rabbitmq_url, queue, {"test.ping": _recorder([])}, publishes=True)
     stopping = asyncio.Event()
-    running_worker = asyncio.create_task(_worker(database_url, {}, messaging=messaging)(stopping))
+    running_worker = asyncio.create_task(make_worker(database_url, messaging=messaging)(stopping))
     await asyncio.sleep(0.5)
 
     running_worker.cancel()
@@ -260,12 +290,12 @@ async def test_a_connection_attempt_that_hangs_gives_up_after_its_timeout(
     rabbitmq_link.stall()
     messaging = Messaging(rabbitmq_url_through, queue, {}, publishes=True)
 
-    async with running(_worker(database_url, {}, messaging=messaging)):
+    async with running(make_worker(database_url, messaging=messaging)):
         await eventually(lambda: _accepted_three_connections(rabbitmq_link))
 
 
-async def test_a_messaging_worker_forgets_old_received_ids_when_it_starts(
-    database_url: str, rabbitmq_url: str, queue: str, sessions: Sessions
+async def test_a_worker_forgets_old_received_ids_when_it_starts(
+    database_url: str, sessions: Sessions
 ) -> None:
     async with sessions() as session, session.begin():
         for days_ago in (8, 6):
@@ -274,10 +304,9 @@ async def test_a_messaging_worker_forgets_old_received_ids_when_it_starts(
                     id=uuid4(), received_at=datetime.now(UTC) - timedelta(days=days_ago)
                 )
             )
-    messaging = Messaging(rabbitmq_url, queue, {"test.ping": _recorder([])}, publishes=False)
 
-    async with running(_worker(database_url, {}, messaging=messaging)):
-        await eventually(lambda: _received_ids_kept(sessions, 1))
+    async with running(make_worker(database_url)):
+        await eventually(lambda: _only_one_is_remembered(sessions))
 
 
 async def test_a_job_kind_that_is_also_a_message_type_is_refused(
@@ -286,30 +315,13 @@ async def test_a_job_kind_that_is_also_a_message_type_is_refused(
     messaging = Messaging(rabbitmq_url, queue, {"test.ping": _recorder([])}, publishes=False)
 
     with pytest.raises(ValueError, match=r"test\.ping"):
-        await _worker(database_url, {"test.ping": _recorder([])}, messaging=messaging)(
+        await make_worker(database_url, {"test.ping": _recorder([])}, messaging=messaging)(
             asyncio.Event()
         )
 
 
-def _worker(
-    database_url: str,
-    jobs: dict[str, Handler],
-    *,
-    daily: list[DailyTask] | None = None,
-    messaging: Messaging | None = None,
-    longest_job: timedelta = timedelta(seconds=60),
-) -> Worker:
-    async def run(stopping: asyncio.Event) -> None:
-        await run_worker(
-            database_url=database_url,
-            jobs=jobs,
-            longest_job=longest_job,
-            daily=daily or [],
-            messaging=messaging,
-            stopping=stopping,
-        )
-
-    return run
+async def _failed_once(stored_jobs: StoredJobs) -> bool:
+    return any(job.attempts for job in await stored_jobs())
 
 
 async def _queue(sessions: Sessions, kind: str) -> None:
@@ -320,13 +332,6 @@ async def _queue(sessions: Sessions, kind: str) -> None:
 def _recorder(ran: list[str]) -> Handler:
     async def record(session: AsyncSession, payload: Payload, now: datetime) -> None:
         ran.append("local")
-
-    return record
-
-
-def _envelope_recorder(handled: list[Payload]) -> Handler:
-    async def record(session: AsyncSession, payload: Payload, now: datetime) -> None:
-        handled.append(payload)
 
     return record
 
@@ -347,11 +352,5 @@ async def _accepted_three_connections(link: FaultyLink) -> bool:
     return link.connections >= 3
 
 
-async def _received_ids_kept(sessions: Sessions, expected: int) -> bool:
-    async with sessions() as session:
-        kept = await session.scalar(select(func.count()).select_from(ReceivedMessageRecord))
-        return kept == expected
-
-
-async def _queue_is_empty(stored_jobs: StoredJobs) -> bool:
-    return not await stored_jobs()
+async def _only_one_is_remembered(sessions: Sessions) -> bool:
+    return await count_received(sessions) == 1

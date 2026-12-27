@@ -25,12 +25,25 @@ NAMING_CONVENTION = {
 class JobStatus(StrEnum):
     QUEUED = auto()
     DEAD = auto()
-    """Failed MAX_ATTEMPTS times, or a delivery that could not be read. The job is kept, with its
-    last error, until someone requeues or deletes it."""
+    """Failed MAX_ATTEMPTS times, or a delivery that was not accepted. The job is kept, with its
+    last error, until someone requeues it or DEAD_JOB_RETENTION has passed."""
 
 
 class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+def string_enum(enum: type[StrEnum], name: str) -> Enum:
+    """Store enum values as text guarded by a CHECK constraint, which is easier to extend later
+    than a native Postgres enum."""
+    return Enum(
+        enum,
+        name=name,
+        native_enum=False,
+        create_constraint=True,
+        length=32,
+        values_callable=lambda members: [member.value for member in members],
+    )
 
 
 class JobRecord(Base):
@@ -51,21 +64,15 @@ class JobRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     kind: Mapped[str] = mapped_column(String(32))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
-    # Text guarded by a CHECK constraint, which is easier to extend than a native Postgres enum.
-    status: Mapped[JobStatus] = mapped_column(
-        Enum(
-            JobStatus,
-            name="job_status",
-            native_enum=False,
-            create_constraint=True,
-            length=32,
-            values_callable=lambda members: [member.value for member in members],
-        )
-    )
+    status: Mapped[JobStatus] = mapped_column(string_enum(JobStatus, "job_status"))
     attempts: Mapped[int]
     """How many times the job has failed."""
     run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    """When the job is due or, once it is dead, when its last attempt began."""
     last_error: Mapped[str | None]
+    # SQL NULL, rather than JSON's null, when the work that queued the job was in no trace.
+    trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    """The W3C Trace Context of the work that queued the job, which running it continues."""
 
 
 class ReceivedMessageRecord(Base):
@@ -89,6 +96,8 @@ class OutboxRecord(Base):
     type: Mapped[str] = mapped_column(String(32))
     data: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    """The W3C Trace Context of the change that sent the message, which publishing it continues."""
 
 
 def add_tables_to(metadata: MetaData, *records: type[Base]) -> None:

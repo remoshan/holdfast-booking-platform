@@ -1,0 +1,48 @@
+{
+  "vhosts": [{"name": "/"}],
+  "users": [
+    {"name": "holdfast", "password": "holdfast", "tags": ["administrator"]},
+    {"name": "bookings", "password": "bookings", "tags": [], "limits": {"max-connections": 16, "max-channels": 16}},
+    {"name": "notifications", "password": "notifications", "tags": [], "limits": {"max-connections": 16, "max-channels": 16}},
+    {"name": "payments", "password": "payments", "tags": [], "limits": {"max-connections": 16, "max-channels": 16}}
+  ],
+  "permissions": [
+    {"user": "holdfast", "vhost": "/", "configure": ".*", "write": ".*", "read": ".*"},
+    {"user": "bookings", "vhost": "/", "configure": "^$", "write": "^holdfast$", "read": "^bookings$"},
+    {"user": "notifications", "vhost": "/", "configure": "^$", "write": "^$", "read": "^notifications$"},
+    {"user": "payments", "vhost": "/", "configure": "^$", "write": "^holdfast$", "read": "^payments$"}
+  ],
+  "topic_permissions": [
+    {"user": "bookings", "vhost": "/", "exchange": "holdfast", "write": "^bookings\\.", "read": "^$"},
+    {"user": "payments", "vhost": "/", "exchange": "holdfast", "write": "^payments\\.", "read": "^$"}
+  ],
+  "exchanges": [
+    {
+      "name": "holdfast",
+      "vhost": "/",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {"name": "bookings", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "classic"}},
+    {"name": "notifications", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "classic"}},
+    {"name": "payments", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "classic"}}
+  ],
+  "bindings": [
+    {"source": "holdfast", "vhost": "/", "destination": "bookings", "destination_type": "queue", "routing_key": "payments.charge_succeeded", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "bookings", "destination_type": "queue", "routing_key": "payments.charge_declined", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "bookings", "destination_type": "queue", "routing_key": "payments.charge_refunded", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.booking_confirmed", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.booking_cancelled", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.payment_failed", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.refund_issued", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.reminder_due", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "notifications", "destination_type": "queue", "routing_key": "bookings.verification_requested", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "payments", "destination_type": "queue", "routing_key": "bookings.charge_booking", "arguments": {}},
+    {"source": "holdfast", "vhost": "/", "destination": "payments", "destination_type": "queue", "routing_key": "bookings.refund_booking", "arguments": {}}
+  ]
+}

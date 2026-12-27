@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.inbox import receive
 from holdfast.messaging.records import JobRecord
 from holdfast.notifications.events import BOOKING_CANCELLED
@@ -69,7 +69,7 @@ async def _receive_a_cancellation(sessions: Sessions, booking_id: UUID) -> None:
     }
     envelope = Envelope(id=uuid4(), type=BOOKING_CANCELLED, time=now, data=data)
     async with sessions() as session, session.begin():
-        await receive(session, envelope.model_dump_json().encode(), now)
+        await receive(session, envelope.model_dump_json().encode(), sender_of(envelope.type), now)
 
 
 def _stall(
@@ -96,7 +96,7 @@ async def _worker(
         "SMTP_PORT": str(smtp_port),
         "MAIL_FROM": mailer.sender,
         # Nothing listens there: the job is already stored, so the worker needs no broker.
-        "RABBITMQ_URL": "amqp://holdfast:holdfast@127.0.0.1:1/",
+        "RABBITMQ_URL": "amqp://notifications:notifications@127.0.0.1:1/",
     }
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "holdfast.notifications.worker", env=os.environ | settings

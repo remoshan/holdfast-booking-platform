@@ -1,31 +1,32 @@
 """Fixtures for the library's suites: a disposable Postgres holding the library's tables, emptied
-after every test; a RabbitMQ broker, with a fresh queue for every test; and links in front of either
-that a test can cut or stall."""
+after every test; a RabbitMQ broker, logged in to as the user that sends the test.* messages, with
+a fresh queue for every test; and links in front of either that a test can cut or stall."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import aio_pika
 import pytest
+from aio_pika import ExchangeType
 from sqlalchemy import make_url, select, text
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from holdfast.messaging import inbox, worker
+from holdfast.messaging.outbox import EXCHANGE
 from holdfast.messaging.records import Base, JobRecord, OutboxRecord
-from tests.support import Count, FaultyLink, StoredJobs
+from tests.support import SENDER, Count, FaultyLink, Sessions, StoredJobs, declare_queue
 
-POSTGRES_IMAGE = "postgres:18-alpine"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
 RABBITMQ_PORT = 5672
 EMPTY_ALL_TABLES = text(
     f"TRUNCATE {', '.join(table.name for table in Base.metadata.sorted_tables)}"
@@ -69,12 +70,12 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
 
 
 @pytest.fixture
-def sessions(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+def sessions(engine: AsyncEngine) -> Sessions:
     return async_sessionmaker(engine)
 
 
 @pytest.fixture
-def stored_jobs(sessions: async_sessionmaker[AsyncSession]) -> StoredJobs:
+def stored_jobs(sessions: Sessions) -> StoredJobs:
     """Every job in the table, dead ones included, the earliest due first."""
 
     async def stored_jobs() -> list[JobRecord]:
@@ -85,7 +86,7 @@ def stored_jobs(sessions: async_sessionmaker[AsyncSession]) -> StoredJobs:
 
 
 @pytest.fixture
-def outbox_rows(sessions: async_sessionmaker[AsyncSession]) -> Count:
+def outbox_rows(sessions: Sessions) -> Count:
     """How many messages wait in the outbox."""
 
     async def outbox_rows() -> int:
@@ -97,27 +98,43 @@ def outbox_rows(sessions: async_sessionmaker[AsyncSession]) -> Count:
 
 @pytest.fixture(scope="session")
 def rabbitmq() -> Iterator[DockerContainer]:
+    """A bare broker, whose only user, the one the suites log in as, is its administrator. Every
+    broker the services use declares the exchange from its definitions, and the library only looks
+    it up, so the administrator declares it here."""
     container = (
         DockerContainer(RABBITMQ_IMAGE)
-        .with_env("RABBITMQ_DEFAULT_USER", "holdfast")
-        .with_env("RABBITMQ_DEFAULT_PASS", "holdfast")
+        .with_env("RABBITMQ_DEFAULT_USER", SENDER)
+        .with_env("RABBITMQ_DEFAULT_PASS", SENDER)
         .with_exposed_ports(RABBITMQ_PORT)
         .waiting_for(LogMessageWaitStrategy("Server startup complete"))
     )
     with container:
+        asyncio.run(_declare_exchange(_url_of(container)))
         yield container
+
+
+async def _declare_exchange(rabbitmq_url: str) -> None:
+    async with await aio_pika.connect(rabbitmq_url) as connection:
+        channel = await connection.channel()
+        await channel.declare_exchange(EXCHANGE, ExchangeType.TOPIC, durable=True)
 
 
 @pytest.fixture(scope="session")
 def rabbitmq_url(rabbitmq: DockerContainer) -> str:
+    return _url_of(rabbitmq)
+
+
+def _url_of(rabbitmq: DockerContainer) -> str:
     host, port = rabbitmq.get_container_host_ip(), rabbitmq.get_exposed_port(RABBITMQ_PORT)
-    return f"amqp://holdfast:holdfast@{host}:{port}/"
+    return f"amqp://{SENDER}:{SENDER}@{host}:{port}/"
 
 
 @pytest.fixture
 async def queue(rabbitmq_url: str) -> AsyncIterator[str]:
-    """A queue name of the test's own; the queue is deleted afterwards."""
+    """A queue of the test's own, bound to test.ping, as the broker's definitions declare and bind
+    each service's queue; the queue is deleted afterwards."""
     name = f"test-{uuid4()}"
+    await declare_queue(rabbitmq_url, name, "test.ping")
     yield name
     async with await aio_pika.connect(rabbitmq_url) as connection:
         channel = await connection.channel()
@@ -134,7 +151,7 @@ async def rabbitmq_link(rabbitmq: DockerContainer) -> AsyncIterator[FaultyLink]:
 @pytest.fixture
 def rabbitmq_url_through(rabbitmq_link: FaultyLink) -> str:
     """The broker's URL through its link. Missed heartbeats end a stalled connection in seconds."""
-    return f"amqp://holdfast:holdfast@127.0.0.1:{rabbitmq_link.port}/?heartbeat=2"
+    return f"amqp://{SENDER}:{SENDER}@127.0.0.1:{rabbitmq_link.port}/?heartbeat=2"
 
 
 @pytest.fixture

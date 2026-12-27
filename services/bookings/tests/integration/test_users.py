@@ -17,8 +17,10 @@ type Json = dict[str, Any]
 async def test_get_current_user(client: AsyncClient, user: Json) -> None:
     response = await client.get("/users/me")
 
+    me = response.json()
     assert response.status_code == status.HTTP_200_OK
-    assert response.json() == {key: user[key] for key in ("id", "email", "created_at")}
+    assert me.pop("email_verified_at") is not None
+    assert me == {key: user[key] for key in ("id", "email", "created_at")}
 
 
 async def test_requests_without_a_token_are_unauthorised(anonymous_client: AsyncClient) -> None:

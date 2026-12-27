@@ -4,12 +4,12 @@ Each test stores the event as the worker's consumer does, then runs its job as t
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from holdfast.messaging.envelope import Envelope
+from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.inbox import receive
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord
@@ -49,7 +49,7 @@ type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
         ),
     ],
 )
-async def test_each_event_is_emailed_to_the_booker(
+async def test_each_booking_event_is_emailed_to_the_booker(
     sessions: Sessions,
     mailer: Mailer,
     inbox: Inbox,
@@ -87,6 +87,49 @@ async def test_a_reminder_that_arrives_once_the_booking_has_started_is_dropped(
     assert await stored_jobs() == []
 
 
+async def test_a_verification_link_is_emailed_to_the_address_it_verifies(
+    sessions: Sessions, mailer: Mailer, inbox: Inbox, stored_jobs: StoredJobs
+) -> None:
+    now = datetime.now(UTC)
+    message_id = await _receive(
+        sessions,
+        "bookings.verification_requested",
+        _verification(expires_at=now + timedelta(days=2)),
+        now,
+    )
+
+    ran = await run_next_job(sessions, handlers(mailer), now)
+
+    [email] = await inbox()
+    assert ran
+    assert [recipient["Address"] for recipient in email["To"]] == ["bea@example.com"]
+    assert email["Subject"] == "Verify your email address"
+    assert email["MessageID"] == f"email_verification.{message_id}@holdfast"
+    assert await stored_jobs() == []
+
+
+async def test_a_verification_link_that_expired_before_it_could_be_sent_is_dropped(
+    sessions: Sessions, mailer: Mailer, inbox: Inbox, stored_jobs: StoredJobs
+) -> None:
+    """Held up by an outage, it could only disappoint; its user can ask for a new one."""
+    now = datetime.now(UTC)
+    await _receive(sessions, "bookings.verification_requested", _verification(expires_at=now), now)
+
+    ran = await run_next_job(sessions, handlers(mailer), now)
+
+    assert ran
+    assert await inbox() == []
+    assert await stored_jobs() == []
+
+
+def _verification(expires_at: datetime) -> Json:
+    return {
+        "recipient": "bea@example.com",
+        "link": "http://127.0.0.1:8000/auth/verify-email?token=abc",
+        "expires_at": expires_at.isoformat(),
+    }
+
+
 def _booking(start: datetime) -> Json:
     """What every event about a booking carries, for one that starts at `start`."""
     return {
@@ -101,7 +144,10 @@ def _booking(start: datetime) -> Json:
     }
 
 
-async def _receive(sessions: Sessions, message_type: str, data: Json, now: datetime) -> None:
+async def _receive(sessions: Sessions, message_type: str, data: Json, now: datetime) -> UUID:
+    """Store the message, sent by the service its type names, as the worker's consumer does, and
+    return its id."""
     envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
     async with sessions() as session, session.begin():
-        await receive(session, envelope.model_dump_json().encode(), now)
+        await receive(session, envelope.model_dump_json().encode(), sender_of(message_type), now)
+    return envelope.id

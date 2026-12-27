@@ -2,11 +2,12 @@
 them.
 
 Every query is the exact SQL the application sends: a repository function runs and SQLAlchemy's
-statements are captured on their way to Postgres. "Before" drops those indexes inside a
-transaction that is rolled back, so both sides run on the same data and the database is left as
-it was. Each side reports the median of several warm runs. Run it on seeded data, with the
-worker stopped: its jobs would compete with the measurements, and could deadlock with the index
-drops. `make explain` runs it from the repository root; from this service's folder:
+statements are captured on their way to Postgres. Only the OFFSET pages are written here, to
+compare the keyset pages with. "Before" drops the measured indexes inside a transaction that is
+rolled back, so both sides run on the same data and the database is left as it was. Each side
+reports the median of several warm runs. Run it on seeded data, with the worker stopped: its jobs
+would compete with the measurements, and could deadlock with the index drops. `make explain` runs
+it from the repository root; from this service's folder:
 
     uv run python scripts/explain.py [--database-url URL]
 """
@@ -31,7 +32,7 @@ from holdfast.bookings.repositories import bookings, organisations, refresh_toke
 from holdfast.bookings.repositories.records import BookingRecord, ResourceRecord
 from holdfast.messaging import jobs
 
-LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:54320/holdfast"
+LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:15432/holdfast"
 MEASURED_INDEXES = (
     "ix_bookings_resource_id_id",
     "ix_bookings_active_user_id_end",
@@ -135,7 +136,7 @@ async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
     day = Period(busiest_day, busiest_day + timedelta(days=1))
     now = datetime.now(UTC)
     # Two years ahead the resource is certainly free, so the insert succeeds every run.
-    free_hour = now.replace(year=now.year + 2, minute=0, second=0, microsecond=0)
+    free_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(days=730)
     free_slot = Period(free_hour, free_hour + timedelta(hours=1))
     unused_resource_id = uuid7()
 

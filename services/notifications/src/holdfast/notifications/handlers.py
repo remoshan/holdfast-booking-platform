@@ -23,11 +23,13 @@ from holdfast.notifications.events import (
     PAYMENT_FAILED,
     REFUND_ISSUED,
     REMINDER_DUE,
+    VERIFICATION_REQUESTED,
     BookingCancelled,
     BookingConfirmed,
     PaymentFailed,
     RefundIssued,
     ReminderDue,
+    VerificationRequested,
 )
 from holdfast.notifications.mail import Mailer
 
@@ -40,6 +42,7 @@ def handlers(mailer: Mailer) -> dict[str, Handler]:
         PAYMENT_FAILED: partial(_send, mailer, PaymentFailed, emails.payment_failed),
         REFUND_ISSUED: partial(_send, mailer, RefundIssued, emails.refund_issued),
         REMINDER_DUE: partial(_send_reminder, mailer),
+        VERIFICATION_REQUESTED: partial(_send_verification, mailer),
     }
 
 
@@ -62,4 +65,14 @@ async def _send_reminder(
     # One that arrives after the booking started, held up by an outage, is of no use any more.
     if now < event.start:
         email = emails.reminder(event)
+        await mailer.send(email.recipient, email.subject, email.body, email.message_id)
+
+
+async def _send_verification(
+    mailer: Mailer, session: AsyncSession, payload: Payload, now: datetime
+) -> None:
+    event = VerificationRequested.model_validate(payload["data"])
+    # One held up past its link's expiry, by an outage, could only disappoint.
+    if now < event.expires_at:
+        email = emails.email_verification(event, payload["id"])
         await mailer.send(email.recipient, email.subject, email.body, email.message_id)

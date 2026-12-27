@@ -24,7 +24,7 @@ class ChargeBooking(BaseModel):
     """The booking's price, in minor units of the currency."""
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     payment_method: str = Field(min_length=1, max_length=255)
-    """The token the booker's checkout gave them, such as pm_card_ok."""
+    """The token the checkout gave whoever pays, such as pm_card_ok."""
 
 
 class RefundBooking(BaseModel):

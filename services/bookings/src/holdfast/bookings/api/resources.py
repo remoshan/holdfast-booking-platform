@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Query, Request, Response, status
 from pydantic import Field
 
-from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import Name, PeriodResponse, RequestSchema, ResponseSchema
 from holdfast.bookings.domain.resources import ResourceDetails, ResourceKind
@@ -57,9 +58,16 @@ async def create_resource(
     body: ResourceRequest,
     actor_id: CurrentUserId,
     session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
     request: Request,
     response: Response,
 ) -> ResourceResponse:
+    """Add a resource to a location. Too many locations and resources created from one client, or
+    by one user, are refused with 429 until the seconds in Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.SETUP_PER_CLIENT, rate_limits.client_address(request)
+    )
+    await rate_limits.stay_within(rate_limiter, rate_limits.SETUP_PER_USER, str(actor_id))
     resource = await service.create_resource(
         session, actor_id, organisation_id, location_id, body.to_details()
     )

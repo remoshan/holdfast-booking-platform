@@ -64,6 +64,19 @@ async def remove_member(
         await memberships.remove(session, organisation_id, user_id)
 
 
+async def leave(session: AsyncSession, actor_id: UUID, organisation_id: UUID) -> None:
+    """End the caller's own membership, whatever its role, unless they are the last owner. Their
+    bookings stay, as a removed member's do."""
+    async with session.begin():
+        # The role is read under the lock: one read before it could be stale, and let the last
+        # owner leave.
+        await organisations.lock(session, organisation_id)
+        actor = await require_membership(session, organisation_id, actor_id)
+        if actor.role is Role.OWNER:
+            await _keep_an_owner(session, organisation_id)
+        await memberships.remove(session, organisation_id, actor_id)
+
+
 async def _keep_an_owner(session: AsyncSession, organisation_id: UUID) -> None:
     """Refuse to remove or demote the last owner.
 

@@ -23,7 +23,7 @@ def test_the_worker_runs_the_jobs_settles_payments_publishes_and_purges_sign_ins
     monkeypatch.setattr(messaging_worker, "run_worker", run_worker)
     settings = WorkerSettings(
         database_url="postgresql+asyncpg://holdfast:holdfast@localhost/holdfast",
-        rabbitmq_url="amqp://holdfast:holdfast@localhost:5672/",
+        rabbitmq_url="amqp://bookings:bookings@localhost:5672/",
     )
 
     asyncio.run(worker.run_worker(settings, asyncio.Event()))

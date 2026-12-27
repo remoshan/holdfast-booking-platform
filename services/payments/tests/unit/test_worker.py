@@ -27,7 +27,7 @@ def test_the_worker_takes_both_commands_and_waits_on_the_provider_as_configured(
     monkeypatch.setattr(messaging_worker, "run_worker", run_worker)
     settings = WorkerSettings(
         database_url="postgresql+asyncpg://holdfast:holdfast@localhost/holdfast",
-        rabbitmq_url="amqp://holdfast:holdfast@localhost:5672/",
+        rabbitmq_url="amqp://payments:payments@localhost:5672/",
         provider_delay_seconds=2,
         provider_failure_rate=0.25,
     )

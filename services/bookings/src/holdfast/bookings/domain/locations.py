@@ -62,11 +62,16 @@ class Location:
     created_at: datetime
 
     def opening_period(self, day: date) -> Period | None:
-        """When the location is open on a local calendar day, or None if it is closed."""
+        """When the location is open on a local calendar day, or None if it is closed: on a weekday
+        without hours, when a daylight-saving jump leaves its hours no time, so that in UTC they
+        would open at or after they close, or on a day so near either end of the calendar that its
+        hours cannot be placed in UTC."""
         hours = self.opening_hours.get(Weekday.of(day))
         if hours is None:
             return None
-        return Period(
-            datetime.combine(day, hours.opens_at, self.timezone).astimezone(UTC),
-            datetime.combine(day, hours.closes_at, self.timezone).astimezone(UTC),
-        )
+        try:
+            opens = datetime.combine(day, hours.opens_at, self.timezone).astimezone(UTC)
+            closes = datetime.combine(day, hours.closes_at, self.timezone).astimezone(UTC)
+        except OverflowError:
+            return None
+        return Period(opens, closes) if opens < closes else None

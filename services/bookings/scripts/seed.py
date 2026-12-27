@@ -6,10 +6,12 @@ as skewed as real use. Organisations, locations and resources are written throug
 repositories, exactly as the API writes them. The high-volume tables are bulk loaded: users and
 memberships in multi-row inserts, bookings and refresh tokens through COPY, and the reminder jobs
 that the confirmed bookings ahead would have queued in one INSERT ... SELECT. Postgres checks every
-constraint, the exclusion constraint included, and the booking rules hold because every period is
-built with the domain's own code. Run it on an empty database migrated to the latest revision,
-such as a fresh `make up`. `make seed` runs it from the repository root; from this service's
-folder:
+constraint, the exclusion constraint included, and the rules on a booking's period hold because
+every period is built with the domain's own code. The cap on a member's upcoming bookings does not:
+the seed predates it, and its busiest bookers hold more than 30 in a large organisation, so the
+API refuses them another there until enough of theirs have ended. Run it on an empty database
+migrated to the latest revision, such as a fresh `make up`. `make seed` runs it from the
+repository root; from this service's folder:
 
     uv run python scripts/seed.py [--organisations 200] [--history-days 365] [--database-url URL]
 """
@@ -44,9 +46,9 @@ from sqlalchemy.schema import AddConstraint, CreateIndex, DropConstraint, DropIn
 
 from holdfast.bookings.core.security import (
     ACCESS_TOKEN_LIFETIME,
-    REFRESH_TOKEN_LIFETIME,
+    SIGN_IN_LIFETIME,
     hash_password,
-    hash_refresh_token,
+    hash_random_token,
 )
 from holdfast.bookings.domain.bookings import BOOKING_HORIZON_DAYS, BookingStatus, price_for
 from holdfast.bookings.domain.locations import Location, LocationDetails, OpeningHours, Weekday
@@ -65,7 +67,7 @@ from holdfast.bookings.repositories.records import (
 from holdfast.bookings.services.jobs import JobKind
 from holdfast.messaging.records import JobRecord, JobStatus
 
-LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:54320/holdfast"
+LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:15432/holdfast"
 """The Compose database, where compose.yaml publishes it on this machine."""
 PASSWORD = "holdfast-seed-password"  # noqa: S105 - the documented password of every seeded user
 RANDOM_SEED = 2026
@@ -288,7 +290,13 @@ async def _add_organisations(
             sites.append(site)
     password_hash = await hash_password(PASSWORD)
     users = [
-        {"id": user_id, "email": f"user-{number:05}@example.com", "password_hash": password_hash}
+        {
+            "id": user_id,
+            "email": f"user-{number:05}@example.com",
+            "password_hash": password_hash,
+            # Made-up addresses that no one could open a link in: they book at once.
+            "email_verified_at": now,
+        }
         for number, user_id in enumerate(user_ids, start=1)
     ]
     await session.execute(insert(UserRecord), users)
@@ -433,7 +441,7 @@ def _refresh_tokens(
             continue
         for _ in range(rng.randint(1, 2 * SIGN_INS_PER_ACTIVE_USER - 1)):
             family_id = uuid7()
-            signed_in_at = now - REFRESH_TOKEN_LIFETIME * rng.random()
+            signed_in_at = now - SIGN_IN_LIFETIME * rng.random()
             refreshes = round(rng.expovariate(1 / MEAN_REFRESHES))
             issued = [signed_in_at + ACCESS_TOKEN_LIFETIME * n for n in range(refreshes + 1)]
             issued = [moment for moment in issued if moment <= now]
@@ -443,8 +451,8 @@ def _refresh_tokens(
                 yield (
                     user_id,
                     family_id,
-                    hash_refresh_token(rng.randbytes(32).hex()),
-                    issued_at + REFRESH_TOKEN_LIFETIME,
+                    hash_random_token(rng.randbytes(32).hex()),
+                    signed_in_at + SIGN_IN_LIFETIME,
                     next_issued_at,
                     revoked_at,
                     issued_at,

@@ -1,10 +1,11 @@
 """Fixtures for the failure-injection suite: for the whole run, one Postgres holding a database for
-each service, migrated by the service's own migrations, a RabbitMQ broker and a Mailpit mail
-catcher; and for each test, the system itself, started fresh and emptied afterwards, with a booker
-to drive it."""
+each service, with the service's roles and migrated by its own migrations, a RabbitMQ broker with
+Compose's users, a Mailpit mail catcher and a Redis for the API's rate limits; and for each test,
+the system itself, started fresh and emptied afterwards, with a booker to drive it."""
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable, Iterator
+import re
+from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,22 +13,34 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from argon2 import PasswordHasher, profiles
-from sqlalchemy import make_url, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import URL, make_url
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
 from faults import ProviderFaults
-from holdfast.bookings.core import security
+from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.domain import bookings
 from holdfast.messaging import inbox, jobs, worker
-from system import Booker, Infrastructure, Service, System, running
+from system import (
+    BROKER_DEFINITIONS,
+    RABBITMQ_CONFIG,
+    Booker,
+    Infrastructure,
+    Service,
+    System,
+    running,
+)
 
 SERVICES_FOLDER = Path(__file__).parents[2] / "services"
-POSTGRES_IMAGE = "postgres:18-alpine"
-RABBITMQ_IMAGE = "rabbitmq:4.4-management-alpine"
-MAILPIT_IMAGE = "axllent/mailpit:v1.33"
+POSTGRES_ROLES = Path(__file__).parents[2] / "deploy" / "postgres" / "roles.sql"
+# The images Compose runs, digests included, so that the suite tests exactly them.
+COMPOSE = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8")
+[POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
+[RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
+[MAILPIT_IMAGE] = set(re.findall(r"image: (axllent/mailpit:\S+)", COMPOSE))
+[REDIS_IMAGE] = set(re.findall(r"image: (redis:\S+)", COMPOSE))
 RABBITMQ_PORT, SMTP_PORT, MAIL_API_PORT = 5672, 1025, 8025
 QUICK = timedelta(seconds=0.05)
 SHORT_HOLD = timedelta(seconds=1)
@@ -50,6 +63,14 @@ def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
+    connection through Docker on a busy machine can take longer, which would fail a test for
+    the machine's sake, so the suite gives Redis a few seconds."""
+    monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
+
+
+@pytest.fixture(autouse=True)
 def quick_loops(monkeypatch: pytest.MonkeyPatch) -> None:
     """The workers wait a second or more between polls and reconnections, and half a minute
     before a first retry, for production's sake. The suite waits for what they do, so it shortens
@@ -69,36 +90,51 @@ def short_holds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(scope="session")
 def database_urls() -> Iterator[dict[Service, str]]:
-    with PostgresContainer(POSTGRES_IMAGE, driver="asyncpg") as postgres:
+    """Each service's database, as its processes connect to it: as the role deploy/postgres gives
+    them, which may only read and write rows. The database's owner migrates it."""
+    container = (
+        PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
+        .with_volume_mapping(POSTGRES_ROLES, "/roles.sql")
+        .with_env("OWNER_PASSWORD", "owner")
+        .with_env("APP_PASSWORD", "app")
+    )
+    with container as postgres:
         server = make_url(postgres.get_connection_url())
-        urls = {
-            service: server.set(database=service).render_as_string(hide_password=False)
-            for service in Service
-        }
-        asyncio.run(_create_databases(server.render_as_string(hide_password=False), Service))
-        for service, url in urls.items():
+        for service in Service:
+            _create_database(postgres, service)
             config = Config(toml_file=str(SERVICES_FOLDER / service / "pyproject.toml"))
-            config.attributes["database_url"] = url
+            config.attributes["database_url"] = _as_role("owner", service, server)
             command.upgrade(config, "head")
-        yield urls
+        yield {service: _as_role("app", service, server) for service in Service}
 
 
-async def _create_databases(server_url: str, names: Iterable[str]) -> None:
-    engine = create_async_engine(server_url, isolation_level="AUTOCOMMIT")
-    try:
-        async with engine.connect() as connection:
-            for name in names:
-                await connection.execute(text(f'CREATE DATABASE "{name}"'))
-    finally:
-        await engine.dispose()
+def _as_role(role: str, service: Service, server: URL) -> str:
+    """The URL of a service's database for its owner or its app role, whose password is its name."""
+    url = server.set(database=service, username=f"{service}_{role}", password=role)
+    return url.render_as_string(hide_password=False)
+
+
+def _create_database(postgres: PostgresContainer, name: str) -> None:
+    """Create a database with its roles, as the image does for the one it is told to create."""
+    superuser = f"--username={postgres.username}"
+    for client in (
+        ["createdb", superuser, name],
+        ["psql", superuser, f"--dbname={name}", "--set=ON_ERROR_STOP=1", "--file=/roles.sql"],
+    ):
+        exit_code, output = postgres.exec(client)
+        assert exit_code == 0, output
 
 
 @pytest.fixture(scope="session")
 def rabbitmq() -> Iterator[DockerContainer]:
+    """The broker, with Compose's users, the administrator and a user for each service allowed
+    only what the service does, and its caps on every client."""
     container = (
         DockerContainer(RABBITMQ_IMAGE)
-        .with_env("RABBITMQ_DEFAULT_USER", "holdfast")
-        .with_env("RABBITMQ_DEFAULT_PASS", "holdfast")
+        .with_volume_mapping(RABBITMQ_CONFIG / "definitions.json", BROKER_DEFINITIONS)
+        .with_volume_mapping(
+            RABBITMQ_CONFIG / "rabbitmq.conf", "/etc/rabbitmq/conf.d/20-holdfast.conf"
+        )
         .with_exposed_ports(RABBITMQ_PORT)
         .waiting_for(LogMessageWaitStrategy("Server startup complete"))
     )
@@ -118,8 +154,17 @@ def mailpit() -> Iterator[DockerContainer]:
 
 
 @pytest.fixture(scope="session")
+def redis() -> Iterator[RedisContainer]:
+    with RedisContainer(REDIS_IMAGE) as container:
+        yield container
+
+
+@pytest.fixture(scope="session")
 def infrastructure(
-    database_urls: dict[Service, str], rabbitmq: DockerContainer, mailpit: DockerContainer
+    database_urls: dict[Service, str],
+    rabbitmq: DockerContainer,
+    mailpit: DockerContainer,
+    redis: RedisContainer,
 ) -> Infrastructure:
     mail_host = mailpit.get_container_host_ip()
     return Infrastructure(
@@ -129,6 +174,7 @@ def infrastructure(
         smtp_host=mail_host,
         smtp_port=int(mailpit.get_exposed_port(SMTP_PORT)),
         mail_api_url=f"http://{mail_host}:{mailpit.get_exposed_port(MAIL_API_PORT)}",
+        redis_url=f"redis://{redis.get_container_host_ip()}:{redis.get_exposed_port(redis.port)}/0",
     )
 
 

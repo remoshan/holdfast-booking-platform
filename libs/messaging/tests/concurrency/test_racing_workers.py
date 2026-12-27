@@ -1,35 +1,37 @@
 """Several instances of a service's worker side by side: they share its outbox, its queue and its
 job table, and still publish each message once, and receive and handle each one exactly once."""
 
-import asyncio
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import aio_pika
 import pytest
 from aio_pika import Message
-from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging.envelope import Envelope
-from holdfast.messaging.inbox import declare_queue
 from holdfast.messaging.jobs import Payload
-from holdfast.messaging.outbox import declare_exchange, envelope_of, publish
+from holdfast.messaging.outbox import envelope_of, get_exchange, publish
 from holdfast.messaging.records import OutboxRecord
-from holdfast.messaging.worker import Messaging, run_worker
-from tests.support import Count, StoredJobs, Worker, eventually, running
+from holdfast.messaging.worker import Messaging
+from tests.support import (
+    SENDER,
+    Count,
+    Ping,
+    Sessions,
+    StoredJobs,
+    eventually,
+    has_no_jobs,
+    make_worker,
+    messages_ready,
+    running,
+)
 
 pytestmark = pytest.mark.anyio
 
-type Sessions = async_sessionmaker[AsyncSession]
-
 WORKERS = 3
 MESSAGES = 200
-
-
-class Ping(BaseModel):
-    number: int
 
 
 async def test_workers_side_by_side_send_receive_and_handle_each_message_exactly_once(
@@ -53,15 +55,15 @@ async def test_workers_side_by_side_send_receive_and_handle_each_message_exactly
     copies = await _envelopes_in_the_outbox(sessions)
     async with await aio_pika.connect(rabbitmq_url) as connection:
         channel = await connection.channel()
-        await declare_queue(channel, queue, ["test.ping"])
-        exchange = await declare_exchange(channel)
+        exchange = await get_exchange(channel)
         for copy in copies:
-            await exchange.publish(Message(copy.model_dump_json().encode()), routing_key=copy.type)
+            message = Message(copy.model_dump_json().encode(), user_id=SENDER)
+            await exchange.publish(message, routing_key=copy.type)
     messaging = Messaging(rabbitmq_url, queue, {"test.ping": handle}, publishes=True)
 
-    async with running(*(_worker(database_url, messaging) for _ in range(WORKERS))):
+    async with running(*(make_worker(database_url, messaging=messaging) for _ in range(WORKERS))):
         await eventually(lambda: _all_handled(handled))
-        await eventually(lambda: _queue_is_empty(stored_jobs))
+        await eventually(lambda: has_no_jobs(stored_jobs))
 
     assert handled == Counter({str(copy.id): 1 for copy in copies})
     assert await outbox_rows() == 0
@@ -75,31 +77,12 @@ async def test_relays_side_by_side_publish_each_message_exactly_once(
     async with sessions() as session, session.begin():
         for number in range(MESSAGES):
             await publish(session, "test.ping", Ping(number=number))
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        await declare_queue(await connection.channel(), queue, ["test.ping"])
     relay_only = Messaging(rabbitmq_url, queue, {}, publishes=True)
 
-    async with running(*(_worker(database_url, relay_only) for _ in range(WORKERS))):
+    async with running(*(make_worker(database_url, messaging=relay_only) for _ in range(WORKERS))):
         await eventually(lambda: _outbox_is_empty(outbox_rows))
 
-    async with await aio_pika.connect(rabbitmq_url) as connection:
-        declared = await (await connection.channel()).declare_queue(queue, passive=True)
-    assert declared.declaration_result is not None
-    assert declared.declaration_result.message_count == MESSAGES
-
-
-def _worker(database_url: str, messaging: Messaging) -> Worker:
-    async def run(stopping: asyncio.Event) -> None:
-        await run_worker(
-            database_url=database_url,
-            jobs={},
-            longest_job=timedelta(0),
-            daily=[],
-            messaging=messaging,
-            stopping=stopping,
-        )
-
-    return run
+    assert await messages_ready(rabbitmq_url, queue) == MESSAGES
 
 
 async def _envelopes_in_the_outbox(sessions: Sessions) -> list[Envelope]:
@@ -113,7 +96,3 @@ async def _outbox_is_empty(outbox_rows: Count) -> bool:
 
 async def _all_handled(handled: Counter[str]) -> bool:
     return len(handled) == MESSAGES
-
-
-async def _queue_is_empty(stored_jobs: StoredJobs) -> bool:
-    return not await stored_jobs()

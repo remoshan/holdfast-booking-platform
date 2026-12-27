@@ -11,6 +11,7 @@ BOOKING_CANCELLED = "bookings.booking_cancelled"
 REMINDER_DUE = "bookings.reminder_due"
 PAYMENT_FAILED = "bookings.payment_failed"
 REFUND_ISSUED = "bookings.refund_issued"
+VERIFICATION_REQUESTED = "bookings.verification_requested"
 
 
 class BookingDetails(BaseModel):
@@ -41,7 +42,7 @@ class ReminderDue(BookingDetails):
 
 
 class PaymentFailed(BookingDetails):
-    """The booker's payment was declined, so the booking was not made and nothing was taken."""
+    """The payment was declined, so the booking was not made and nothing was taken."""
 
     price: int
     """What the booking would have cost, in minor units of the currency."""
@@ -52,3 +53,12 @@ class RefundIssued(BookingDetails):
     amount: int
     """What was refunded, in minor units of the currency: the whole charge."""
     currency: str
+
+
+class VerificationRequested(BaseModel):
+    """A link that verifies an account's email address, to be emailed to it."""
+
+    recipient: str
+    link: str
+    """Opening it verifies the address."""
+    expires_at: AwareDatetime

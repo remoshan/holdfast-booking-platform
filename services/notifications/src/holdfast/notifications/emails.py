@@ -1,8 +1,9 @@
-"""The emails the notifications service sends, one for each kind of booking event, written for the
-booker: the booking's resource, place and times on the location's clock."""
+"""The emails the notifications service sends: one for each kind of booking event, written for the
+booker, with the booking's resource, place and times on the location's clock; and one with the
+link that verifies an account's email address."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from holdfast.notifications.events import (
     PaymentFailed,
     RefundIssued,
     ReminderDue,
+    VerificationRequested,
 )
 
 # ISO 4217 currencies whose minor unit is not a hundredth of the major one. Prices travel as whole
@@ -82,7 +84,7 @@ def payment_failed(event: PaymentFailed) -> Email:
         event,
         "payment_failed",
         "Payment failed",
-        "Your payment was declined, so this booking was not made and nothing was charged:",
+        "The payment was declined, so this booking was not made and nothing was charged:",
         [f"Price: {format_amount(event.price, event.currency)}"],
         "If you still want it, please book it again.\n\n",
     )
@@ -93,9 +95,28 @@ def refund_issued(event: RefundIssued) -> Email:
         event,
         "refund_issued",
         "Refund issued",
-        "Your payment for this booking has been refunded in full:",
+        "The payment for this booking has been refunded in full:",
         [f"Refunded: {format_amount(event.amount, event.currency)}"],
         "",
+    )
+
+
+def email_verification(event: VerificationRequested, message_key: str) -> Email:
+    """The email with the link, named by the message that asked for it: the same for every
+    attempt to send it, and new for every link."""
+    expires_at = event.expires_at.astimezone(UTC)
+    return Email(
+        recipient=event.recipient,
+        subject="Verify your email address",
+        body=(
+            "Hello,\n\n"
+            "Open this link to verify your email address, so that you can book:\n\n"
+            f"  {event.link}\n\n"
+            f"It works until {expires_at:%A %d %B %Y, %H:%M} UTC. If you did not register "
+            "with Holdfast, you can ignore this email.\n\n"
+            "Holdfast\n"
+        ),
+        message_id=f"<email_verification.{message_key}@holdfast>",
     )
 
 
@@ -117,7 +138,8 @@ def _email(
     timezone = ZoneInfo(event.timezone)
     start = event.start.astimezone(timezone)
     end = event.end.astimezone(timezone)
-    # A name may contain line breaks, but an email header must stay on one line.
+    # The API refuses line breaks in names now, but one stored before may hold some, and an email
+    # header must stay on one line.
     resource_name = " ".join(event.resource_name.split())
     lines = [
         resource_name,

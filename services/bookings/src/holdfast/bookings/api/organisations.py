@@ -7,7 +7,8 @@ from uuid import UUID
 from fastapi import APIRouter, Request, Response, status
 from pydantic import Field, StringConstraints
 
-from holdfast.bookings.api.dependencies import CurrentUserId, DatabaseSession
+from holdfast.bookings.api import rate_limits
+from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
 from holdfast.bookings.api.schemas import Name, RequestSchema, ResponseSchema
 from holdfast.bookings.domain.organisations import OrganisationDetails
@@ -48,10 +49,21 @@ async def create_organisation(
     body: NewOrganisationRequest,
     actor_id: CurrentUserId,
     session: DatabaseSession,
+    rate_limiter: AppRateLimiter,
     request: Request,
     response: Response,
 ) -> OrganisationResponse:
-    """Create an organisation. Its creator becomes its first owner."""
+    """Create an organisation. Its creator becomes its first owner. Too many organisations
+    created from one client, or by one user, are refused with 429 until the seconds in
+    Retry-After have passed."""
+    await rate_limits.stay_within(
+        rate_limiter,
+        rate_limits.ORGANISATION_CREATION_PER_CLIENT,
+        rate_limits.client_address(request),
+    )
+    await rate_limits.stay_within(
+        rate_limiter, rate_limits.ORGANISATION_CREATION_PER_USER, str(actor_id)
+    )
     organisation = await service.create_organisation(
         session, actor_id, body.to_details(), body.currency
     )

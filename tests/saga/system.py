@@ -1,8 +1,10 @@
 """The system under test: the booking service's API and a worker of each service, run together in
-this process against real Postgres, RabbitMQ and Mailpit; a booker who drives it through the API;
-and what each service ends up holding, read straight from its database and from the mail catcher."""
+this process against real Postgres, RabbitMQ, Redis and Mailpit; a booker who drives it through
+the API; and what each service ends up holding, read straight from its database and from the mail
+catcher."""
 
 import asyncio
+import re
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -10,14 +12,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum, auto
 from itertools import count
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aio_pika
 from aio_pika.abc import AbstractConnection
-from aio_pika.exceptions import ChannelNotFoundEntity
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import func, or_, select, text
+from redis.asyncio import Redis
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from faults import FaultyLink
@@ -25,12 +28,15 @@ from holdfast.bookings import worker as bookings_worker
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.config import WorkerSettings as BookingsSettings
 from holdfast.bookings.main import create_app
+from holdfast.bookings.repositories.records import Base as BookingsBase
 from holdfast.bookings.repositories.records import BookingRecord
 from holdfast.messaging.records import JobRecord, JobStatus, OutboxRecord
 from holdfast.notifications import worker as notifications_worker
 from holdfast.notifications.config import WorkerSettings as NotificationsSettings
+from holdfast.notifications.records import Base as NotificationsBase
 from holdfast.payments import worker as payments_worker
 from holdfast.payments.config import WorkerSettings as PaymentsSettings
+from holdfast.payments.records import Base as PaymentsBase
 from holdfast.payments.records import ChargeRecord, ProviderChargeRecord
 
 type Json = dict[str, Any]
@@ -49,6 +55,8 @@ REPLAY = text("UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() W
 """The statement the README gives operators for running a dead job again."""
 JWT_SECRET = "a-secret-used-only-by-the-saga-suite"
 PASSWORD = "correct horse battery staple"
+VERIFICATION_EMAIL = "email_verification"
+"""The kind of email, read from its Message-ID, that carries the link verifying an address."""
 MAIL_FROM = "Holdfast <bookings@example.com>"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -68,13 +76,27 @@ QUEUES = {
     Service.PAYMENTS: payments_worker.QUEUE,
     Service.NOTIFICATIONS: notifications_worker.QUEUE,
 }
+RECORDS = {
+    Service.BOOKINGS: BookingsBase,
+    Service.PAYMENTS: PaymentsBase,
+    Service.NOTIFICATIONS: NotificationsBase,
+}
+"""What each service keeps in its database."""
 PUBLISHERS = (Service.BOOKINGS, Service.PAYMENTS)
 """The services that send messages, and so keep an outbox."""
+RABBITMQ_CONFIG = Path(__file__).parents[2] / "deploy" / "rabbitmq"
+"""Compose's broker definitions and settings: the exchange, each service's queue and its
+bindings, the users, and the caps on every client, which the suite's broker loads too."""
+BROKER_DEFINITIONS = "/etc/rabbitmq/definitions.json"
+"""Where the definitions are inside the broker's container, which imports them as it starts."""
+ADMINISTRATOR = "holdfast"
+"""The broker's administrator, as whom the suite watches and empties the queues. Each service logs
+in as a user named after it."""
 
 
 @dataclass(frozen=True, slots=True)
 class Infrastructure:
-    """Where the services' databases, the broker and the mail catcher listen."""
+    """Where the services' databases, the broker, the mail catcher and the API's Redis listen."""
 
     database_urls: Mapping[Service, str]
     rabbitmq_host: str
@@ -82,10 +104,11 @@ class Infrastructure:
     smtp_host: str
     smtp_port: int
     mail_api_url: str
+    redis_url: str
 
-    @property
-    def rabbitmq_url(self) -> str:
-        return f"amqp://holdfast:holdfast@{self.rabbitmq_host}:{self.rabbitmq_port}/"
+    def rabbitmq_url(self, user: str) -> str:
+        """The broker's URL for one of Compose's users, whose password is its name."""
+        return f"amqp://{user}:{user}@{self.rabbitmq_host}:{self.rabbitmq_port}/"
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,8 +149,8 @@ class Booker:
         self._bookings = f"{self._organisation}/resources/{resource_id}/bookings"
         self._hours = count()
 
-    async def book(self) -> Json:
-        """Book the room's next free hour, for 20.00 EUR."""
+    async def book(self, headers: dict[str, str] | None = None) -> Json:
+        """Book the room's next free hour, for 20.00 EUR, sending any other headers given."""
         hour = next(self._hours)
         hours_a_day = CLOSING_HOUR - OPENING_HOUR
         day = datetime.now(ZoneInfo(TIMEZONE)).date() + timedelta(
@@ -137,6 +160,7 @@ class Booker:
         response = await self._post(
             self._bookings,
             {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()},
+            headers,
         )
         assert response.status_code == 201, response.text
         booking: Json = response.json()
@@ -163,8 +187,10 @@ class Booker:
     def _path(self, booking: Json) -> str:
         return f"{self._organisation}/bookings/{booking['id']}"
 
-    async def _post(self, path: str, body: Json | None = None) -> Response:
-        return await self._api.post(path, json=body, headers=self._headers)
+    async def _post(
+        self, path: str, body: Json | None = None, headers: dict[str, str] | None = None
+    ) -> Response:
+        return await self._api.post(path, json=body, headers={**self._headers, **(headers or {})})
 
 
 class System:
@@ -210,11 +236,14 @@ class System:
         return len(workers)
 
     async def sign_up_booker(self) -> Booker:
-        """Sign up a member who owns an organisation, priced in EUR, with a meeting room at 20.00 an
-        hour, open from 08:00 to 18:00 every day."""
+        """Sign up a member who opens the link in their verification email, and owns an
+        organisation, priced in EUR, with a meeting room at 20.00 an hour, open from 08:00 to
+        18:00 every day."""
         credentials = {"email": "ada@example.com", "password": PASSWORD}
         registered = await self._api.post("/auth/register", json=credentials)
         assert registered.status_code == 201, registered.text
+        verified = await self._api.get(await self._verification_link(credentials["email"]))
+        assert verified.status_code == 200, verified.text
         tokens = (await self._api.post("/auth/login", json=credentials)).json()
         headers = {"Authorization": f"Bearer {tokens['access_token']}"}
         organisation = await self._create(
@@ -242,6 +271,11 @@ class System:
             headers,
         )
         return Booker(self._api, headers, organisation["id"], room["id"])
+
+    async def check_health(self) -> None:
+        """Ask the API for its health, as a proxy in front of it does all the time."""
+        response = await self._api.get("/health")
+        assert response.status_code == 200, response.text
 
     async def replay_dead_jobs(self, service: Service) -> None:
         """Run each of the service's dead jobs again, with the README's statement."""
@@ -383,19 +417,39 @@ class System:
             return list(await connection.scalars(select(OutboxRecord.type)))
 
     async def sent_emails(self) -> list[tuple[str, str]]:
-        """Every email sent, as its kind, such as confirmed, and the id of the booking it is
-        about, both read from its Message-ID."""
-        response = await self._mail.get("/api/v1/messages", params={"limit": 1000})
+        """Every email sent about a booking, as its kind, such as confirmed, and the id of the
+        booking, both read from its Message-ID. The booker's verification email is left out."""
         sent = []
-        for email in response.raise_for_status().json()["messages"]:
+        for email in await self._emails():
             kind, _, rest = email["MessageID"].partition(".")
-            sent.append((kind, rest.removesuffix("@holdfast")))
+            if kind != VERIFICATION_EMAIL:
+                sent.append((kind, rest.removesuffix("@holdfast")))
         return sent
+
+    async def _emails(self) -> list[Json]:
+        response = await self._mail.get("/api/v1/messages", params={"limit": 1000})
+        emails: list[Json] = response.raise_for_status().json()["messages"]
+        return emails
+
+    async def _verification_link(self, recipient: str) -> str:
+        """The link in the verification email sent to the recipient, once it arrives: the booking
+        service's worker publishes it, and the notifications service's sends it."""
+        async with asyncio.timeout(WAIT_SECONDS):
+            while True:
+                for email in await self._emails():
+                    kind = email["MessageID"].partition(".")[0]
+                    to = [address["Address"] for address in email["To"]]
+                    if kind == VERIFICATION_EMAIL and to == [recipient]:
+                        message = await self._mail.get(f"/api/v1/message/{email['ID']}")
+                        body: str = message.raise_for_status().json()["Text"]
+                        [link] = re.findall(r"https?://\S+", body)
+                        return str(link)
+                await asyncio.sleep(CHECK_INTERVAL)
 
     async def shut_down(self) -> None:
         """Stop every worker as a signal would, kill any still busy after a moment, then empty
-        every database, every queue and the mail catcher for the next test. A worker that failed
-        is reported once the next test has a clean start."""
+        every database, every queue, the mail catcher and the API's rate limits for the next test.
+        A worker that failed is reported once the next test has a clean start."""
         self._stopping.set()
         workers = [worker for workers in self._workers.values() for worker in workers]
         outcomes: list[BaseException | None] = []
@@ -404,35 +458,43 @@ class System:
             for worker in busy:
                 worker.cancel()
             outcomes = await asyncio.gather(*workers, return_exceptions=True)
-        for engine in self._engines.values():
+        for service, engine in self._engines.items():
             async with engine.begin() as connection:
-                tables = await connection.scalars(
-                    text(
-                        "SELECT tablename FROM pg_tables"
-                        " WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
-                    )
-                )
-                await connection.execute(text(f"TRUNCATE {', '.join(tables)}"))
+                # Rows that refer to another table's go first: the service's role may delete them,
+                # but not truncate a table.
+                for table in reversed(RECORDS[service].metadata.sorted_tables):
+                    await connection.execute(delete(table))
             await engine.dispose()
         channel = await self._rabbitmq.channel()
         for queue in QUEUES.values():
-            await channel.queue_delete(queue)
+            await (await channel.get_queue(queue)).purge()
         await channel.close()
         (await self._mail.delete("/api/v1/messages")).raise_for_status()
+        async with Redis.from_url(self.infrastructure.redis_url) as redis:
+            await redis.flushdb()
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
 
     async def _run(self, service: Service) -> None:
         url = self.infrastructure.database_urls[service]
-        broker = f"amqp://holdfast:holdfast@127.0.0.1:{self.broker.port}/"
+        # As the service's own user, through the link a test can cut.
+        broker = f"amqp://{service}:{service}@127.0.0.1:{self.broker.port}/"
         match service:
             case Service.BOOKINGS:
                 settings = BookingsSettings(database_url=url, rabbitmq_url=broker)
                 await bookings_worker.run_worker(settings, self._stopping)
             case Service.PAYMENTS:
+                # The provider's trouble is pinned off, whatever the shell exports for trying
+                # failures out.
                 await payments_worker.run_worker(
-                    PaymentsSettings(database_url=url, rabbitmq_url=broker), self._stopping
+                    PaymentsSettings(
+                        database_url=url,
+                        rabbitmq_url=broker,
+                        provider_delay_seconds=0,
+                        provider_failure_rate=0,
+                    ),
+                    self._stopping,
                 )
             case Service.NOTIFICATIONS:
                 await notifications_worker.run_worker(
@@ -457,8 +519,6 @@ class System:
         channel = await self._rabbitmq.channel()
         try:
             declared = await channel.declare_queue(queue, passive=True)
-        except ChannelNotFoundEntity:
-            return 0  # not declared yet, so its messages still wait in their senders' outboxes
         finally:
             await channel.close()
         return declared.declaration_result.message_count or 0
@@ -471,7 +531,11 @@ async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
     for the next test."""
     app = create_app(
         ApiSettings(
-            database_url=infrastructure.database_urls[Service.BOOKINGS], jwt_secret=JWT_SECRET
+            database_url=infrastructure.database_urls[Service.BOOKINGS],
+            jwt_secret=JWT_SECRET,
+            redis_url=infrastructure.redis_url,
+            # The API client's base URL, so that the link in a verification email opens through it.
+            public_url="http://bookings",
         )
     )
     async with (
@@ -479,7 +543,7 @@ async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="http://bookings") as api,
         AsyncClient(base_url=infrastructure.mail_api_url) as mail,
-        await aio_pika.connect(infrastructure.rabbitmq_url) as rabbitmq,
+        await aio_pika.connect(infrastructure.rabbitmq_url(ADMINISTRATOR)) as rabbitmq,
     ):
         system = System(infrastructure, broker, api, mail, rabbitmq)
         for service in Service:

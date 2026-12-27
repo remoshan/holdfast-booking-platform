@@ -16,14 +16,10 @@ pytestmark = pytest.mark.anyio
 
 type Json = dict[str, Any]
 type Book = Callable[..., Awaitable[Response]]
+type Members = Callable[[int], Awaitable[list[dict[str, str]]]]
 
 SIMULTANEOUS_REQUESTS = 50
 POOLED_CONNECTIONS = 5  # SQLAlchemy's default pool_size: idle connections the pool keeps open
-
-
-def _clock(minutes_after_opening: int) -> str:
-    hours, minutes = divmod(8 * 60 + minutes_after_opening, 60)
-    return f"{hours:02}:{minutes:02}"
 
 
 async def _open_pooled_connections(client: AsyncClient) -> None:
@@ -36,13 +32,14 @@ async def _open_pooled_connections(client: AsyncClient) -> None:
 
 
 async def test_only_one_of_many_simultaneous_requests_for_a_slot_succeeds(
-    client: AsyncClient, organisation: Json, resource: Json, book: Book
+    client: AsyncClient, organisation: Json, resource: Json, book: Book, members: Members
 ) -> None:
+    """Each request comes from a member of its own, so that none waits for another on one
+    member's lock: they reach the INSERT together, and the exclusion constraint decides."""
+    racers = await members(SIMULTANEOUS_REQUESTS)
     await _open_pooled_connections(client)
 
-    responses = await asyncio.gather(
-        *(book("09:00", "10:00") for _ in range(SIMULTANEOUS_REQUESTS))
-    )
+    responses = await asyncio.gather(*(book("09:00", "10:00", headers=racer) for racer in racers))
 
     assert Counter(response.status_code for response in responses) == {
         status.HTTP_201_CREATED: 1,
@@ -59,8 +56,8 @@ async def test_only_one_of_many_simultaneous_requests_for_a_slot_succeeds(
 async def test_simultaneous_retries_with_one_idempotency_key_make_one_booking(
     client: AsyncClient, organisation: Json, resource: Json, book: Book
 ) -> None:
-    """Retries that look up the key before the first request commits race its INSERT and wait
-    for its transaction to end; the rest, most of them, find its booking."""
+    """One member's retries take turns on the member's lock, so each finds the booking that the
+    first one made."""
     await _open_pooled_connections(client)
     key = {"Idempotency-Key": str(uuid4())}
 
@@ -77,13 +74,18 @@ async def test_simultaneous_retries_with_one_idempotency_key_make_one_booking(
 
 
 async def test_simultaneous_requests_for_different_slots_all_succeed(
-    client: AsyncClient, book: Book
+    client: AsyncClient, book: Book, slots: list[tuple[str, str]], members: Members
 ) -> None:
-    # Forty back-to-back 15-minute slots fill the 08:00 to 18:00 opening hours exactly.
-    slots = [(_clock(offset), _clock(offset + 15)) for offset in range(0, 10 * 60, 15)]
+    """Each from a member of its own, so that they reach the INSERT together."""
+    racers = await members(len(slots))
     await _open_pooled_connections(client)
 
-    responses = await asyncio.gather(*(book(start, end) for start, end in slots))
+    responses = await asyncio.gather(
+        *(
+            book(start, end, headers=racer)
+            for (start, end), racer in zip(slots, racers, strict=True)
+        )
+    )
 
     assert [response.status_code for response in responses] == [201] * len(slots)
 
