@@ -91,7 +91,7 @@ services:
   # Catches every email the notifications service sends; read them in its web interface on this
   # machine.
   mailpit:
-    image: axllent/mailpit:v1.33@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
+    image: axllent/mailpit:v1.35@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     ports:
       - "127.0.0.1:8025:8025"
 
