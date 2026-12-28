@@ -9,16 +9,16 @@ members = ["services/*", "libs/*", "tests/*"]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
-    "import-linter>=2.15",
-    "mypy>=2.4.1",
-    "opentelemetry-sdk>=1.46.1",
-    "pact-python>=4.2.0",
+    "httpx>=0.29.0",
+    "import-linter>=2.18",
+    "mypy>=2.5.0",
+    "opentelemetry-sdk>=1.46.2",
+    "pact-python>=4.3.0",
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
-    "ruff>=0.17.3",
-    "testcontainers>=4.15.0",
+    "ruff>=0.17.8",
+    "testcontainers>=4.16.0",
 ]
 
 [tool.ruff]

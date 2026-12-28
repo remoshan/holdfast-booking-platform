@@ -8,7 +8,7 @@ requires-python = ">=3.14"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
-    "email-validator>=2.3.0",
+    "email-validator>=2.4.0",
     "holdfast-messaging",
     "holdfast-observability",
     "pydantic>=2.14.2",
