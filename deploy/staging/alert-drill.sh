@@ -57,8 +57,10 @@ expect pending WorkerCutOff:{bookings,notifications,payments}-worker
 email=$(curl --fail --no-progress-meter http://10.213.1.201:8025/api/v1/message/latest)
 link=$(jq --raw-output .Text <<< "$email" | grep --only-matching 'https://\S*')
 curl --insecure --fail --no-progress-meter "$link"
-# With its question mark encoded, the API finds nothing there, but writes the whole of it to a line.
-curl --insecure --no-progress-meter "${link/\?/%3F}"
+# Without its question mark, the API finds nothing there, but writes the whole of it to a line.
+for mark in %3F ';'; do
+  curl --insecure --no-progress-meter "${link/\?/$mark}"
+done
 
 # UsedRefreshToken: the same token, twice. The second time ends the sign-in, so the account logs in
 # again.
@@ -94,10 +96,11 @@ curl --fail --no-progress-meter --retry 30 --retry-delay 2 --retry-all-errors \
   --json '{"routing_key": "payments", "payload": "?", "payload_encoding": "string", "properties": {}}'
 docker compose run --rm bookings-migrate alembic upgrade $'token=secret\n{token=secret}' || true
 
-# AuthRefusals: a guessed password, 25 times. An address so long that the API's line about it could
-# lose its status must not get that far.
+# AuthRefusals: a guessed password, 25 times, at an address that hides the guesses by encoding a
+# letter. An address so long that the API's line about it could lose its status must not get that
+# far.
 for _ in {1..25}; do
-  api /auth/login '{"email": "someone@example.com", "password": "a wrong password"}' || true
+  api /%61uth/login '{"email": "someone@example.com", "password": "a wrong password"}' || true
 done
 answer=$(curl --insecure --no-progress-meter --output /dev/null --write-out '%{http_code}' \
   "https://$HOST/auth/login?$(printf '%04000d' 0)")

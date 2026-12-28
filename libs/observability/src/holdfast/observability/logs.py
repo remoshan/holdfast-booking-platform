@@ -12,6 +12,7 @@ import os
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote, unquote
 
 from opentelemetry import trace
 
@@ -53,6 +54,18 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(line)
 
 
+def name_path_as_read(record: logging.LogRecord) -> bool:
+    """A filter for uvicorn's access lines, which may show a path as its client encoded it. It
+    writes the path that the API read instead, encoding all of it but letters, digits and _.-~/.
+    So a login sent to /%61uth/login counts as one for staging's alerts, and an email address in a
+    path has an encoded character, where staging cuts the path off (ADR-0025)."""
+    match record.args:
+        case (client, method, str(address), version, status):
+            path, mark, query = address.partition("?")
+            record.args = (client, method, quote(unquote(path)) + mark + query, version, status)
+    return True
+
+
 def logging_config() -> dict[str, Any]:
     """Every record of INFO and above, written to standard output as a line of JSON, in place of
     whatever handlers the process had: a configuration as `logging.config.dictConfig` takes it, so
@@ -70,6 +83,7 @@ def logging_config() -> dict[str, Any]:
             }
         },
         "root": {"level": "INFO", "handlers": ["stdout"]},
+        "loggers": {"uvicorn.access": {"filters": [name_path_as_read]}},
     }
 
 
