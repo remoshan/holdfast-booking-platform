@@ -96,7 +96,7 @@ async def test_an_unexpected_error_is_logged_and_hidden_behind_a_500_with_the_se
     assert "password" not in response.text
     assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
     [logged] = [record for record in caplog.records if record.name.startswith("holdfast")]
-    assert logged.exc_info is not None
+    assert logged.exc_info
     assert isinstance(logged.exc_info[1], RuntimeError)
 
 

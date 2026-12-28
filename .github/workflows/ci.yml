@@ -38,11 +38,13 @@ jobs:
       - run: uv sync --locked
       - run: make check
       # The receivers' tests rewrite their contracts in pacts/: any change there is a contract
-      # that changed without its file being committed.
+      # that changed without its file being committed, other than in the versions of Pact that each
+      # file names, which change when Dependabot updates it.
       - name: Check that the contracts the tests wrote are committed
         run: |
-          git status --porcelain -- pacts
-          test -z "$(git status --porcelain -- pacts)"
+          git add --intent-to-add pacts
+          git diff --exit-code HEAD \
+            --ignore-matching-lines='^ +"(ffi|models)": "[0-9.]+",?$' -- pacts
 
   audit:
     name: Audit dependencies
