@@ -733,7 +733,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.16.2" },
     { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "redis", specifier = ">=8.2.0" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
     { name = "tzdata", specifier = ">=2026.6" },
     { name = "uvicorn", specifier = ">=0.54.0" },
 ]
@@ -755,8 +755,8 @@ requires-dist = [
     { name = "aio-pika", specifier = ">=10.2.3" },
     { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "opentelemetry-api", specifier = ">=1.46.1" },
-    { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+    { name = "pydantic", specifier = ">=2.14.2" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
 ]
 
 [[package]]
@@ -784,7 +784,7 @@ requires-dist = [
     { name = "holdfast-observability", editable = "libs/observability" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pydantic-settings", specifier = ">=2.16.2" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
     { name = "tzdata", specifier = ">=2026.6" },
 ]
 
@@ -827,7 +827,7 @@ requires-dist = [
     { name = "holdfast-observability", editable = "libs/observability" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-settings", specifier = ">=2.16.2" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
 ]
 
 [[package]]
@@ -855,8 +855,8 @@ requires-dist = [
     { name = "holdfast-messaging", editable = "libs/messaging" },
     { name = "holdfast-notifications", editable = "services/notifications" },
     { name = "holdfast-payments", editable = "services/payments" },
-    { name = "redis", specifier = ">=8.2.1" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.6" },
+    { name = "redis", specifier = ">=8.2.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
 ]
 
 [[package]]

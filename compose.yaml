@@ -91,7 +91,7 @@ services:
   # Catches every email the notifications service sends; read them in its web interface on this
   # machine.
   mailpit:
-    image: axllent/mailpit:v1.33@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
+    image: axllent/mailpit:v1.35@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     ports:
       - "127.0.0.1:8025:8025"
 
@@ -115,7 +115,7 @@ services:
   # Counts the API's requests against its rate limits. The counts are short-lived, so it keeps
   # them in memory only. Only the API reaches it, inside Compose.
   redis:
-    image: redis:8.4-alpine@sha256:0c0e8ac24792a847348f32f0f319315f450ce05b497cc5ca73aaaa60021e3b45
+    image: redis:8.12-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     command: ["redis-server", "--save", "", "--appendonly", "no"]
 
   # Collects the services' traces, in memory; follow one in its web interface on this machine.
