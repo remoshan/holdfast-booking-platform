@@ -1,13 +1,8 @@
-# Recipes are single commands so they run the same under sh (CI, Git Bash) and cmd.exe.
-# Each member checks its types and tests, and each service and library its import rules, from its
-# own folder, with its own settings, in the environment of the whole workspace: from a member's
-# folder, uv would otherwise install only that member and leave out the shared development tools.
-IN_BOOKINGS = uv run --all-packages --directory services/bookings
-IN_NOTIFICATIONS = uv run --all-packages --directory services/notifications
-IN_PAYMENTS = uv run --all-packages --directory services/payments
-IN_MESSAGING = uv run --all-packages --directory libs/messaging
-IN_OBSERVABILITY = uv run --all-packages --directory libs/observability
-IN_SAGA = uv run --all-packages --directory tests/saga
+# Every recipe line is a single command, so it runs the same under sh and cmd.exe.
+#
+# Each workspace member is checked from its own folder, with its own settings. --all-packages gives
+# it the environment of the whole workspace, which includes the shared development tools.
+RUN_IN = uv run --all-packages --directory
 
 .PHONY: install up down migrate seed explain format imports lint typecheck contracts test check audit
 
@@ -15,8 +10,7 @@ install:
 	uv sync
 	uv run pre-commit install
 
-# Orphans are containers of services that were renamed or removed: left running, they would
-# keep their ports and block the services that replaced them.
+# Containers of renamed or removed services are orphans, and would keep their ports in use.
 up:
 	docker compose up --build --detach --remove-orphans
 
@@ -29,56 +23,54 @@ migrate:
 	docker compose run --build --rm payments-migrate
 
 seed:
-	$(IN_BOOKINGS) python scripts/seed.py
+	$(RUN_IN) services/bookings python scripts/seed.py
 
 explain:
-	$(IN_BOOKINGS) python scripts/explain.py
+	$(RUN_IN) services/bookings python scripts/explain.py
 
 format:
+	uv run ruff check --fix --exit-zero
 	uv run ruff format
-	uv run ruff check --fix
 
 imports:
-	$(IN_MESSAGING) lint-imports
-	$(IN_OBSERVABILITY) lint-imports
-	$(IN_BOOKINGS) lint-imports
-	$(IN_NOTIFICATIONS) lint-imports
-	$(IN_PAYMENTS) lint-imports
+	$(RUN_IN) libs/messaging lint-imports
+	$(RUN_IN) libs/observability lint-imports
+	$(RUN_IN) services/bookings lint-imports
+	$(RUN_IN) services/notifications lint-imports
+	$(RUN_IN) services/payments lint-imports
 
 lint: imports
 	uv run ruff check
 	uv run ruff format --check
 
 typecheck:
-	$(IN_MESSAGING) mypy
-	$(IN_OBSERVABILITY) mypy
-	$(IN_BOOKINGS) mypy
-	$(IN_NOTIFICATIONS) mypy
-	$(IN_PAYMENTS) mypy
-	$(IN_SAGA) mypy
+	$(RUN_IN) libs/messaging mypy
+	$(RUN_IN) libs/observability mypy
+	$(RUN_IN) services/bookings mypy
+	$(RUN_IN) services/notifications mypy
+	$(RUN_IN) services/payments mypy
+	$(RUN_IN) tests/saga mypy
 
-# Every receiving service writes its contracts to pacts/ before any sender's suite verifies them:
-# bookings and payments receive from each other, so no order of the suites alone would do.
+# Receivers write their contracts to pacts/ and senders verify them. Bookings and payments receive
+# from each other, so all contracts are written before any suite runs.
 contracts:
-	$(IN_BOOKINGS) pytest tests/contracts/test_payment_outcomes.py
-	$(IN_NOTIFICATIONS) pytest tests/contracts/test_booking_events.py
-	$(IN_PAYMENTS) pytest tests/contracts/test_booking_commands.py
+	$(RUN_IN) services/bookings pytest tests/contracts/test_payment_outcomes.py
+	$(RUN_IN) services/notifications pytest tests/contracts/test_booking_events.py
+	$(RUN_IN) services/payments pytest tests/contracts/test_booking_commands.py
 
 test: contracts
-	$(IN_MESSAGING) pytest
-	$(IN_OBSERVABILITY) pytest
-	$(IN_BOOKINGS) pytest
-	$(IN_NOTIFICATIONS) pytest
-	$(IN_PAYMENTS) pytest
-	$(IN_SAGA) pytest
+	$(RUN_IN) libs/messaging pytest
+	$(RUN_IN) libs/observability pytest
+	$(RUN_IN) services/bookings pytest
+	$(RUN_IN) services/notifications pytest
+	$(RUN_IN) services/payments pytest
+	$(RUN_IN) tests/saga pytest
 
 check: lint typecheck test
 
-# pip-audit checks every third-party package in the lock against the vulnerabilities PyPI lists.
-# uv exports the lock in the standard pylock format, whose platform markers pip-audit leaves alone,
-# so that a Linux build also checks the packages only Windows installs: from a requirements file it
-# would skip them. pip-audit reads such lock files only from a folder, every pylock.toml and
-# pylock.*.toml in it, so the export goes to a folder of its own.
+# The lock file is exported as pylock.toml because pip-audit applies the platform markers of a
+# requirements file, and would skip Windows-only packages on Linux. pip-audit checks every lock file
+# in a folder, so the export has a separate folder.
 AUDIT_FOLDER = $(or $(TEMP),/tmp)/holdfast-audit
 
 audit:

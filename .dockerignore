@@ -5,7 +5,7 @@
 deploy
 **/scripts
 **/tests
-# uv checks the lock against every workspace member, so a test suite's project file stays.
+# uv checks the lock file against every workspace member, including the saga test suite.
 !tests/*/pyproject.toml
 pacts
 **/__pycache__

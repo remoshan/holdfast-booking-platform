@@ -1,19 +1,18 @@
-// Sends the lines of the containers whose logs may leave staging (compose.staging.yaml) from the
-// server's journal to Grafana Cloud, or to whichever Loki LOKI_URL names.
+// Ships container logs from the server's systemd journal to the Loki instance at LOKI_URL, which is
+// Grafana Cloud on staging, after redacting anything that can contain a secret or an email address.
 
 loki.source.journal "docker" {
 	path = "/var/log/journal"
-	// How far it goes back when it starts after a pause. Loki takes no line older than a week.
+	// How far back to read after a pause. Loki rejects lines older than a week.
 	max_age = "168h"
-	// Only Docker's own process can write such entries, so no other program can pose as a container.
+	// Only Docker itself can write these entries, so no other program can impersonate a container.
 	matches       = "_SYSTEMD_UNIT=docker.service"
 	labels        = {job = "holdfast"}
 	relabel_rules = loki.relabel.service.rules
 	forward_to    = [loki.process.redacted.receiver]
 }
 
-// Each stream of lines is named by its Compose service. What Docker says itself names none, and
-// stays on the server.
+// Labels each line with its Compose service. Docker's own messages have none and are dropped.
 loki.relabel "service" {
 	forward_to = []
 
@@ -23,7 +22,7 @@ loki.relabel "service" {
 		action        = "keep"
 	}
 
-	// Docker cuts a line longer than 16 KiB into numbered pieces. Only the first makes sense alone.
+	// Docker splits lines over 16 KiB into numbered parts. Only the first is meaningful alone.
 	rule {
 		source_labels = ["__journal_container_partial_ordinal"]
 		regex         = "1?"
@@ -36,52 +35,52 @@ loki.relabel "service" {
 	}
 }
 
-// Takes out whatever can quote a secret or an email address, which then stays in the server's
-// journal.
+// Redacts everything that can quote a secret or an email address. The complete lines remain in the
+// server's journal.
 loki.process "redacted" {
-	// The proxy's errors about a single request or handshake can quote what a client sent, and one
-	// client can cause thousands a second. No alert counts them.
+	// Caddy's errors about single requests and handshakes can quote client input, and one client
+	// can cause thousands a second. No alert uses them.
 	stage.match {
 		selector = `{service_name="caddy"} |~ "\"logger\":\"http\\.log\\.error\"|\"msg\":\"tls-alpn challenge\""`
 		action   = "drop"
 	}
 
-	// An exception quotes what it failed on, such as a row with an email address and a password's
-	// hash.
+	// Exceptions quote the values they failed on, such as a row with an email address and a
+	// password hash.
 	stage.replace {
 		expression = `"exception": "((?:\\.|[^"\\])*)`
-		replace    = "on the server"
+		replace    = "redacted"
 	}
 
-	// So can the message of a library. Holdfast's own hold no email address and no secret (README,
-	// Logs), and alerts count what uvicorn says about each request and as the API starts.
+	// So can the messages of third-party libraries. Holdfast's own contain no secrets or email
+	// addresses, and the alerts need uvicorn's access and startup lines.
 	stage.match {
 		selector = `{job="holdfast"} !~ "\"logger\": \"(holdfast\\.|uvicorn\\.(access|error\", \"message\": \"Application startup complete))"`
 
 		stage.replace {
 			expression = `"message": "((?:\\.|[^"\\])*)`
-			replace    = "on the server"
+			replace    = "redacted"
 		}
 	}
 
-	// So can the address of a request: a verification link's holds its token. No path of Holdfast's
-	// needs a percent sign, so what follows one is made up, or a query string whose question mark a
-	// client encoded. The API's lines encode all of a path but letters, digits and _.-~/.
+	// So can the URI of a request, such as a verification link with its token. Holdfast's own paths
+	// contain no percent sign, so everything after one is redacted too: it can be a query string
+	// whose question mark the client encoded or replaced. This relies on normalise_access_path in
+	// libs/observability, which percent-encodes all of a path but letters, digits and _.-~/.
 	stage.replace {
 		expression = `[?%]((?:\\.|[^ "\\])+)`
 		replace    = "redacted"
 	}
 
-	// Every line is JSON, but for a migration's warnings and the exception that ends a process.
+	// Regular lines are JSON. Only migration warnings and fatal exceptions are plain text.
 	stage.replace {
 		expression = `^([^{].*|{[^"].*)`
-		replace    = "A line in plain text, on the server"
+		replace    = "Plain-text line redacted"
 	}
 
-	// Grafana Cloud takes 50 GB a month for free. One client that asks for long paths as fast as it
-	// can would use that up in six hours; this makes it most of a day. Holdfast's own lines stay
-	// whole: no client chooses their length, and the trace id they are searched by comes after the
-	// message.
+	// Keeps a client that requests long URIs at full speed from using up Grafana Cloud's free 50 GB
+	// a month within hours. Holdfast's own lines are not truncated: clients cannot influence their
+	// length, and their trace id comes after the message.
 	stage.match {
 		selector = `{job="holdfast"} !~ "\"logger\": \"holdfast\\."`
 
@@ -104,7 +103,7 @@ loki.write "grafana_cloud" {
 			password = sys.env("LOKI_TOKEN")
 		}
 
-		// For as long as Grafana Cloud is away, try again and read no further, rather than drop lines.
+		// Retry indefinitely while Grafana Cloud is unavailable, instead of dropping lines.
 		max_backoff_retries = 0
 	}
 }

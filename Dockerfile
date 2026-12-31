@@ -1,7 +1,8 @@
-# Builds the image of one service, named by SERVICE, such as bookings:
+# Builds the image of one service, selected with SERVICE:
+#
 #   docker build --build-arg SERVICE=bookings .
-# The image installs only that service and its dependencies. Compose sets each process's command.
-# Every image it starts from is pinned by digest, which Dependabot keeps up to date.
+#
+# The image contains only that service and its dependencies. Compose sets each process's command.
 
 FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv
 
@@ -11,7 +12,7 @@ COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0
 WORKDIR /app
 
-# Dependencies first, so code changes don't invalidate this layer.
+# Dependencies are installed first, so that code changes do not invalidate their layer.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
@@ -27,7 +28,7 @@ ARG SERVICE
 RUN useradd --system --no-create-home holdfast
 WORKDIR /app
 COPY --from=builder /app/.venv .venv
-# The service's settings, including where Alembic finds its migrations.
+# Alembic reads the location of the migrations from pyproject.toml.
 COPY services/${SERVICE}/pyproject.toml .
 COPY services/${SERVICE}/migrations migrations
 ENV PATH="/app/.venv/bin:$PATH"

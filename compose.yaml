@@ -1,3 +1,6 @@
+# The full stack for local development, and the base of staging: a change here also applies there,
+# unless compose.staging.yaml overrides it. Pulled images are pinned by digest, which Dependabot
+# keeps up to date, and the test suites read their image versions from this file.
 name: holdfast
 
 x-bookings-image: &bookings-image
@@ -21,6 +24,17 @@ x-payments-image: &payments-image
       SERVICE: payments
   image: holdfast-payments:local
 
+x-database: &database
+  image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+  # Checks over TCP: during first-time initialisation, a temporary server answers on the socket.
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=$$POSTGRES_USER --dbname=$$POSTGRES_DB"]
+    interval: 2s
+    timeout: 5s
+    retries: 15
+  # PostgreSQL writes a checkpoint before it stops, which can take longer than Docker's default.
+  stop_grace_period: 1m
+
 x-bookings-database-url: &bookings-database-url
   DATABASE_URL: postgresql+asyncpg://holdfast:holdfast@bookings-database:5432/holdfast
 
@@ -30,80 +44,52 @@ x-notifications-database-url: &notifications-database-url
 x-payments-database-url: &payments-database-url
   DATABASE_URL: postgresql+asyncpg://payments:payments@payments-database:5432/payments
 
-# Where every process sends its traces. Each also names itself, with OTEL_SERVICE_NAME, so a trace
-# shows which process each of its steps ran in.
 x-tracing: &tracing
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
 services:
-  # Every image pulled is pinned by digest, which Dependabot keeps up to date. The test suites start
-  # the ones named here, all but Jaeger's, so CI tests exactly what runs.
-
-  # Each service has a database of its own, which no other service reads.
   bookings-database:
-    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    <<: *database
     environment:
       POSTGRES_USER: holdfast
       POSTGRES_PASSWORD: holdfast
       POSTGRES_DB: holdfast
-    # An uncommon port on this machine only: no clash with other Postgres servers on the host,
-    # and the development password never faces the network. It is below 32768, since operating
-    # systems hand out and reserve the ports above for themselves.
+    # Loopback only: the password is in this file. Not 5432, to avoid a clash with a PostgreSQL
+    # server on the host. Below 32768, because operating systems reserve higher ports dynamically.
     ports:
       - "127.0.0.1:15432:5432"
     volumes:
       - database-data:/var/lib/postgresql
-    # Over TCP: while the image sets an empty server up, a temporary one answers on the socket.
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=holdfast --dbname=holdfast"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
 
   notifications-database:
-    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    <<: *database
     environment:
       POSTGRES_USER: notifications
       POSTGRES_PASSWORD: notifications
       POSTGRES_DB: notifications
     volumes:
       - notifications-data:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=notifications --dbname=notifications"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
 
   payments-database:
-    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    <<: *database
     environment:
       POSTGRES_USER: payments
       POSTGRES_PASSWORD: payments
       POSTGRES_DB: payments
     volumes:
       - payments-data:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=payments --dbname=payments"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
 
-  # Catches every email the notifications service sends; read them in its web interface on this
-  # machine.
+  # Captures every outgoing email. Web interface: http://localhost:8025
   mailpit:
     image: axllent/mailpit:v1.35@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     ports:
       - "127.0.0.1:8025:8025"
 
-  # Carries the messages between services. It declares the exchange, the services' queues and
-  # their bindings from deploy/rabbitmq. Each service logs in as a user of its own, which may only
-  # read from its queue and, if the service sends messages, publish its own types, and a service
-  # accepts each type of message only from the user named like the service that sends it. Its
-  # management UI, on this machine only, shows the queues and the messages waiting in them, to the
-  # administrator, holdfast.
+  # Topology, users and permissions come from deploy/rabbitmq.
+  # Management interface: http://localhost:15672 (user and password: holdfast)
   rabbitmq:
     image: rabbitmq:4.4-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
-    # The node takes its name, and with it the folder its data lives in, from the hostname.
+    # RabbitMQ names its data directory after the hostname, so the hostname must not change.
     hostname: rabbitmq
     ports:
       - "127.0.0.1:15672:15672"
@@ -112,14 +98,12 @@ services:
       - ./deploy/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
       - ./deploy/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-holdfast.conf:ro
 
-  # Counts the API's requests against its rate limits. The counts are short-lived, so it keeps
-  # them in memory only. Only the API reaches it, inside Compose.
+  # Holds the rate-limit counters, which are short-lived, so persistence is off.
   redis:
     image: redis:8.12-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     command: ["redis-server", "--save", "", "--appendonly", "no"]
 
-  # Collects the services' traces, in memory; follow one in its web interface on this machine.
-  # No service waits for it: a process that cannot reach it drops its spans and carries on.
+  # Stores traces in memory. Web interface: http://localhost:16686
   jaeger:
     image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     ports:
@@ -140,28 +124,26 @@ services:
     environment:
       <<: [*bookings-database-url, *tracing]
       OTEL_SERVICE_NAME: bookings-api
-      # Local development only. Every deployed environment sets its own random secret.
+      # For local development only. Every deployed environment generates its own secret.
       JWT_SECRET: local-development-secret-never-used-anywhere-else
       REDIS_URL: redis://redis:6379/0
-      # Where the links in verification emails point: the port published below.
       PUBLIC_URL: http://127.0.0.1:8000
-    # This machine only: seeded accounts share a published password.
+    # Loopback only: the seeded accounts share a published password.
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
-      # Started, not healthy: the API starts without Redis. While Redis is away, registering,
-      # logging in, changing a password, asking for a verification email and adding members are
-      # refused with 503, and the rest goes on unlimited.
       redis:
         condition: service_started
 
+  # The workers wait for RabbitMQ to start, not to be healthy: they run their jobs while the broker
+  # is down, and connect as soon as it is available. Each stop_grace_period is longer than the
+  # worker's longest job (SEND_DEADLINE_SECONDS, PROVIDER_TIMEOUT) and publish (PUBLISH_TIMEOUT), so
+  # that `docker compose stop` never interrupts one.
   bookings-worker:
     <<: *bookings-image
     command: ["python", "-m", "holdfast.bookings.worker"]
-    # Longer than a page of the outbox can wait for RabbitMQ's confirms, so that
-    # `docker compose stop` lets the work in hand finish.
     stop_grace_period: 30s
     environment:
       <<: [*bookings-database-url, *tracing]
@@ -170,8 +152,6 @@ services:
     depends_on:
       bookings-migrate:
         condition: service_completed_successfully
-      # Started, not healthy: the worker must run its jobs, holds' expiries among them, even while
-      # the broker is down. Its relay connects whenever the broker is there.
       rabbitmq:
         condition: service_started
 
@@ -187,8 +167,6 @@ services:
   notifications-worker:
     <<: *notifications-image
     command: ["python", "-m", "holdfast.notifications.worker"]
-    # Longer than the slowest job, an email whose send is cut off at SEND_DEADLINE_SECONDS, so
-    # that `docker compose stop` lets the job in hand finish.
     stop_grace_period: 2m
     environment:
       <<: [*notifications-database-url, *tracing]
@@ -202,7 +180,6 @@ services:
         condition: service_completed_successfully
       mailpit:
         condition: service_started
-      # Started, not healthy: the emails already received go out even while the broker is down.
       rabbitmq:
         condition: service_started
 
@@ -218,21 +195,17 @@ services:
   payments-worker:
     <<: *payments-image
     command: ["python", "-m", "holdfast.payments.worker"]
-    # Longer than the slowest job, a provider call cut off at PROVIDER_TIMEOUT, so that
-    # `docker compose stop` lets the job in hand finish.
     stop_grace_period: 30s
     environment:
       <<: [*payments-database-url, *tracing]
       OTEL_SERVICE_NAME: payments-worker
       RABBITMQ_URL: amqp://payments:payments@rabbitmq:5672/
-      # For trying failures out by hand: set them in the shell that runs `make up`.
+      # Set these in the shell to simulate a slow or failing payment provider.
       PROVIDER_DELAY_SECONDS: ${PROVIDER_DELAY_SECONDS:-0}
       PROVIDER_FAILURE_RATE: ${PROVIDER_FAILURE_RATE:-0}
     depends_on:
       payments-migrate:
         condition: service_completed_successfully
-      # Started, not healthy: the commands already received are carried out even while the
-      # broker is down.
       rabbitmq:
         condition: service_started
 

@@ -1,22 +1,17 @@
-# Every week, Dependabot proposes updates to the packages in uv.lock, the images the Dockerfile
-# starts from and Compose runs, the actions the workflows run and the pre-commit hooks, each release
-# at least three days old, its default wait, but for uv's image, whose registry gives no release
-# date. uv's own minor version moves by hand: uv builds the workspace's members with the backend it
-# bundles only while their uv_build bounds admit it, so those bounds, the Dockerfile's uv and CI's
-# uv change together.
+# uv's minor version is bumped by hand: uv uses its bundled build backend only while the members'
+# uv_build bounds admit it, so those bounds, the Dockerfile's uv and CI's uv must change together.
 version: 2
 updates:
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
-    # The packages the projects declare, and the ones the lock holds for them, which by default
-    # only security updates would touch.
+    # Includes transitive dependencies, which otherwise receive only security updates.
     allow:
       - dependency-type: all
     ignore:
       - dependency-name: uv_build
-    # One pull request a week for the minor and patch releases; each major release has its own.
+    # Minor and patch releases share one pull request a week. Each major release has its own.
     groups:
       python-packages:
         patterns: ["*"]
@@ -27,20 +22,18 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # CI tests Python 3.14: moving the image to a newer Python is a change of its own.
+      # CI tests Python 3.14, so moving to a newer Python is a separate change.
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: astral-sh/uv
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
-  # The images Compose runs beside Holdfast's own. The test suites start all but Jaeger, Caddy,
-  # Alloy and Loki, which CI starts as it rehearses the deploy to staging.
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
     ignore:
-      # A new major Postgres cannot read the old one's data: it needs a dump and a restore.
+      # A new major version of PostgreSQL cannot read existing data without a dump and restore.
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
 

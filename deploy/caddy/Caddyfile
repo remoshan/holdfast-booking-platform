@@ -1,14 +1,14 @@
-# The TLS proxy in front of the API on staging. Caddy gets a certificate for HOST from Let's Encrypt
-# and renews it; for localhost, it makes one of its own. It serves TLS 1.2 and later, and sets
-# X-Forwarded-For and X-Forwarded-Proto itself, whatever the client sent.
+# TLS proxy in front of the API on staging. Caddy obtains a certificate for HOST from Let's Encrypt
+# and renews it; for localhost, it issues one itself. It overwrites any X-Forwarded-For and
+# X-Forwarded-Proto header that a client sends.
 {
-	# A changed file starts a new container instead (compose.staging.yaml).
+	# Configuration changes recreate the container instead (compose.staging.yaml).
 	admin off
 	persist_config off
-	# Written out below, so that the limits here cover port 80 as well.
+	# The redirect is defined explicitly below, so that the limits here also apply to port 80.
 	auto_https disable_redirects
 
-	# Some of these lines leave the server, and a client can write anything into its headers.
+	# These logs leave the server, and request headers can contain anything.
 	log {
 		format filter {
 			request>headers delete
@@ -16,12 +16,12 @@
 	}
 
 	servers {
-		# One request at a time on each connection, so that the firewall's cap on a client's
-		# connections also caps the requests it has in hand.
+		# One request at a time per connection, so that the firewall's limit on a client's
+		# connections also limits its concurrent requests.
 		protocols h1
-		# A client that sends or reads slower than this loses its connection. Caddy reads a body only
-		# when the API is there to take it, and that can be after the first of the two waits below,
-		# of 30 seconds each: hence 40 for the body and 80 for the answer.
+		# Slower clients are disconnected. The body is read only once the API accepts the request,
+		# which can take up to lb_try_duration, so read_body must exceed that. The response can
+		# take response_header_timeout more, so write must exceed both together.
 		timeouts {
 			read_header 5s
 			read_body 40s
@@ -37,25 +37,26 @@ http:// {
 }
 
 {$HOST} {
-	# The API refuses a body above 16 KiB itself, with an answer that says why.
+	# The API itself rejects bodies over 16 KiB, with a descriptive error.
 	request_body {
 		max_size 32KiB
 	}
-	# The API's line about a request holds its address, at up to three times its length, and only
-	# then the status, which an alert counts. Docker writes a line in pieces of 16 KiB, and only the
-	# first leaves the server.
-	@long_address `size({uri}) > 4000`
-	respond @long_address 414
+	# In the API's access log line, the status follows the URI, which percent-encoding can make
+	# three times as long, and only the first 16 KiB of a line leave the server. A longer URI
+	# could hide the status from the alerts.
+	@long_uri `size({uri}) > 4000`
+	respond @long_uri 414
 	reverse_proxy bookings-api:8000 {
-		# How long a request waits for the API while a deploy migrates the database and replaces
-		# the API's container, or while the API has this many requests in hand.
+		# Requests wait this long while a deployment migrates the database and replaces the API's
+		# container, or while the API is already processing 100 requests.
 		lb_try_duration 30s
 		unhealthy_request_count 100
-		# No request_buffers: in Caddy 2.11.9, they can send one client's body as another's request.
+		# No request_buffers: in Caddy 2.11.9, they can send one client's body with another's
+		# request.
 		transport http {
-			# uvicorn closes a connection idle for 5 seconds, perhaps as a request leaves for it.
+			# uvicorn closes idle connections after 5 seconds, possibly just as a request is sent.
 			keepalive 4s
-			# As long as the wait above: a GET that ran out of a shorter one would be sent again.
+			# Not shorter than lb_try_duration, or a GET that timed out would be sent again.
 			response_header_timeout 30s
 		}
 	}
