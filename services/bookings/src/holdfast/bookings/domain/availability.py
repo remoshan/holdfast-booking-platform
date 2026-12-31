@@ -1,4 +1,4 @@
-"""Availability: the parts of a day that a resource can still be booked for."""
+"""Availability of a resource: the periods of a day that can be booked."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -21,7 +21,10 @@ class Availability:
 def bookable_periods(
     location: Location, day: date, booked: Iterable[Period], now: datetime
 ) -> list[Period]:
-    """The free periods on a local calendar day that a new booking could still use."""
+    """Return the periods of a local calendar day that a new booking can use.
+
+    A day outside the booking horizon, or on which the location is closed, has none.
+    """
     today = now.astimezone(location.timezone).date()
     opening_period = location.opening_period(day)
     if opening_period is None or not today <= day <= last_bookable_day(location, now):
@@ -34,7 +37,7 @@ def bookable_periods(
 
 
 def free_periods(window: Period, booked: Iterable[Period]) -> list[Period]:
-    """The parts of the window that no booked period covers."""
+    """Return the parts of the window that no booked period covers."""
     free: list[Period] = []
     start = window.start
     for period in sorted(booked):
@@ -48,7 +51,7 @@ def free_periods(window: Period, booked: Iterable[Period]) -> list[Period]:
 
 
 def _next_grid_point(now: datetime, timezone: ZoneInfo) -> datetime:
-    """The first grid boundary at or after now, measured on the local clock."""
+    """Return the first grid boundary at or after `now`, measured on the local clock."""
     local = now.astimezone(timezone)
     floor = local.replace(
         minute=local.minute - local.minute % GRID_MINUTES, second=0, microsecond=0

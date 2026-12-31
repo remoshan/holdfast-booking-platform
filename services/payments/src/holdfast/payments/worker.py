@@ -1,9 +1,8 @@
-"""The payments service's worker: takes the booking service's commands to charge and refund
-bookings, carries them out through the provider, and publishes each outcome, until stopped.
+"""Runs the payments service's worker: `python -m holdfast.payments.worker`.
 
-Run it with `python -m holdfast.payments.worker`. Any number of workers can run side by side,
-though only as many send and receive messages as the limits on the service's RabbitMQ user let
-connect.
+The worker charges and refunds bookings on command, and publishes the outcomes. Any number of
+workers can run in parallel, but the connection limit of the service's RabbitMQ user caps how
+many of them send and receive messages.
 """
 
 import asyncio
@@ -12,19 +11,20 @@ from datetime import timedelta
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from holdfast.messaging import worker as messaging_worker
-from holdfast.messaging.worker import Messaging
+from holdfast.messaging.worker import MessagingConfig
 from holdfast.observability.logs import configure_logging
 from holdfast.observability.tracing import configure_tracing
 from holdfast.payments.config import WorkerSettings
-from holdfast.payments.handlers import PROVIDER_TIMEOUT, handlers
+from holdfast.payments.handlers import PROVIDER_TIMEOUT, build_handlers
 from holdfast.payments.provider import Provider
 
+# The service's RabbitMQ queue, which stores commands while no worker is running.
 QUEUE = "payments"
-"""The service's queue on RabbitMQ, which keeps the commands while the service is down."""
 
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
-    # The provider keeps its books apart from the jobs' transactions, on an engine of its own.
+    # A separate engine, so that the provider's commits are independent of the jobs'
+    # transactions.
     provider_engine = create_async_engine(str(settings.database_url), hide_parameters=True)
     provider = Provider(
         async_sessionmaker(provider_engine),
@@ -35,13 +35,13 @@ async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
         await messaging_worker.run_worker(
             database_url=str(settings.database_url),
             jobs={},
-            # Every job waits on the provider at most this long.
-            longest_job=PROVIDER_TIMEOUT,
+            # No job waits for the provider longer than this.
+            longest_external_wait=PROVIDER_TIMEOUT,
             daily=[],
-            messaging=Messaging(
+            messaging=MessagingConfig(
                 str(settings.rabbitmq_url),
                 queue=QUEUE,
-                messages=handlers(provider),
+                messages=build_handlers(provider),
                 publishes=True,
             ),
             stopping=stopping,

@@ -1,17 +1,17 @@
-"""The booking service's side of its contracts, as the provider of the messages that notifications
-and payments receive. Each message is produced by the service's own code against a real database
-and wrapped as the relay wraps it, then checked against every contract in pacts/ that names this
-service as its provider."""
+"""Verifies the messages the booking service sends against its consumers' contracts in pacts/.
+
+The service's own code produces each message against a real database, and the test wraps it in
+an envelope, as the relay does.
+"""
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 from pact import Verifier
 from pact._server import HandlerHttpServer
 from pact.types import Message
@@ -22,21 +22,16 @@ from holdfast.bookings.services import jobs
 from holdfast.messaging import outbox
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import OutboxRecord
+from tests.support import Book, Json, Pay, Settle, booking_path
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Book = Callable[..., Awaitable[Response]]
-type Pay = Callable[..., Awaitable[Response]]
-type Settle = Callable[..., Awaitable[bool]]
 
 PACTS = Path(__file__).parents[4] / "pacts"
 
 
 @pytest.fixture(autouse=True)
 def close_the_message_relay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pact-python 4.2 stops the server that relays each message to the verifier without closing
-    its socket, which leaks the socket. Close it as the server stops."""
+    """Close the socket of pact-python's message relay, which its shutdown leaves open."""
     stop = HandlerHttpServer.shutdown
 
     def stop_and_close(server: HandlerHttpServer[Any]) -> None:
@@ -48,7 +43,7 @@ def close_the_message_relay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def do_not_track(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pact's verifier reports anonymous usage statistics unless told not to."""
+    """Disable the usage statistics that Pact's verifier reports by default."""
     monkeypatch.setenv("PACT_DO_NOT_TRACK", "true")
 
 
@@ -63,11 +58,11 @@ async def test_the_service_sends_every_message_as_its_consumers_expect(
 ) -> None:
     free = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
     cancelled = (await book("10:00", "11:00", resource_id=free_resource["id"])).json()
-    await client.post(f"{_path(cancelled)}/cancel")
+    await client.post(f"{booking_path(cancelled)}/cancel")
     paid = (await book("11:00", "12:00")).json()
     await pay(paid)
     await settle("charge_succeeded", paid)
-    await client.post(f"{_path(paid)}/cancel")
+    await client.post(f"{booking_path(paid)}/cancel")
     await settle("charge_refunded", paid)
     declined = (await book("12:00", "13:00")).json()
     await pay(declined, "pm_card_declined")
@@ -76,8 +71,8 @@ async def test_the_service_sends_every_message_as_its_consumers_expect(
     while await run_next_job(app.state.sessions, jobs.HANDLERS, remind_at):
         pass
     sent = await _sent(app)
-    # Pact serves each message to its verifier from a local server on IPv4. Naming that address
-    # spares a failed try over IPv6 first, a third of a second per message on Windows.
+    # Pact serves the messages to its verifier from a local server on IPv4. Naming that address
+    # avoids a failed IPv6 attempt, which costs a third of a second per message on Windows.
     verifier = (
         Verifier("bookings", host="127.0.0.1")
         .add_source(PACTS)
@@ -109,18 +104,13 @@ async def test_the_service_sends_every_message_as_its_consumers_expect(
         pytest.fail(verifier.output(strip_ansi=True))
 
 
-def _path(booking: Json) -> str:
-    return f"/organisations/{booking['organisation_id']}/bookings/{booking['id']}"
-
-
 async def _sent(app: FastAPI) -> dict[tuple[str, str], Message]:
-    """Every message waiting in the outbox, wrapped as the relay wraps it, by its type and the
-    booking or email address it is about."""
+    """Return the enveloped outbox messages, keyed by type and by booking id or recipient."""
     async with app.state.sessions() as session:
         rows = await session.scalars(select(OutboxRecord))
         return {
             (row.type, row.data.get("booking_id", row.data.get("recipient"))): {
-                "contents": outbox.envelope_of(row).model_dump_json().encode(),
+                "contents": outbox.to_envelope(row).model_dump_json().encode(),
                 "metadata": None,
                 "content_type": "application/json",
             }

@@ -1,4 +1,4 @@
-"""Expected failures, whichever layer raises them; the API maps each one to an HTTP problem."""
+"""Expected failures, raised by any layer. The API maps each one to a problem response."""
 
 from uuid import UUID
 
@@ -12,13 +12,14 @@ class AuthenticationError(DomainError):
 
 
 class PermissionDeniedError(DomainError):
-    """The caller is known but may not do this: their role in the organisation is too low, or the
-    current password they gave is wrong."""
+    """The caller's role does not allow the action, or their current password is wrong."""
 
 
 class EmailNotVerifiedError(PermissionDeniedError):
-    """The caller has not yet opened a link emailed to their address, so may not book: anyone
-    can register with someone else's address, and bookings send it emails."""
+    """The caller may not book until they have verified their email address.
+
+    Anyone can register an address they do not own, and each booking sends emails to it.
+    """
 
 
 class NotFoundError(DomainError):
@@ -27,11 +28,11 @@ class NotFoundError(DomainError):
 
 
 class ConflictError(DomainError):
-    """The request clashes with the current state, such as a slug that is already taken."""
+    """The request conflicts with the current state, such as a slug that is already taken."""
 
 
 class InvalidBookingError(DomainError):
-    """The requested booking breaks one of the booking rules."""
+    """The requested booking breaks a booking rule."""
 
 
 class BookingConflictError(ConflictError):
@@ -39,8 +40,8 @@ class BookingConflictError(ConflictError):
 
 
 class TooManyBookingsError(ConflictError):
-    """The member already holds as many upcoming bookings in the organisation as anyone may."""
+    """The member has reached the limit on upcoming bookings in the organisation."""
 
 
 class IdempotencyKeyReusedError(DomainError):
-    """An idempotency key that already made a booking came with a different booking request."""
+    """The idempotency key was already used for a different booking request."""

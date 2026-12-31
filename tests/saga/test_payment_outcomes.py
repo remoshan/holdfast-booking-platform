@@ -1,6 +1,7 @@
-"""The saga end to end, through the three services and RabbitMQ: a payment, a decline and a refund,
-and a charge still in flight when the hold runs out or the booker cancels. Each ends with the
-services agreeing on what the booking became, what money moved and what its booker was told."""
+"""Tests of the payment saga end to end: payments, declines and refunds, including late outcomes.
+
+A late outcome arrives after the hold has expired or the booker has cancelled.
+"""
 
 import pytest
 
@@ -22,7 +23,7 @@ async def test_a_paid_booking_is_confirmed(system: System, booker: Booker) -> No
     await assert_consistent(system)
 
 
-async def test_a_declined_card_frees_the_slot_and_tells_the_booker(
+async def test_a_declined_card_frees_the_slot_and_notifies_the_booker(
     system: System, booker: Booker
 ) -> None:
     booking = await booker.book()
@@ -57,7 +58,7 @@ async def test_a_cancelled_paid_booking_is_refunded_in_full(system: System, book
         ("pm_card_declined", ("expired", "declined"), ["payment_failed"]),
     ],
 )
-async def test_a_charge_that_lands_after_the_hold_ran_out(
+async def test_an_outcome_that_arrives_after_the_hold_expired_never_confirms_the_booking(
     system: System,
     booker: Booker,
     provider_faults: ProviderFaults,
@@ -70,7 +71,7 @@ async def test_a_charge_that_lands_after_the_hold_ran_out(
     provider_faults.plan_charge(booking["id"], in_flight)
     await booker.pay(booking, card)
     await system.wait_for(in_flight.reached)
-    await system.until(booking, "expired", "charging")
+    await system.wait_for_state(booking, "expired", "charging")
 
     in_flight.open()
     await system.settle()
@@ -87,7 +88,7 @@ async def test_a_charge_that_lands_after_the_hold_ran_out(
         ("pm_card_declined", ("cancelled", "declined"), ["cancelled"]),
     ],
 )
-async def test_a_charge_that_lands_after_the_booker_cancelled(
+async def test_an_outcome_that_arrives_after_a_cancellation_never_confirms_the_booking(
     system: System,
     booker: Booker,
     provider_faults: ProviderFaults,

@@ -1,4 +1,4 @@
-"""Password hashing and the tokens that prove who a request comes from."""
+"""Password hashing, access tokens, refresh tokens and email verification tokens."""
 
 import asyncio
 import hashlib
@@ -12,16 +12,13 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
 ACCESS_TOKEN_LIFETIME = timedelta(minutes=15)
+# Counted from the login: refreshing a sign-in does not extend it.
 SIGN_IN_LIFETIME = timedelta(days=30)
-"""How long a sign-in lasts from logging in, however often it is refreshed: every refresh token of
-it expires then, and its user logs in again."""
+# Long enough for a user who reads the email the next day.
 VERIFICATION_LINK_LIFETIME = timedelta(days=2)
-"""How long a link to verify an email address works, so that someone who finds the email the
-next day can still use it."""
 _SIGNING_ALGORITHM = "HS256"
 
-# Argon2id is deliberately slow to compute, so hashing runs in a worker thread rather than
-# blocking the event loop that serves every other request.
+# Argon2id is slow by design, so hashing runs in a thread to keep the event loop free.
 _password_hasher = PasswordHasher()
 
 
@@ -30,29 +27,29 @@ async def hash_password(password: str) -> str:
 
 
 async def verify_password(password_hash: str | None, password: str) -> bool:
-    """Check a password against its hash. Without a hash, take just as long and return False.
+    """Check a password against its hash. Without a hash, take the same time and return False.
 
-    Answering faster for emails that have no account would reveal which emails do.
+    A faster response for an email address without an account would reveal which addresses have one.
     """
     return await asyncio.to_thread(_verify, password_hash, password)
 
 
 def _verify(password_hash: str | None, password: str) -> bool:
-    # In the worker thread, so that making the unused hash, the first time, is too.
+    # _dummy_hash() is called here, in the thread, because its first call computes a hash.
     try:
-        _password_hasher.verify(password_hash or _unused_hash(), password)
+        _password_hasher.verify(password_hash or _dummy_hash(), password)
     except VerificationError:
         return False
     return password_hash is not None
 
 
 def password_needs_rehash(password_hash: str) -> bool:
-    """Whether the hash was made with settings other than today's, and should be replaced."""
+    """Return whether the hash was made with outdated settings and should be replaced."""
     return _password_hasher.check_needs_rehash(password_hash)
 
 
 @cache
-def _unused_hash() -> str:
+def _dummy_hash() -> str:
     return _password_hasher.hash("a password that belongs to no account")
 
 
@@ -62,9 +59,9 @@ def issue_access_token(user_id: UUID, secret: str, now: datetime) -> str:
 
 
 def read_access_token(token: str, secret: str) -> UUID | None:
-    """The user an access token was issued to, or None if it is forged, malformed or expired."""
+    """Return the user id from an access token, or None if it is forged, malformed or expired."""
     try:
-        # Accepting only the algorithm we sign with stops a forged "alg: none" token.
+        # Accepting only the signing algorithm rejects forged tokens that declare "alg: none".
         claims = jwt.decode(
             token,
             secret,
@@ -77,15 +74,13 @@ def read_access_token(token: str, secret: str) -> UUID | None:
 
 
 def new_random_token() -> str:
-    """A refresh token, or the token in an email verification link: 256 random bits, as 43
-    URL-safe characters."""
+    """Return a new refresh or verification token: 256 random bits as 43 URL-safe characters."""
     return secrets.token_urlsafe(32)
 
 
 def hash_random_token(token: str) -> str:
-    """Only this hash is stored, so a leaked database holds no usable tokens.
+    """Hash a random token for storage, so that a leaked hash cannot be used as the token.
 
-    A random token is 256 bits and cannot be guessed, so unlike a password it needs no slow
-    hash.
+    SHA-256 is enough: a 256-bit random token cannot be guessed, unlike a password.
     """
     return hashlib.sha256(token.encode()).hexdigest()

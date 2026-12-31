@@ -1,7 +1,7 @@
 [project]
 name = "holdfast-bookings"
 version = "0.1.0"
-description = "Holdfast's booking service: the HTTP API and the worker that runs its background jobs."
+description = "Holdfast's booking service: the HTTP API and its background worker."
 license = "MIT"
 authors = [{ name = "Francis Remoshan" }]
 requires-python = ">=3.14"
@@ -32,25 +32,23 @@ requires = ["uv_build>=0.13.6,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# Every service is one part of the holdfast namespace package, so there is no holdfast/__init__.py.
+# Part of the holdfast namespace package, so there is no holdfast/__init__.py.
 module-name = "holdfast.bookings"
 
 [tool.alembic]
-# Relative to this file, not to the folder Alembic runs in.
+# Relative to this file, not to the working directory.
 script_location = "%(here)s/migrations"
 
 [tool.mypy]
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src", "tests", "migrations", "scripts"]
-# Name modules after their path (tests.unit.conftest), so the conftest.py files don't clash.
+# Name modules by path, such as tests.unit.conftest, so that the conftest.py files do not clash.
 mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The other services and the messaging library are roots too, so that contracts can forbid them by
-# name: seen from the booking service alone, they are part of an external namespace that
-# import-linter cannot see into.
+# The other parts of the holdfast namespace are listed so that the contracts can name them.
 root_packages = [
     "holdfast.bookings",
     "holdfast.messaging",
@@ -74,15 +72,15 @@ layers = [
 name = "Routers reach the database only through services"
 type = "forbidden"
 source_modules = ["holdfast.bookings.api"]
-# The messaging library's job queue and outbox write to the database too.
+# The messaging library also writes to the database: jobs and outgoing messages.
 forbidden_modules = ["holdfast.bookings.repositories", "holdfast.messaging"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
-name = "The domain is free of frameworks"
+name = "The domain does not import frameworks"
 type = "forbidden"
 source_modules = ["holdfast.bookings.domain"]
-# The messaging library brings SQLAlchemy and RabbitMQ along.
+# The messaging library depends on SQLAlchemy and aio-pika.
 forbidden_modules = [
     "aio_pika",
     "fastapi",
@@ -93,7 +91,7 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "The service knows no other service"
+name = "The service does not import other services"
 type = "forbidden"
 source_modules = ["holdfast.bookings"]
 forbidden_modules = ["holdfast.notifications", "holdfast.payments"]
@@ -102,6 +100,6 @@ forbidden_modules = ["holdfast.notifications", "holdfast.payments"]
 strict = true
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
-# Lets tests import the scripts they cover, such as scripts.seed.
+# Lets the tests import scripts.seed and tests.support.
 pythonpath = ["."]
 filterwarnings = ["error"]

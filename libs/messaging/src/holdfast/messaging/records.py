@@ -1,6 +1,8 @@
-"""The tables the library owns, on its own MetaData. Each service copies the ones it uses into its
-own MetaData with add_tables_to, so that its migrations, its schema test and its test cleanup see
-the whole of its database."""
+"""The messaging library's tables.
+
+Each service copies the ones it uses into its own MetaData with add_tables_to, so that its
+migrations and tests cover its whole database.
+"""
 
 from datetime import datetime
 from enum import StrEnum, auto
@@ -11,8 +13,8 @@ from sqlalchemy import DateTime, Enum, Index, MetaData, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-# Deterministic constraint names, so migrations can reference and drop them reliably. Every
-# service builds its own MetaData with them, so a copied table keeps the names it has here.
+# Deterministic constraint names, so that migrations can refer to them. Every service uses the
+# same convention, so a copied table keeps the names it has here.
 NAMING_CONVENTION = {
     "ix": "ix_%(table_name)s_%(column_0_N_name)s",
     "uq": "uq_%(table_name)s_%(column_0_N_name)s",
@@ -24,9 +26,9 @@ NAMING_CONVENTION = {
 
 class JobStatus(StrEnum):
     QUEUED = auto()
+    # The job failed MAX_ATTEMPTS times, or it holds an unreadable delivery. It is kept with
+    # its last error until an operator requeues it or DEAD_JOB_RETENTION has passed.
     DEAD = auto()
-    """Failed MAX_ATTEMPTS times, or a delivery that was not accepted. The job is kept, with its
-    last error, until someone requeues it or DEAD_JOB_RETENTION has passed."""
 
 
 class Base(DeclarativeBase):
@@ -34,8 +36,10 @@ class Base(DeclarativeBase):
 
 
 def string_enum(enum: type[StrEnum], name: str) -> Enum:
-    """Store enum values as text guarded by a CHECK constraint, which is easier to extend later
-    than a native Postgres enum."""
+    """Return a column type that stores the enum as text with a CHECK constraint.
+
+    Such a column is easier to extend than a native Postgres enum.
+    """
     return Enum(
         enum,
         name=name,
@@ -47,12 +51,11 @@ def string_enum(enum: type[StrEnum], name: str) -> Enum:
 
 
 class JobRecord(Base):
-    """Work that runs after the transaction that queued it commits: a service's own jobs, and the
-    messages it received."""
+    """A queued or dead job: either the service's own work or a received message."""
 
     __tablename__ = "jobs"
     __table_args__ = (
-        # Workers look only at queued jobs, the most overdue first.
+        # For claim_next, which looks up the most overdue queued job.
         Index(
             "ix_jobs_queued_run_at",
             "run_at",
@@ -65,19 +68,18 @@ class JobRecord(Base):
     kind: Mapped[str] = mapped_column(String(32))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     status: Mapped[JobStatus] = mapped_column(string_enum(JobStatus, "job_status"))
+    # The number of failed attempts.
     attempts: Mapped[int]
-    """How many times the job has failed."""
+    # When the job is due. For a dead job, when its last attempt began.
     run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    """When the job is due or, once it is dead, when its last attempt began."""
     last_error: Mapped[str | None]
-    # SQL NULL, rather than JSON's null, when the work that queued the job was in no trace.
+    # The trace context of the work that queued the job. Without one it is SQL NULL, not JSON
+    # null, so that IS NULL finds the jobs without a trace.
     trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
-    """The W3C Trace Context of the work that queued the job, which running it continues."""
 
 
 class ReceivedMessageRecord(Base):
-    """The id of every message the service received in the last RETENTION, so that a copy of one
-    is recognised and dropped."""
+    """The id of a received message, kept for MESSAGE_ID_RETENTION to recognise duplicates."""
 
     __tablename__ = "received_messages"
 
@@ -88,7 +90,7 @@ class ReceivedMessageRecord(Base):
 
 
 class OutboxRecord(Base):
-    """A message waiting to be published, written in the transaction of the change that sends it."""
+    """A message waiting to be published, written in the transaction that sends it."""
 
     __tablename__ = "outbox"
 
@@ -96,12 +98,14 @@ class OutboxRecord(Base):
     type: Mapped[str] = mapped_column(String(32))
     data: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # The trace context of the work that sent the message, or SQL NULL, as in JobRecord.
     trace_context: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
-    """The W3C Trace Context of the change that sent the message, which publishing it continues."""
 
 
 def add_tables_to(metadata: MetaData, *records: type[Base]) -> None:
-    """Copy the tables of these records into a service's MetaData. The library's queries keep
-    using its own mappings, which name the same tables."""
+    """Copy the tables of these records into a service's MetaData.
+
+    The library's queries use its own records, which map to the same table names.
+    """
     for record in records:
         Base.metadata.tables[record.__tablename__].to_metadata(metadata)

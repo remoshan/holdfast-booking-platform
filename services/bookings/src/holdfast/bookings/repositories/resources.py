@@ -56,9 +56,11 @@ async def update(
 
 
 async def remove(session: AsyncSession, organisation_id: UUID, resource_id: UUID) -> None:
-    # Bookings keep their resource for history, so a resource that was ever booked stays.
-    has_bookings = ConflictError(f"Resource {resource_id} has bookings and cannot be deleted.")
-    with violation_raises(FOREIGN_KEY_VIOLATION, has_bookings):
+    # Bookings are kept as history, so a resource that was ever booked cannot be deleted.
+    has_bookings_error = ConflictError(
+        f"Resource {resource_id} has bookings and cannot be deleted."
+    )
+    with violation_raises(FOREIGN_KEY_VIOLATION, has_bookings_error):
         deleted_id = await session.scalar(
             delete(ResourceRecord)
             .where(

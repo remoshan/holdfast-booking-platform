@@ -1,4 +1,4 @@
-"""Resources: the desks and rooms of a location, and when they are free."""
+"""Routes for resources, the desks and rooms of a location, and for their availability."""
 
 from datetime import date, datetime
 from typing import Annotated
@@ -11,7 +11,7 @@ from pydantic import Field
 from holdfast.bookings.api import rate_limits
 from holdfast.bookings.api.dependencies import AppRateLimiter, CurrentUserId, DatabaseSession
 from holdfast.bookings.api.pagination import PageQuery, PageResponse, next_cursor
-from holdfast.bookings.api.schemas import Name, PeriodResponse, RequestSchema, ResponseSchema
+from holdfast.bookings.api.schemas import Name, RequestSchema, ResponseSchema
 from holdfast.bookings.domain.resources import ResourceDetails, ResourceKind
 from holdfast.bookings.services import resources as service
 
@@ -45,10 +45,15 @@ class ResourceResponse(ResponseSchema):
     created_at: datetime
 
 
+class PeriodResponse(ResponseSchema):
+    start: datetime
+    end: datetime
+
+
 class AvailabilityResponse(ResponseSchema):
     resource_id: UUID
     timezone: ZoneInfo
-    free: list[PeriodResponse] = Field(description="Periods a new booking could still use.")
+    free: list[PeriodResponse] = Field(description="Periods that can still be booked.")
 
 
 @router.post("/locations/{location_id}/resources", status_code=status.HTTP_201_CREATED)
@@ -62,12 +67,15 @@ async def create_resource(
     request: Request,
     response: Response,
 ) -> ResourceResponse:
-    """Add a resource to a location. Too many locations and resources created from one client, or
-    by one user, are refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Add a resource to the location.
+
+    Locations and resources share a rate limit per client and per user: excess requests get 429
+    with a Retry-After header.
+    """
+    await rate_limits.enforce(
         rate_limiter, rate_limits.SETUP_PER_CLIENT, rate_limits.client_address(request)
     )
-    await rate_limits.stay_within(rate_limiter, rate_limits.SETUP_PER_USER, str(actor_id))
+    await rate_limits.enforce(rate_limiter, rate_limits.SETUP_PER_USER, str(actor_id))
     resource = await service.create_resource(
         session, actor_id, organisation_id, location_id, body.to_details()
     )

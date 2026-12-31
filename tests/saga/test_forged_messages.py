@@ -1,9 +1,10 @@
-"""A message its type's service did not send, as with a service's stolen credentials: the booking
-service's own user reports that a charge succeeded while the real charge is still in flight.
-RabbitMQ lets no user name another as the sender, nor publish another service's types, but a
-broker whose exchange is still the direct one an older stack declared checks no user's types. On
-such a broker only the booking service's own rule stops the forgery: it accepts a payment's outcome
-only from the payments service."""
+"""Test of a forged payment outcome, published with the booking service's credentials.
+
+The outcome reports a success while the real charge is in flight. RabbitMQ lets no user name
+another as the sender, and normally rejects a message whose type belongs to another service. A
+broker that kept the direct exchange of an older deployment does not check types, however. The
+inbox must then reject the message, because its sender is not the payments service.
+"""
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -22,8 +23,7 @@ pytestmark = pytest.mark.anyio
 
 @pytest.fixture
 def unchecked_types(rabbitmq: DockerContainer) -> Iterator[None]:
-    """The booking service's user may publish any type, as on a broker that checks no user's
-    types, until the broker imports its definitions again."""
+    """Let the booking service's user publish any type, until the definitions are imported again."""
     _rabbitmqctl(rabbitmq, "clear_topic_permissions", "--vhost", "/", Service.BOOKINGS)
     yield
     _rabbitmqctl(rabbitmq, "import_definitions", BROKER_DEFINITIONS)
@@ -33,9 +33,11 @@ def unchecked_types(rabbitmq: DockerContainer) -> Iterator[None]:
 async def test_a_charge_outcome_the_payments_service_did_not_send_settles_nothing(
     system: System, booker: Booker, provider_faults: ProviderFaults
 ) -> None:
-    """Accepted, the forged success would confirm a booking whose card the provider then declines.
-    It is kept as an unreadable dead job instead, which replaying every dead job, as an operator
-    might after a fix, only fails again, and the real outcome settles the booking."""
+    """If the forged outcome were accepted, it would confirm a booking whose card is then declined.
+
+    It is stored as an unreadable dead job instead. That job fails again when it is replayed,
+    and the real outcome settles the booking.
+    """
     booking = await booker.book()
     in_flight = Gate()
     provider_faults.plan_charge(booking["id"], in_flight)
@@ -49,7 +51,9 @@ async def test_a_charge_outcome_the_payments_service_did_not_send_settles_nothin
     )
 
     await publish_as(system.infrastructure.rabbitmq_url, "bookings", forged)
-    await system.eventually(lambda: _forgery_is(system, "dead"), "the forgery to be buried")
+    await system.eventually(
+        lambda: _forgery_is(system, "dead"), "the forged message to be stored as a dead job"
+    )
     await system.replay_dead_jobs(Service.BOOKINGS)
     await system.eventually(lambda: _forgery_is(system, "queued"), "the replay to fail")
     while_in_flight = await system.state(booking)
@@ -59,18 +63,18 @@ async def test_a_charge_outcome_the_payments_service_did_not_send_settles_nothin
     assert while_in_flight == ("held", "charging")
     assert await system.state(booking) == ("cancelled", "declined")
     assert await system.emails(booking) == ["payment_failed"]
-    # Everything agrees but for the forgery, which fails each time it runs, until it dies again.
-    # It counts as work in hand too while its next attempt is due soon.
+    # The only problem left is the forged message's job, which fails on every run until it is
+    # dead. It also counts as pending work while its next attempt is due soon.
     with pytest.raises(
         AssertionError,
-        match=r"^(Work in hand: a bookings job, unreadable\n)?"
+        match=r"^(Pending work: a bookings job, unreadable\n)?"
         r"A bookings job that failed: unreadable, now (queued|dead)$",
     ):
         await assert_consistent(system)
 
 
 async def _forgery_is(system: System, status: str) -> bool:
-    """Whether the booking service's only failed job is the forgery, in the status given."""
+    """Return whether the forged message's job has this status and is the only failed one."""
     return await system.failed_jobs(Service.BOOKINGS) == [("unreadable", status)]
 
 

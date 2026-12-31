@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
+# Bookings and opening hours start and end on multiples of this, in local time.
 GRID_MINUTES = 15
-"""Every booking and every opening time starts and ends on this grid, in local time."""
 
 
 def is_on_grid(moment: time | datetime) -> bool:
@@ -13,10 +13,10 @@ def is_on_grid(moment: time | datetime) -> bool:
 
 @dataclass(frozen=True, slots=True, order=True)
 class Period:
-    """A half-open range of time, [start, end), between two UTC instants.
+    """A half-open time range, [start, end), in UTC.
 
-    Python compares and subtracts two datetimes that share a ZoneInfo by wall-clock time, which
-    is wrong across a daylight-saving change. Keeping every period in UTC rules that bug out.
+    Python compares and subtracts datetimes that share a ZoneInfo by wall-clock time, which is
+    wrong across a daylight-saving change. UTC avoids that.
     """
 
     start: datetime

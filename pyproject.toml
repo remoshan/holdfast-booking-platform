@@ -1,8 +1,7 @@
-# A uv workspace with one project per service, each in its own folder under services/, the
-# libraries they share under libs/, and the suites that test the services together under tests/.
-# Every member keeps its own dependencies and its own type-check and test settings, and each
-# service and library its import rules; the development tools and the lint and format rules below
-# are shared by all of them.
+# A uv workspace of the services, the libraries they share and the suite that tests the services
+# together. Each member has its own dependencies, type-check settings and test settings, and each
+# service and library its own import rules. The development tools and the lint and format rules are
+# shared.
 
 [tool.uv.workspace]
 members = ["services/*", "libs/*", "tests/*"]
@@ -23,16 +22,16 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-# The workspace root has no requires-python for Ruff to read it from.
+# Set explicitly, because the workspace root has no requires-python for Ruff to infer it from.
 target-version = "py314"
-# Every member's own packages, such as holdfast and the scripts that tests import, are first-party.
+# Sorts the imports of every member's own packages as first-party.
 src = ["services/*", "services/*/src", "libs/*", "libs/*/src", "tests/*"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "N", "UP", "B", "S", "C4", "SIM", "PT", "ASYNC", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests assert, and sign in with fixed fake credentials.
+# Tests use assert and fixed, fake credentials.
 "**/tests/**" = ["S101", "S105", "S106"]
-# Seed data needs repeatable randomness, not secrecy.
+# Seed data needs reproducible random numbers, not secure ones.
 "**/scripts/**" = ["S311"]

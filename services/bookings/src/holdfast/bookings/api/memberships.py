@@ -1,4 +1,4 @@
-"""Members: who belongs to an organisation, and with which role."""
+"""Routes for an organisation's members and their roles."""
 
 from datetime import datetime
 from uuid import UUID
@@ -42,12 +42,14 @@ async def add_member(
     request: Request,
     response: Response,
 ) -> MemberResponse:
-    """Add an existing account to the organisation. Too many additions from one client, or by one
-    user, are refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Add an existing account to the organisation.
+
+    Rate limited per client and per user: excess requests get 429 with a Retry-After header.
+    """
+    await rate_limits.enforce(
         rate_limiter, rate_limits.MEMBER_ADDITION_PER_CLIENT, rate_limits.client_address(request)
     )
-    await rate_limits.stay_within(rate_limiter, rate_limits.MEMBER_ADDITION_PER_USER, str(actor_id))
+    await rate_limits.enforce(rate_limiter, rate_limits.MEMBER_ADDITION_PER_USER, str(actor_id))
     member = await service.add_member(session, actor_id, organisation_id, body.email, body.role)
     response.headers["Location"] = str(
         request.url_for("get_member", organisation_id=organisation_id, user_id=member.user_id)
@@ -68,14 +70,16 @@ async def list_members(
     )
 
 
-# Before the routes for /{user_id}, which would take "me" for a user id and refuse it.
+# Declared before the /{user_id} routes, which would reject "me" as an invalid user id.
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
 async def leave_organisation(
     organisation_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
 ) -> None:
-    """Leave the organisation, whatever your role. Its last owner cannot: they must make someone
-    else an owner first, or delete the organisation."""
-    await service.leave(session, actor_id, organisation_id)
+    """Leave the organisation.
+
+    The last owner cannot leave: make another member an owner first, or delete the organisation.
+    """
+    await service.leave_organisation(session, actor_id, organisation_id)
 
 
 @router.get("/{user_id}")

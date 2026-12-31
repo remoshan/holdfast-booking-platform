@@ -1,15 +1,12 @@
-from collections.abc import Awaitable, Callable
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import status
 from httpx import AsyncClient
 
-pytestmark = pytest.mark.anyio
+from tests.support import Factory, Json
 
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
+pytestmark = pytest.mark.anyio
 
 
 async def test_create_organisation(client: AsyncClient) -> None:
@@ -154,4 +151,6 @@ async def test_delete_organisation_with_locations_is_rejected(
     response = await client.delete(f"/organisations/{organisation['id']}")
 
     assert response.status_code == status.HTTP_409_CONFLICT
-    assert response.json()["detail"] == f"Organisation {organisation['id']} still has locations."
+    assert response.json()["detail"] == (
+        f"Organisation {organisation['id']} has locations and cannot be deleted."
+    )

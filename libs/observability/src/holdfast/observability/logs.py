@@ -1,9 +1,9 @@
-"""How a service process logs: one JSON object per line on standard output, each naming the trace
-and span it was written in, so that the lines of a request's work, in every service, can be found
-by its trace id, and the trace itself in Jaeger; and, in the API, the client whose request it was
-written for.
+"""Configures logging for a service process: one JSON object per line on standard output.
 
-The process names itself with the standard OTEL_SERVICE_NAME variable, as its spans do."""
+A line logged in a span contains the trace id, so the lines of one request can be found across
+all services, and its trace in Jaeger. The service name is read from the standard
+OTEL_SERVICE_NAME variable, as it is for spans.
+"""
 
 import json
 import logging
@@ -15,18 +15,16 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from opentelemetry import trace
+from opentelemetry.sdk.environment_variables import OTEL_SERVICE_NAME
 
-SERVICE = "OTEL_SERVICE_NAME"
-CLIENT: ContextVar[str] = ContextVar("client")
-"""The address of the client whose request is being served, which every line written meanwhile
-names. The API sets it as each request starts; uvicorn runs each request in a context of its own,
-so the value ends with its request."""
+# The client address of the current request, for its log lines. The API sets it for each
+# request. uvicorn runs each request in a fresh context (reset_contextvars), so the value
+# cannot leak into another request.
+CLIENT_ADDRESS: ContextVar[str] = ContextVar("client")
 
 
 class JsonFormatter(logging.Formatter):
-    """A record as one line of JSON: when, how severe, which logger, the message, the service, the
-    client whose request it was written for, the trace and span it was written in, and the
-    traceback of its exception, each of the last four if any."""
+    """A formatter that writes a record as one line of JSON and omits fields without a value."""
 
     def __init__(self, service: str | None = None) -> None:
         super().__init__()
@@ -41,10 +39,10 @@ class JsonFormatter(logging.Formatter):
         }
         if self._service:
             line["service"] = self._service
-        client = CLIENT.get(None)
+        client = CLIENT_ADDRESS.get(None)
         if client is not None:
             line["client"] = client
-        # Formatted where it was logged, so the span in hand is the one the record was written in.
+        # A record is formatted synchronously, so the current span is the one it was logged in.
         span = trace.get_current_span().get_span_context()
         if span.is_valid:
             line["trace_id"] = trace.format_trace_id(span.trace_id)
@@ -54,11 +52,13 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(line)
 
 
-def name_path_as_read(record: logging.LogRecord) -> bool:
-    """A filter for uvicorn's access lines, which may show a path as its client encoded it. It
-    writes the path that the API read instead, encoding all of it but letters, digits and _.-~/.
-    So a login sent to /%61uth/login counts as one for staging's alerts, and an email address in a
-    path has an encoded character, where staging cuts the path off (ADR-0025)."""
+def normalise_access_path(record: logging.LogRecord) -> bool:
+    """Normalise the percent-encoding of the path in a uvicorn access record.
+
+    This is a logging filter that keeps every record. uvicorn logs the path as the client encoded
+    it, so a login sent to /%61uth/login would not match staging's alerts on /auth. The @ of an
+    email address is encoded as well, because staging redacts a path after its first percent sign.
+    """
     match record.args:
         case (client, method, str(address), version, status):
             path, mark, query = address.partition("?")
@@ -67,14 +67,16 @@ def name_path_as_read(record: logging.LogRecord) -> bool:
 
 
 def logging_config() -> dict[str, Any]:
-    """Every record of INFO and above, written to standard output as a line of JSON, in place of
-    whatever handlers the process had: a configuration as `logging.config.dictConfig` takes it, so
-    that uvicorn can apply it in every process it starts."""
+    """Return a dictConfig that writes every record of INFO and above to standard output as JSON.
+
+    It replaces the root logger's handlers. It is a dictionary so that uvicorn can apply it in
+    every process that it starts.
+    """
     return {
         "version": 1,
-        # The loggers that modules made as they were imported keep writing.
+        # Keeps the loggers that modules created at import.
         "disable_existing_loggers": False,
-        "formatters": {"json": {"()": JsonFormatter, "service": os.environ.get(SERVICE)}},
+        "formatters": {"json": {"()": JsonFormatter, "service": os.environ.get(OTEL_SERVICE_NAME)}},
         "handlers": {
             "stdout": {
                 "class": "logging.StreamHandler",
@@ -83,10 +85,9 @@ def logging_config() -> dict[str, Any]:
             }
         },
         "root": {"level": "INFO", "handlers": ["stdout"]},
-        "loggers": {"uvicorn.access": {"filters": [name_path_as_read]}},
+        "loggers": {"uvicorn.access": {"filters": [normalise_access_path]}},
     }
 
 
 def configure_logging() -> None:
-    """Set up this process's logs as logging_config describes them."""
     logging.config.dictConfig(logging_config())

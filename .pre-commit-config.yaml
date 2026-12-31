@@ -5,16 +5,15 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
-        # Checks the syntax without loading the file: Compose's own tags, such as !override in
-        # compose.staging.yaml, mean nothing to the hook.
+        # Checks the syntax only, because the hook does not know Compose's tags, such as !override.
         args: [--unsafe]
       - id: end-of-file-fixer
-        # The Pact contracts are written by the consumers' tests, exactly as CI checks them.
+        # The contract tests generate these files, and CI compares them with what is committed.
         exclude: ^pacts/
       - id: trailing-whitespace
 
-  # Local hooks run the project's own locked tools, the ones CI runs, apart from the lock check,
-  # which runs the developer's own uv.
+  # These hooks run the project's own locked tools, as CI does. Only the lock check depends on the
+  # uv version that is installed.
   - repo: local
     hooks:
       - id: uv-lock
@@ -33,8 +32,8 @@ repos:
         entry: uv run ruff format
         language: system
         types_or: [python, pyi]
-      # Each workspace member type-checks, and each service and library checks its import rules,
-      # from its own folder; make runs them all.
+      # The Makefile runs mypy in the folder of each workspace member, and import-linter in that of
+      # each service and library.
       - id: mypy
         name: mypy
         entry: make typecheck

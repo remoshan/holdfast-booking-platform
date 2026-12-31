@@ -21,17 +21,14 @@ from holdfast.bookings.domain.errors import (
 )
 from holdfast.bookings.domain.locations import Location
 from holdfast.bookings.domain.periods import Period
-
-type LocalPeriod = Callable[[date, str, str], Period]
+from tests.support import LocalPeriod
 
 MONDAY = date(2026, 11, 2)
 TUESDAY = date(2026, 11, 3)
 SUNDAY = date(2026, 11, 8)
 NOW = datetime(2026, 11, 2, 7, 0, tzinfo=UTC)  # Monday 08:00 in Amsterdam
 HOLD_EXPIRES_AT = NOW + HOLD_DURATION
-
-
-HOLD_LASTING = HOLD_EXPIRES_AT - timedelta(seconds=1)
+JUST_BEFORE_EXPIRY = HOLD_EXPIRES_AT - timedelta(seconds=1)
 
 HELD = BookingStatus.HELD
 CONFIRMED = BookingStatus.CONFIRMED
@@ -43,21 +40,20 @@ DECLINED = PaymentStatus.DECLINED
 REFUNDING = PaymentStatus.REFUNDING
 REFUNDED = PaymentStatus.REFUNDED
 
-SETTLE: dict[str, Callable[[Booking], Booking]] = {
-    "charge_succeeded": lambda booking: booking.charge_succeeded(HOLD_LASTING),
-    "charge_declined": lambda booking: booking.charge_declined(HOLD_LASTING),
+# Each payment outcome, settled before the hold expires.
+OUTCOMES: dict[str, Callable[[Booking], Booking]] = {
+    "charge_succeeded": lambda booking: booking.charge_succeeded(JUST_BEFORE_EXPIRY),
+    "charge_declined": lambda booking: booking.charge_declined(JUST_BEFORE_EXPIRY),
     "charge_refunded": lambda booking: booking.charge_refunded(),
 }
-"""Each outcome of a payment, settled while the hold lasts."""
 
 
 def _booking(
     period: Period,
-    status: BookingStatus = BookingStatus.CONFIRMED,
+    status: BookingStatus = CONFIRMED,
     payment_status: PaymentStatus | None = None,
 ) -> Booking:
-    """A booking made at NOW. It was held if it costs something, so every status but confirmed
-    straight away carries the hold's expiry."""
+    """Return a booking made at NOW, with a price and therefore a hold that expires."""
     return Booking(
         id=uuid4(),
         organisation_id=uuid4(),
@@ -158,7 +154,7 @@ def test_a_free_booking_needs_no_hold() -> None:
 def test_paying_for_a_held_booking_starts_its_charge(local_period: LocalPeriod) -> None:
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), HELD)
 
-    paying = booking.pay(HOLD_LASTING)
+    paying = booking.pay(JUST_BEFORE_EXPIRY)
 
     assert (paying.status, paying.payment_status) == (HELD, CHARGING)
 
@@ -167,7 +163,7 @@ def test_paying_for_a_held_booking_starts_its_charge(local_period: LocalPeriod) 
     ("status", "payment"),
     [(HELD, CHARGING), (CONFIRMED, PAID), (CANCELLED, DECLINED), (EXPIRED, REFUNDING)],
 )
-def test_paying_again_changes_nothing_whatever_became_of_the_payment(
+def test_paying_again_changes_nothing_in_any_payment_status(
     local_period: LocalPeriod, status: BookingStatus, payment: PaymentStatus
 ) -> None:
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), status, payment)
@@ -176,10 +172,10 @@ def test_paying_again_changes_nothing_whatever_became_of_the_payment(
 
 
 def test_a_hold_that_has_run_out_cannot_be_paid_for(local_period: LocalPeriod) -> None:
-    """Even before its expiry has run."""
+    """The expiry time decides, even if the expiry job has not run yet."""
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), HELD)
 
-    with pytest.raises(ConflictError, match="run out"):
+    with pytest.raises(ConflictError, match="hold on this booking has expired"):
         booking.pay(HOLD_EXPIRES_AT)
 
 
@@ -187,7 +183,7 @@ def test_a_hold_that_has_run_out_cannot_be_paid_for(local_period: LocalPeriod) -
 def test_only_a_held_booking_can_be_paid_for(
     local_period: LocalPeriod, status: BookingStatus
 ) -> None:
-    """A confirmed booking with no payment is free, or was confirmed before payments existed."""
+    """A confirmed booking without a payment is free, or was confirmed before payments existed."""
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), status)
 
     with pytest.raises(ConflictError, match=f"is {status} cannot be paid for"):
@@ -197,10 +193,10 @@ def test_only_a_held_booking_can_be_paid_for(
 @pytest.mark.parametrize(
     ("before", "now", "after"),
     [
-        ((HELD, CHARGING), HOLD_LASTING, (CONFIRMED, PAID)),
+        ((HELD, CHARGING), JUST_BEFORE_EXPIRY, (CONFIRMED, PAID)),
         ((HELD, CHARGING), HOLD_EXPIRES_AT, (EXPIRED, REFUNDING)),
         ((EXPIRED, CHARGING), HOLD_EXPIRES_AT, (EXPIRED, REFUNDING)),
-        ((CANCELLED, CHARGING), HOLD_LASTING, (CANCELLED, REFUNDING)),
+        ((CANCELLED, CHARGING), JUST_BEFORE_EXPIRY, (CANCELLED, REFUNDING)),
     ],
     ids=[
         "held: confirmed",
@@ -225,10 +221,10 @@ def test_a_charge_that_succeeded_confirms_only_a_booking_whose_hold_lasts(
 @pytest.mark.parametrize(
     ("before", "now", "after"),
     [
-        ((HELD, CHARGING), HOLD_LASTING, (CANCELLED, DECLINED)),
+        ((HELD, CHARGING), JUST_BEFORE_EXPIRY, (CANCELLED, DECLINED)),
         ((HELD, CHARGING), HOLD_EXPIRES_AT, (EXPIRED, DECLINED)),
         ((EXPIRED, CHARGING), HOLD_EXPIRES_AT, (EXPIRED, DECLINED)),
-        ((CANCELLED, CHARGING), HOLD_LASTING, (CANCELLED, DECLINED)),
+        ((CANCELLED, CHARGING), JUST_BEFORE_EXPIRY, (CANCELLED, DECLINED)),
     ],
     ids=[
         "held: cancelled",
@@ -262,7 +258,7 @@ def test_a_refund_settles_the_payment_and_leaves_the_status(
 
 
 @pytest.mark.parametrize(
-    ("status", "payment", "settle"),
+    ("status", "payment", "outcome"),
     [
         (CONFIRMED, PAID, "charge_succeeded"),
         (CANCELLED, REFUNDING, "charge_succeeded"),
@@ -271,21 +267,21 @@ def test_a_refund_settles_the_payment_and_leaves_the_status(
         (EXPIRED, REFUNDED, "charge_refunded"),
     ],
 )
-def test_a_copy_of_an_outcome_already_settled_changes_nothing(
-    local_period: LocalPeriod, status: BookingStatus, payment: PaymentStatus, settle: str
+def test_a_duplicate_of_a_settled_outcome_changes_nothing(
+    local_period: LocalPeriod, status: BookingStatus, payment: PaymentStatus, outcome: str
 ) -> None:
-    """The very same booking comes back, which is how a copy is told apart."""
+    """The same object is returned, which is how the callers recognise a duplicate."""
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), status, payment)
 
-    assert SETTLE[settle](booking) is booking
+    assert OUTCOMES[outcome](booking) is booking
 
 
 @pytest.mark.parametrize(
-    ("status", "payment", "settle", "refusal"),
+    ("status", "payment", "outcome", "refusal"),
     [
-        (HELD, None, "charge_succeeded", "not asked for cannot be charged"),
+        (HELD, None, "charge_succeeded", "not requested cannot be charged"),
         (CANCELLED, DECLINED, "charge_succeeded", "declined cannot be charged"),
-        (HELD, None, "charge_declined", "not asked for cannot be declined"),
+        (HELD, None, "charge_declined", "not requested cannot be declined"),
         (CONFIRMED, PAID, "charge_declined", "paid cannot be declined"),
         (CANCELLED, REFUNDING, "charge_declined", "refunding cannot be declined"),
         (HELD, CHARGING, "charge_refunded", "charging cannot be refunded"),
@@ -293,17 +289,17 @@ def test_a_copy_of_an_outcome_already_settled_changes_nothing(
         (CANCELLED, DECLINED, "charge_refunded", "declined cannot be refunded"),
     ],
 )
-def test_an_outcome_only_a_bug_could_send_is_refused(
+def test_an_impossible_outcome_is_refused(
     local_period: LocalPeriod,
     status: BookingStatus,
     payment: PaymentStatus | None,
-    settle: str,
+    outcome: str,
     refusal: str,
 ) -> None:
     booking = _booking(local_period(TUESDAY, "09:00", "10:00"), status, payment)
 
     with pytest.raises(ConflictError, match=refusal):
-        SETTLE[settle](booking)
+        OUTCOMES[outcome](booking)
 
 
 @pytest.mark.parametrize(
@@ -313,7 +309,7 @@ def test_an_outcome_only_a_bug_could_send_is_refused(
         ((HELD, CHARGING), (CANCELLED, CHARGING)),
         ((CONFIRMED, None), (CANCELLED, None)),
     ],
-    ids=["paid: refunded", "charge in flight: settled when it lands", "free: nothing to refund"],
+    ids=["paid: refunded", "charging: settled by its outcome", "free: nothing to refund"],
 )
 def test_cancelling_refunds_a_paid_booking(
     local_period: LocalPeriod,
@@ -338,19 +334,19 @@ def test_a_hold_that_runs_out_mid_charge_expires_and_keeps_its_charge_in_flight(
 
 
 def test_a_hold_that_has_run_out_expires(local_period: LocalPeriod) -> None:
-    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), BookingStatus.HELD)
+    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), HELD)
 
-    assert booking.expire(HOLD_EXPIRES_AT).status is BookingStatus.EXPIRED
+    assert booking.expire(HOLD_EXPIRES_AT).status is EXPIRED
 
 
 def test_a_hold_cannot_expire_before_it_runs_out(local_period: LocalPeriod) -> None:
-    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), BookingStatus.HELD)
+    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), HELD)
 
-    with pytest.raises(ConflictError, match="not run out yet"):
-        booking.expire(HOLD_EXPIRES_AT - timedelta(seconds=1))
+    with pytest.raises(ConflictError, match="not expired yet"):
+        booking.expire(JUST_BEFORE_EXPIRY)
 
 
-@pytest.mark.parametrize("status", [BookingStatus.CONFIRMED, BookingStatus.CANCELLED])
+@pytest.mark.parametrize("status", [CONFIRMED, CANCELLED])
 def test_a_booking_confirmed_or_cancelled_before_its_hold_ran_out_does_not_expire(
     local_period: LocalPeriod, status: BookingStatus
 ) -> None:
@@ -360,19 +356,19 @@ def test_a_booking_confirmed_or_cancelled_before_its_hold_ran_out_does_not_expir
 
 
 def test_a_held_booking_can_be_cancelled(local_period: LocalPeriod) -> None:
-    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), BookingStatus.HELD)
+    booking = _booking(local_period(TUESDAY, "09:00", "10:00"), HELD)
 
-    assert booking.cancel(NOW).status is BookingStatus.CANCELLED
+    assert booking.cancel(NOW).status is CANCELLED
 
 
 def test_cancelling_an_expired_booking_changes_nothing(local_period: LocalPeriod) -> None:
-    expired = _booking(local_period(TUESDAY, "09:00", "10:00"), BookingStatus.EXPIRED)
+    expired = _booking(local_period(TUESDAY, "09:00", "10:00"), EXPIRED)
 
     assert expired.cancel(NOW) == expired
 
 
-def test_a_member_may_hold_thirty_upcoming_bookings_in_an_organisation() -> None:
-    """The cap, written out, so that raising it fails the test."""
+def test_a_member_may_have_thirty_upcoming_bookings_in_an_organisation() -> None:
+    """The numbers are written out, so that changing the cap fails the test."""
     check_booking_cap(29)
 
     with pytest.raises(TooManyBookingsError):

@@ -1,1 +1,1 @@
-"""Holdfast's observability library."""
+"""Holdfast's observability library: JSON logs and OpenTelemetry tracing."""

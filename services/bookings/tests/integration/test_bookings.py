@@ -1,12 +1,10 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, status
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import Range
 
@@ -15,18 +13,13 @@ from holdfast.bookings.domain.bookings import HOLD_DURATION, Booking, BookingSta
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.repositories import bookings
 from holdfast.bookings.repositories.records import BookingRecord
+from tests.support import At, Book, Factory, Json, Pay, Published, WaitForBlockedQueries
 
 pytestmark = pytest.mark.anyio
 
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
-type Book = Callable[..., Awaitable[Response]]
-type Pay = Callable[..., Awaitable[Response]]
-type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 
-
-async def test_book_resource(
-    book: Book, organisation: Json, resource: Json, user: Json, at: Callable[..., str]
+async def test_booking_a_priced_resource_holds_it(
+    book: Book, organisation: Json, resource: Json, user: Json, at: At
 ) -> None:
     before = datetime.now(UTC)
     response = await book("09:00", "10:30")
@@ -47,7 +40,7 @@ async def test_book_resource(
     )
 
 
-async def test_a_free_booking_is_confirmed_at_once(book: Book, free_resource: Json) -> None:
+async def test_a_free_booking_is_confirmed_immediately(book: Book, free_resource: Json) -> None:
     response = await book("09:00", "10:00", resource_id=free_resource["id"])
 
     assert response.status_code == status.HTTP_201_CREATED
@@ -113,7 +106,7 @@ async def test_booking_times_need_a_utc_offset(
 
 
 async def test_booking_another_organisations_resource_returns_404(
-    client: AsyncClient, resource: Json, at: Callable[..., str], create_organisation: Factory
+    client: AsyncClient, resource: Json, at: At, create_organisation: Factory
 ) -> None:
     other = await create_organisation(slug="other")
 
@@ -226,7 +219,7 @@ async def test_paying_for_a_held_booking_asks_for_its_charge(
     ]
 
 
-async def test_paying_again_answers_with_the_booking_as_it_is_and_charges_nothing_more(
+async def test_paying_again_returns_the_booking_and_charges_nothing_more(
     book: Book, pay: Pay, published: Published
 ) -> None:
     booking = (await book("09:00", "10:00")).json()
@@ -236,7 +229,7 @@ async def test_paying_again_answers_with_the_booking_as_it_is_and_charges_nothin
 
     assert second.status_code == status.HTTP_202_ACCEPTED
     assert second.json() == first.json()
-    assert [(kind, data["payment_method"]) for kind, data in await published()] == [
+    assert [(message_type, data["payment_method"]) for message_type, data in await published()] == [
         ("bookings.charge_booking", "pm_card_ok")
     ]
 
@@ -265,7 +258,7 @@ async def test_a_free_booking_cannot_be_paid_for(book: Book, free_resource: Json
 async def test_a_hold_that_has_run_out_cannot_be_paid_for(
     app: FastAPI, organisation: Json, resource: Json, user: Json, pay: Pay
 ) -> None:
-    """Even before the worker has released it: the hold's expiry decides, not the job."""
+    """The hold's expiry time decides, even if the worker has not released the booking yet."""
     now = datetime.now(UTC)
     start = now + timedelta(days=1)
     booking = await _write_booking(
@@ -275,7 +268,7 @@ async def test_a_hold_that_has_run_out_cannot_be_paid_for(
     response = await pay({"organisation_id": organisation["id"], "id": str(booking.id)})
 
     assert response.status_code == status.HTTP_409_CONFLICT
-    assert response.json()["detail"] == "The hold on this booking has run out."
+    assert response.json()["detail"] == "The hold on this booking has expired."
 
 
 @pytest.mark.parametrize(
@@ -313,7 +306,6 @@ async def test_a_repeated_idempotency_key_returns_the_first_booking(
 async def test_a_retry_after_the_booking_was_cancelled_returns_it_cancelled(
     client: AsyncClient, organisation: Json, book: Book
 ) -> None:
-    """A retry gets the booking its key made as it is now, rather than a new booking."""
     key = {"Idempotency-Key": str(uuid4())}
     first = (await book("09:00", "10:00", headers=key)).json()
     await client.post(f"/organisations/{organisation['id']}/bookings/{first['id']}/cancel")
@@ -353,12 +345,14 @@ async def test_reusing_a_key_while_its_first_booking_is_being_made_is_refused(
     resource: Json,
     user: Json,
     book: Book,
-    at: Callable[..., str],
-    until_a_query_waits_for_a_lock: Callable[[], Awaitable[None]],
+    at: At,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The second request cannot see the first booking yet, so it reaches the INSERT and waits
-    on the key's unique index. The INSERT names no conflict target, so it then inserts nothing
-    instead of failing on that index, and the request finds the first booking."""
+    """The second request's INSERT waits on the key's unique index until the first one commits.
+
+    It names no conflict target, so it then inserts nothing instead of failing on that index,
+    and the request finds the first booking.
+    """
     key = "my-first-booking"
     start, end = (datetime.fromisoformat(at(clock)).astimezone(UTC) for clock in ("09:00", "10:00"))
     async with app.state.sessions() as first_request, first_request.begin():
@@ -371,8 +365,8 @@ async def test_reusing_a_key_while_its_first_booking_is_being_made_is_refused(
             price=0,
             idempotency_key=key,
         )
-        reuse = asyncio.ensure_future(book("11:00", "12:00", headers={"Idempotency-Key": key}))
-        await until_a_query_waits_for_a_lock()
+        reuse = asyncio.create_task(book("11:00", "12:00", headers={"Idempotency-Key": key}))
+        await wait_for_blocked_queries()
     response = await reuse
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -472,7 +466,7 @@ async def test_members_can_pay_for_or_cancel_their_own_bookings(
     assert (response.json()["status"], response.json()["payment_status"]) == after
 
 
-async def test_upcoming_bookings_are_your_own_soonest_first_in_every_organisation(
+async def test_upcoming_bookings_are_the_callers_own_in_every_organisation_soonest_first(
     client: AsyncClient,
     organisation: Json,
     book: Book,
@@ -480,7 +474,7 @@ async def test_upcoming_bookings_are_your_own_soonest_first_in_every_organisatio
     create_organisation: Factory,
     create_location: Factory,
     create_resource: Factory,
-    at: Callable[..., str],
+    at: At,
 ) -> None:
     later = (await book("09:00", "10:00", days_ahead=7)).json()
     sooner = (await book("14:00", "15:00", days_ahead=3)).json()
@@ -515,7 +509,7 @@ async def test_upcoming_bookings_keep_one_in_progress_but_drop_ended_and_cancell
     assert [item["id"] for item in response.json()["items"]] == [str(in_progress.id)]
 
 
-async def test_upcoming_bookings_leave_out_organisations_you_have_left(
+async def test_upcoming_bookings_leave_out_organisations_the_caller_has_left(
     client: AsyncClient, organisation: Json, book: Book, add_member: Factory
 ) -> None:
     member = await add_member(organisation["id"], "member")
@@ -535,17 +529,13 @@ async def test_upcoming_bookings_page_by_start_then_id(
     location: Json,
     book: Book,
     create_resource: Factory,
-    at: Callable[..., str],
 ) -> None:
     second_room = await create_resource(organisation["id"], location["id"], name="Room 2")
     first_room_booking = (await book("09:00", "10:00")).json()
-    second_room_booking = await client.post(
-        f"/organisations/{organisation['id']}/resources/{second_room['id']}/bookings",
-        json={"start": at("09:00"), "end": at("10:00")},
-    )
+    second_room_booking = (await book("09:00", "10:00", resource_id=second_room["id"])).json()
     last = (await book("11:00", "12:00")).json()
     same_start = sorted(
-        [first_room_booking, second_room_booking.json()], key=lambda item: UUID(item["id"])
+        [first_room_booking, second_room_booking], key=lambda item: UUID(item["id"])
     )
 
     seen: list[Json] = []
@@ -569,8 +559,7 @@ async def _write_booking(
     end: datetime,
     held_until: datetime | None = None,
 ) -> Booking:
-    """Write a booking straight to the database, as the API refuses bookings that start in the
-    past."""
+    """Insert a booking that the API cannot make: one in the past, or one whose hold has expired."""
     async with app.state.sessions() as session, session.begin():
         return await bookings.add(
             session,
@@ -599,7 +588,7 @@ async def _write_booking(
 async def test_a_booking_at_either_end_of_the_calendar_is_invalid_input(
     client: AsyncClient, organisation: Json, resource: Json, start: str, end: str
 ) -> None:
-    """Instants that cannot be placed in UTC, or that some location's clock could not show."""
+    """These times would overflow when converted to UTC or to some location's time zone."""
     response = await client.post(
         f"/organisations/{organisation['id']}/resources/{resource['id']}/bookings",
         json={"start": start, "end": end},
@@ -616,7 +605,7 @@ async def test_a_booking_at_either_end_of_the_calendar_is_invalid_input(
 
 @pytest.fixture
 def cap_of_two(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two upcoming bookings a member, so that a test reaches the cap in a few requests."""
+    """Lower the cap to two upcoming bookings, so that a test reaches it in a few requests."""
     monkeypatch.setattr(booking_rules, "MAX_UPCOMING_BOOKINGS", 2)
 
 
@@ -624,7 +613,7 @@ def cap_of_two(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_past_the_cap_a_booking_is_refused_until_one_is_cancelled(
     client: AsyncClient, organisation: Json, book: Book, add_member: Factory
 ) -> None:
-    """Another member's bookings count apart."""
+    """Each member has a separate cap."""
     responses = [
         await book(start, end)
         for start, end in (("09:00", "10:00"), ("10:00", "11:00"), ("11:00", "12:00"))
@@ -642,7 +631,7 @@ async def test_past_the_cap_a_booking_is_refused_until_one_is_cancelled(
 
 
 @pytest.mark.usefixtures("cap_of_two")
-async def test_a_retry_at_the_cap_gets_the_booking_its_first_attempt_made(book: Book) -> None:
+async def test_a_retry_at_the_cap_returns_the_booking_of_its_first_attempt(book: Book) -> None:
     key = {"Idempotency-Key": "a-retry-at-the-cap"}
 
     first = await book("09:00", "10:00", headers=key)
@@ -654,13 +643,13 @@ async def test_a_retry_at_the_cap_gets_the_booking_its_first_attempt_made(book: 
 
 
 @pytest.mark.usefixtures("cap_of_two")
-async def test_bookings_in_another_organisation_count_apart(
+async def test_the_booking_cap_counts_each_organisation_separately(
     client: AsyncClient,
     book: Book,
     create_organisation: Factory,
     create_location: Factory,
     create_resource: Factory,
-    at: Callable[..., str],
+    at: At,
 ) -> None:
     elsewhere = await create_organisation(slug="elsewhere")
     location = await create_location(elsewhere["id"])
@@ -677,24 +666,26 @@ async def test_bookings_in_another_organisation_count_apart(
 
 
 @pytest.mark.usefixtures("cap_of_two")
-async def test_two_bookings_at_the_cap_at_once_let_only_one_through(
+async def test_only_one_of_two_simultaneous_bookings_at_the_cap_succeeds(
     app: FastAPI,
     book: Book,
     organisation: Json,
     user: Json,
-    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The member's lock lets their bookings in an organisation count one at a time. The test holds
-    it until both requests wait for it, so that they truly race."""
+    """The member's lock serialises counting and inserting.
+
+    The test holds it until both requests wait for it, so that they overlap.
+    """
     await book("09:00", "10:00")
 
     async with app.state.sessions() as session, session.begin():
-        await bookings.lock_bookings_of(session, UUID(organisation["id"]), UUID(user["id"]))
+        await bookings.lock_member_bookings(session, UUID(organisation["id"]), UUID(user["id"]))
         racing = [
-            asyncio.ensure_future(book(start, end))
+            asyncio.create_task(book(start, end))
             for start, end in (("10:00", "11:00"), ("11:00", "12:00"))
         ]
-        await until_a_query_waits_for_a_lock(at_least=2)
+        await wait_for_blocked_queries(at_least=2)
     responses = await asyncio.gather(*racing)
 
     assert sorted(response.status_code for response in responses) == [201, 409]
@@ -702,7 +693,6 @@ async def test_two_bookings_at_the_cap_at_once_let_only_one_through(
 
 @pytest.mark.usefixtures("cap_of_two")
 async def test_a_booking_that_has_ended_frees_its_place(app: FastAPI, book: Book) -> None:
-    """Only bookings that have not ended count, or a member's history would fill the cap."""
     first = (await book("09:00", "10:00")).json()
     await book("10:00", "11:00")
     now = datetime.now(UTC)
@@ -719,22 +709,25 @@ async def test_a_booking_that_has_ended_frees_its_place(app: FastAPI, book: Book
 
 
 @pytest.mark.usefixtures("cap_of_two")
-async def test_two_retries_at_the_cap_at_once_get_one_booking(
+async def test_two_simultaneous_retries_at_the_cap_return_one_booking(
     app: FastAPI,
     book: Book,
     organisation: Json,
     user: Json,
-    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The lock is taken before the request looks for the booking its key made, so the second
-    retry finds the first's booking instead of counting it against the cap."""
+    """The member's lock is taken before the lookup by idempotency key.
+
+    The second retry therefore finds the booking of the first, instead of counting it against
+    the cap.
+    """
     await book("09:00", "10:00")
     key = {"Idempotency-Key": "racing-retries"}
 
     async with app.state.sessions() as session, session.begin():
-        await bookings.lock_bookings_of(session, UUID(organisation["id"]), UUID(user["id"]))
-        racing = [asyncio.ensure_future(book("10:00", "11:00", headers=key)) for _ in range(2)]
-        await until_a_query_waits_for_a_lock(at_least=2)
+        await bookings.lock_member_bookings(session, UUID(organisation["id"]), UUID(user["id"]))
+        racing = [asyncio.create_task(book("10:00", "11:00", headers=key)) for _ in range(2)]
+        await wait_for_blocked_queries(at_least=2)
     responses = await asyncio.gather(*racing)
 
     assert [response.status_code for response in responses] == [201, 201]
@@ -742,10 +735,10 @@ async def test_two_retries_at_the_cap_at_once_get_one_booking(
 
 
 @pytest.mark.usefixtures("cap_of_two")
-async def test_confirmed_bookings_and_bookings_in_progress_count(
+async def test_confirmed_bookings_and_bookings_in_progress_count_towards_the_cap(
     app: FastAPI, book: Book, free_resource: Json
 ) -> None:
-    """A free booking is confirmed at once, and a booking that has started counts until it ends."""
+    """The free bookings are confirmed immediately, and the first is moved to be in progress."""
     first = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
     await book("10:00", "11:00", resource_id=free_resource["id"])
     now = datetime.now(UTC)

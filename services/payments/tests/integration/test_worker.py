@@ -1,8 +1,10 @@
-"""The worker, end to end: commands the booking service's user publishes to RabbitMQ come back as
-one reply each, sent by the worker logged in as the service's own user."""
+"""End-to-end test of the worker: a charge command from RabbitMQ gets exactly one reply.
+
+The commands and the replies are published as the two services' own RabbitMQ users.
+"""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -12,28 +14,22 @@ from aio_pika.abc import AbstractChannel, AbstractQueue
 
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.outbox import get_exchange
-from holdfast.messaging.records import JobRecord
 from holdfast.payments import worker
 from holdfast.payments.config import WorkerSettings
 from holdfast.payments.messages import CHARGE_BOOKING, CHARGE_SUCCEEDED
-from holdfast.payments.records import ProviderChargeRecord
-from tests.support import Json, charge_command
+from tests.support import BrokerUrl, Json, ProviderCharges, Published, StoredJobs, charge_command
 
 pytestmark = pytest.mark.anyio
 
-type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
-type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
-type Books = Callable[[], Awaitable[list[ProviderChargeRecord]]]
-type BrokerUrl = Callable[[str], str]
+# The sender that a reply names, and its data.
 type Reply = tuple[str | None, Json]
-"""The user a reply names as its sender, and its data."""
 
 WAIT_SECONDS = 30
 
 
 @pytest.fixture
 async def channel(rabbitmq_url: BrokerUrl) -> AsyncIterator[AbstractChannel]:
-    """A channel to the broker as its administrator."""
+    """A channel to the broker, opened as the administrator."""
     async with await aio_pika.connect(rabbitmq_url("holdfast")) as connection:
         yield await connection.channel()
 
@@ -44,11 +40,13 @@ async def test_a_charge_delivered_twice_charges_once_and_replies_once(
     rabbitmq_url: BrokerUrl,
     stored_jobs: StoredJobs,
     published: Published,
-    provider_books: Books,
+    provider_charges: ProviderCharges,
 ) -> None:
-    """The second copy comes as a new message, so only the ledger can stop it. Another booking's
-    command is published last: once its reply is back and nothing is left to do, both copies
-    have been handled and every reply has reached the broker."""
+    """The second copy has a new message id, so only the ledger can reject it.
+
+    The command for another booking is published last. Once its reply has arrived and no job or
+    reply is waiting, both copies have been handled.
+    """
     now = datetime.now(UTC)
     twice, last = uuid4(), uuid4()
     exchange = await get_exchange(channel)
@@ -62,7 +60,7 @@ async def test_a_charge_delivered_twice_charges_once_and_replies_once(
             )
             message = aio_pika.Message(envelope.model_dump_json().encode(), user_id="bookings")
             await bookings_exchange.publish(message, routing_key=CHARGE_BOOKING)
-    # The provider's trouble is pinned off, whatever the shell exports for trying failures out.
+    # Overrides failure settings exported by the developer's shell.
     settings = WorkerSettings(
         database_url=database_url,
         rabbitmq_url=rabbitmq_url("payments"),
@@ -88,12 +86,12 @@ async def test_a_charge_delivered_twice_charges_once_and_replies_once(
 
     assert sorted(reply["booking_id"] for _, reply in received) == sorted([str(twice), str(last)])
     assert {sender for sender, _ in received} == {"payments"}
-    assert len(await provider_books()) == 2
+    assert len(await provider_charges()) == 2
 
 
 async def _take_all(queue: AbstractQueue) -> list[Reply]:
-    """Every reply waiting in the queue."""
-    taken = []
+    """Remove and return every reply in the queue."""
+    replies = []
     while (message := await queue.get(no_ack=True, fail=False)) is not None:
-        taken.append((message.user_id, Envelope.model_validate_json(message.body).data))
-    return taken
+        replies.append((message.user_id, Envelope.model_validate_json(message.body).data))
+    return replies

@@ -1,6 +1,9 @@
-"""Fixtures for the library's suites: a disposable Postgres holding the library's tables, emptied
-after every test; a RabbitMQ broker, logged in to as the user that sends the test.* messages, with
-a fresh queue for every test; and links in front of either that a test can cut or stall."""
+"""Fixtures for the messaging library's tests.
+
+They provide a PostgreSQL database that is emptied after every test that uses `sessions`, a
+RabbitMQ broker with a new queue for every test, and TCP proxies that can cut or stall the
+connections to either.
+"""
 
 import asyncio
 import re
@@ -13,17 +16,17 @@ import aio_pika
 import pytest
 from aio_pika import ExchangeType
 from sqlalchemy import make_url, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from holdfast.messaging import inbox, worker
 from holdfast.messaging.outbox import EXCHANGE
-from holdfast.messaging.records import Base, JobRecord, OutboxRecord
-from tests.support import SENDER, Count, FaultyLink, Sessions, StoredJobs, declare_queue
+from holdfast.messaging.records import Base, JobRecord
+from tests.support import SENDER, FaultyLink, Sessions, StoredJobs, declare_queue
 
-# The images Compose runs, digests included, so that the suite tests exactly them.
+# The images that Compose runs, digests included, so that the suite tests the same versions.
 COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
 [POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
 [RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
@@ -35,8 +38,7 @@ EMPTY_ALL_TABLES = text(
 
 @pytest.fixture(autouse=True)
 def quick_loops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The worker's loops wait a second or more between tries, for production's sake. Tests wait
-    for what the loops do, so they shorten the waits."""
+    """Shorten the waits of the worker's loops, which are a second or more in production."""
     short = timedelta(seconds=0.05)
     monkeypatch.setattr(worker, "POLL_INTERVAL", short)
     monkeypatch.setattr(worker, "RECONNECT_DELAY", short)
@@ -61,22 +63,17 @@ async def _create_tables(database_url: str) -> None:
 
 
 @pytest.fixture
-async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
+async def sessions(database_url: str) -> AsyncIterator[Sessions]:
     engine = create_async_engine(database_url)
-    yield engine
+    yield async_sessionmaker(engine)
     async with engine.begin() as connection:
         await connection.execute(EMPTY_ALL_TABLES)
     await engine.dispose()
 
 
 @pytest.fixture
-def sessions(engine: AsyncEngine) -> Sessions:
-    return async_sessionmaker(engine)
-
-
-@pytest.fixture
 def stored_jobs(sessions: Sessions) -> StoredJobs:
-    """Every job in the table, dead ones included, the earliest due first."""
+    """A function that returns every stored job, dead ones included, in order of due time."""
 
     async def stored_jobs() -> list[JobRecord]:
         async with sessions() as session:
@@ -85,22 +82,12 @@ def stored_jobs(sessions: Sessions) -> StoredJobs:
     return stored_jobs
 
 
-@pytest.fixture
-def outbox_rows(sessions: Sessions) -> Count:
-    """How many messages wait in the outbox."""
-
-    async def outbox_rows() -> int:
-        async with sessions() as session:
-            return len((await session.scalars(select(OutboxRecord.id))).all())
-
-    return outbox_rows
-
-
 @pytest.fixture(scope="session")
 def rabbitmq() -> Iterator[DockerContainer]:
-    """A bare broker, whose only user, the one the suites log in as, is its administrator. Every
-    broker the services use declares the exchange from its definitions, and the library only looks
-    it up, so the administrator declares it here."""
+    """A broker whose only user is an administrator, with the exchange that the library looks up.
+
+    In production, the broker declares the exchange from its definitions.
+    """
     container = (
         DockerContainer(RABBITMQ_IMAGE)
         .with_env("RABBITMQ_DEFAULT_USER", SENDER)
@@ -131,8 +118,7 @@ def _url_of(rabbitmq: DockerContainer) -> str:
 
 @pytest.fixture
 async def queue(rabbitmq_url: str) -> AsyncIterator[str]:
-    """A queue of the test's own, bound to test.ping, as the broker's definitions declare and bind
-    each service's queue; the queue is deleted afterwards."""
+    """A new queue, bound to test.ping and deleted after the test."""
     name = f"test-{uuid4()}"
     await declare_queue(rabbitmq_url, name, "test.ping")
     yield name
@@ -149,8 +135,11 @@ async def rabbitmq_link(rabbitmq: DockerContainer) -> AsyncIterator[FaultyLink]:
 
 
 @pytest.fixture
-def rabbitmq_url_through(rabbitmq_link: FaultyLink) -> str:
-    """The broker's URL through its link. Missed heartbeats end a stalled connection in seconds."""
+def rabbitmq_link_url(rabbitmq_link: FaultyLink) -> str:
+    """The broker's URL through its link.
+
+    The 2-second heartbeat makes aiormq give up on a stalled connection after nine seconds.
+    """
     return f"amqp://{SENDER}:{SENDER}@127.0.0.1:{rabbitmq_link.port}/?heartbeat=2"
 
 
@@ -162,6 +151,6 @@ async def database_link(database_url: str) -> AsyncIterator[FaultyLink]:
 
 
 @pytest.fixture
-def database_url_through(database_url: str, database_link: FaultyLink) -> str:
+def database_link_url(database_url: str, database_link: FaultyLink) -> str:
     url = make_url(database_url).set(host="127.0.0.1", port=database_link.port)
     return url.render_as_string(hide_password=False)

@@ -1,5 +1,4 @@
-"""The envelope: what survives a round trip, and what it refuses, so that every envelope it accepts
-can be stored."""
+"""Unit tests of the message envelope and of the data that it refuses."""
 
 import json
 import math
@@ -38,7 +37,7 @@ def test_an_envelope_survives_a_round_trip() -> None:
 
 
 def test_attributes_a_receiver_does_not_know_are_ignored() -> None:
-    """So a sender can add one without breaking the services that receive its messages."""
+    """A sender can then add an attribute without breaking older receivers."""
     envelope = Envelope.model_validate_json(_body(correlation_id="added-later"))
 
     assert envelope.type == "bookings.booking_confirmed"
@@ -77,15 +76,16 @@ def test_a_body_that_is_not_an_envelope_is_refused(body: bytes) -> None:
     ],
 )
 def test_data_that_postgres_cannot_store_is_refused(data: dict[str, Any]) -> None:
-    """jsonb holds neither NaN nor infinity, nor U+0000, nor half of a UTF-16 pair. An envelope
-    holding one could never be stored, and its consumer would retry it for ever."""
+    """A consumer would retry such an envelope endlessly, because jsonb cannot hold the value."""
     with pytest.raises(ValidationError):
         Envelope.model_validate_json(_body(data=data))
 
 
 def test_data_may_nest_as_deeply_as_the_limit_and_no_deeper() -> None:
-    """Pydantic cannot serialise data nested about 100 levels deep, so a receiver could read such
-    an envelope but never store it; the limit keeps well clear of that."""
+    """The limit is far below the depth of about 100 levels that Pydantic can serialise.
+
+    Every envelope that is accepted can therefore be serialised again.
+    """
     accepted = Envelope.model_validate_json(_body(data={"deep": _nested(DATA_MAX_DEPTH - 1)}))
 
     with pytest.raises(ValidationError):
@@ -94,7 +94,7 @@ def test_data_may_nest_as_deeply_as_the_limit_and_no_deeper() -> None:
 
 
 def _nested(lists: int) -> Any:
-    """A string inside this many nested lists. Inside the data, it sits one level deeper."""
+    """Return a string inside this many nested lists. The enclosing data object adds one level."""
     value: Any = "bottom"
     for _ in range(lists):
         value = [value]

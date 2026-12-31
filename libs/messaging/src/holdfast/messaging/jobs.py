@@ -1,11 +1,12 @@
-"""The job queue: work that runs after the transaction that queued it commits, and is retried until
-it succeeds or has failed MAX_ATTEMPTS times. A job that failed them all is dead: it is kept for
-DEAD_JOB_RETENTION, so that someone can run it again, and then deleted.
+"""The job queue: work that runs after the transaction that queued it commits.
 
-A job runs inside the transaction that claimed it, and its writes commit together with its removal
-from the queue. However the worker stops, a job's database work is never lost and never applied
-twice. Only its effects outside the database, such as an email or a call to a payment provider, can
-happen again: if the worker stops after one and before the commit, the next attempt repeats it.
+A job runs in the transaction that claimed it, and its writes commit together with its removal
+from the queue. A worker that stops at any point therefore neither loses a job's database work
+nor applies it twice. Effects outside the database, such as an email or a call to the payment
+provider, can be repeated, because the worker can stop after them but before the commit.
+
+A job that has failed MAX_ATTEMPTS times is dead: it is kept, but runs again only if an
+operator requeues it.
 """
 
 import logging
@@ -25,38 +26,36 @@ from holdfast.messaging.records import JobRecord, JobStatus
 from holdfast.messaging.tracing import TraceContext
 
 MAX_ATTEMPTS = 10
+# Counted from the start of the failed attempt. Doubles after every failure, so MAX_ATTEMPTS
+# attempts span about four hours.
 FIRST_RETRY_DELAY = timedelta(seconds=30)
-"""Each retry waits twice as long as the one before, so ten attempts span about four hours."""
+# Long enough to notice a dead job, fix its cause and requeue it. Not longer, because its
+# payload and last error can contain personal data, such as an email address.
 DEAD_JOB_RETENTION = timedelta(days=30)
-"""Long enough to notice a dead job, fix its cause and run it again. Its payload and its last error
-can hold personal data, such as an email address, so it is not kept for ever."""
 
 type Payload = dict[str, Any]
+# Runs one job inside the transaction that claimed it, which it must not commit. The datetime
+# is the time of the attempt.
 type Handler = Callable[[AsyncSession, Payload, datetime], Awaitable[None]]
-"""Runs a job of one kind inside the claiming transaction, given its payload and the time now."""
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class Job:
-    """A job waiting in the queue. A job that succeeds is deleted."""
+    """A job as JobRecord stores it. A job that succeeds is deleted."""
 
     id: UUID
     kind: str
     payload: Payload
     status: JobStatus
     attempts: int
-    """How many times the job has failed."""
     run_at: datetime
-    """When the job is due or, once it is dead, when its last attempt began."""
     last_error: str | None
     trace_context: TraceContext | None
-    """The trace of the work that queued the job, which each attempt continues."""
 
     def fail(self, error: str, now: datetime) -> Job:
-        """Record a failed attempt: retry after a delay that doubles each time, or give up once
-        the job has failed MAX_ATTEMPTS times."""
+        """Return the job after a failed attempt: due again later, or dead if it was the last."""
         attempts = self.attempts + 1
         if attempts >= MAX_ATTEMPTS:
             return replace(
@@ -67,9 +66,11 @@ class Job:
 
 
 async def enqueue(session: AsyncSession, kind: str, payload: Payload, run_at: datetime) -> None:
-    """Queue a job to run at `run_at`. It commits, or rolls back, with the caller's transaction,
-    so a job exists exactly when the change that asked for it does, and it continues the trace
-    in hand."""
+    """Queue a job that is due at `run_at`.
+
+    The job is part of the caller's transaction, so it exists only if that transaction commits.
+    It continues the current trace.
+    """
     session.add(
         JobRecord(
             kind=kind,
@@ -77,18 +78,17 @@ async def enqueue(session: AsyncSession, kind: str, payload: Payload, run_at: da
             status=JobStatus.QUEUED,
             attempts=0,
             run_at=run_at,
-            trace_context=tracing.current(),
+            trace_context=tracing.current_context(),
         )
     )
     await session.flush()
 
 
 async def claim_next(session: AsyncSession, now: datetime) -> Job | None:
-    """Lock the most overdue job that is due by `now`, or return None if none is.
+    """Lock and return the most overdue job, or None if no job is due.
 
-    SKIP LOCKED passes over jobs that other workers hold, so each job runs in one worker at a
-    time and workers never wait for each other. The lock lasts until the caller's transaction
-    ends; if the worker dies, Postgres ends the transaction and the job is due again at once.
+    SKIP LOCKED lets workers claim different jobs without blocking each other. The lock is held
+    until the transaction ends, so a crashed worker releases its job immediately.
     """
     record = await session.scalar(
         select(JobRecord)
@@ -103,15 +103,15 @@ async def claim_next(session: AsyncSession, now: datetime) -> Job | None:
 async def run_next_job(
     sessions: async_sessionmaker[AsyncSession], handlers: Mapping[str, Handler], now: datetime
 ) -> bool:
-    """Run the most overdue job that is due by `now`, if there is one. Return whether one ran.
+    """Run the most overdue job, if one is due, and return whether one ran.
 
-    A job whose kind has no handler fails like any other job, so an instance that does know the
-    kind, such as a newer one during a deploy, can still run it on a later attempt."""
+    A job whose kind has no handler fails like any other. During a deployment, a newer worker
+    that has the handler can therefore run it on a later attempt.
+    """
     async with sessions() as session, session.begin():
         job = await claim_next(session, now)
         if job is None:
             return False
-        # Each attempt is a span of its own, in the trace of the work that queued the job.
         with tracing.span(
             f"run {job.kind}",
             job.trace_context,
@@ -120,8 +120,8 @@ async def run_next_job(
         ) as span:
             failure: tuple[Job, Exception] | None = None
             try:
-                # A failing job rolls back to this savepoint, undoing only its own writes, and
-                # its failure is recorded in the transaction that still holds it.
+                # The savepoint undoes the writes of a failed job but keeps the transaction and
+                # its lock, so the failure is recorded before another worker can claim the job.
                 async with session.begin_nested():
                     handler = handlers.get(job.kind)
                     if handler is None:
@@ -134,8 +134,9 @@ async def run_next_job(
                 await _save_failure(session, failure[0])
             else:
                 await session.execute(delete(JobRecord).where(JobRecord.id == job.id))
-            # Committed within the span, so that an attempt whose commit fails is an error in its
-            # trace, and logged after, so that no log tells of an attempt that never committed.
+            # Commit inside the span, so that a failed commit marks the attempt as an error in
+            # its trace. Log after the commit, so that the log never reports an attempt that
+            # was rolled back.
             await session.commit()
             if failure is None:
                 logger.info("Job %s (%s) succeeded", job.id, job.kind)
@@ -145,11 +146,12 @@ async def run_next_job(
 
 
 async def delete_old_dead_jobs(session: AsyncSession) -> None:
-    """Delete the jobs that died more than DEAD_JOB_RETENTION ago. Nobody has run them again since,
-    so what they were to do will not happen now, and the log says how many of each kind that was.
+    """Delete the jobs that have been dead for longer than DEAD_JOB_RETENTION.
 
-    A job that someone holds, such as an operator about to run it again, is left for the next day,
-    so that the worker never waits for them."""
+    Their work will never run, so a warning reports how many of each kind were deleted. A job
+    that another transaction has locked, such as an operator's, is left for the next day, so
+    that the worker never waits for it.
+    """
     old_dead_jobs = (
         select(JobRecord.id)
         .where(

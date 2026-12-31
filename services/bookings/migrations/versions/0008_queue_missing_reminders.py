@@ -16,9 +16,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Confirming a booking queues its reminder, but bookings confirmed before migration 0006 had
-    # no job table to queue one in. Each that starts more than a day from now gets the reminder
-    # confirming would have queued, unless it already has one.
+    # Bookings confirmed before migration 0006 created the jobs table have no reminder. Queue
+    # one for each that starts more than a day from now, unless it already has one.
     op.execute(
         """
         INSERT INTO jobs (kind, payload, status, attempts, run_at)
@@ -40,6 +39,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # The queued reminders are ordinary jobs now, which the worker runs or has run. Migration
-    # 0006's downgrade removes the whole table.
+    # Nothing to undo: the reminders are ordinary jobs, and the downgrade of 0006 drops the table.
     pass

@@ -1,4 +1,4 @@
-"""Use cases for bookings. Members work with their own bookings; admins and owners with all."""
+"""Use cases for bookings. Members access their own bookings; admins and owners access all."""
 
 from datetime import UTC, datetime
 from uuid import UUID
@@ -36,11 +36,11 @@ async def book_resource(
     period: Period,
     idempotency_key: str | None,
 ) -> Booking:
-    """Book the resource for the caller, once their email address is verified. A booking that
-    costs something is held while it is paid for, and released if its hold runs out first.
+    """Book the resource for the caller, whose email address must be verified.
 
-    A request that repeats an earlier request's idempotency key gets the booking the earlier
-    one made, instead of booking again.
+    A free booking is confirmed immediately. Any other is held until it is paid for or its hold
+    expires. Repeating a request with its idempotency key returns the booking already made. Raises
+    IdempotencyKeyReusedError if the key was used for a different request.
     """
     async with session.begin():
         await require_membership(session, organisation_id, actor_id)
@@ -49,10 +49,10 @@ async def book_resource(
                 "Verify your email address before booking: open the link emailed to you, or "
                 "ask for a new one at POST /auth/verification-email."
             )
-        # Held until the booking commits, so that the member's next booking in the organisation
-        # counts this one, and a retry finds the booking that its first attempt made.
-        await bookings.lock_bookings_of(session, organisation_id, actor_id)
-        earlier = await _booking_made_earlier(
+        # Serialises the member's bookings in this organisation until commit, so that the cap counts
+        # every one of them and a retry finds the booking that its first attempt made.
+        await bookings.lock_member_bookings(session, organisation_id, actor_id)
+        earlier = await _find_previous_booking(
             session, actor_id, idempotency_key, organisation_id, resource_id, period
         )
         if earlier is not None:
@@ -75,10 +75,10 @@ async def book_resource(
                 idempotency_key,
             )
         except BookingConflictError:
-            # Retries in this organisation take turns on the member's lock, so the lookup above
-            # found their booking. The same key sent at the same moment for another organisation
-            # can still win the key's unique index: that is a reused key, not a taken slot.
-            await _booking_made_earlier(
+            # The conflict may be on the idempotency key, not the slot: the member's lock covers one
+            # organisation, so a concurrent request to another one may have inserted the same key.
+            # The lookup then raises IdempotencyKeyReusedError.
+            await _find_previous_booking(
                 session, actor_id, idempotency_key, organisation_id, resource_id, period
             )
             raise
@@ -86,7 +86,7 @@ async def book_resource(
             await jobs.schedule_hold_expiry(session, booking)
         else:
             await jobs.schedule_reminder(session, booking, now)
-            await events.publish_confirmed(session, booking)
+            await events.publish_booking_confirmed(session, booking)
         return booking
 
 
@@ -110,8 +110,10 @@ async def list_bookings(
 async def list_upcoming_bookings(
     session: AsyncSession, actor_id: UUID, after: UUID | None, limit: int
 ) -> Page[Booking]:
-    """The caller's own held and confirmed bookings that have not ended, soonest first, across the
-    organisations they belong to."""
+    """List the caller's held and confirmed bookings that have not ended, soonest first.
+
+    They come from every organisation that the caller belongs to.
+    """
     async with session.begin():
         return await bookings.list_upcoming(session, actor_id, datetime.now(UTC), after, limit)
 
@@ -131,9 +133,12 @@ async def pay_for_booking(
     booking_id: UUID,
     payment_method: str,
 ) -> Booking:
-    """Start paying for a held booking before its hold runs out. The charge runs in the
-    background, and its outcome confirms the booking or releases it. Paying again returns the
-    booking as it is now, and charges nothing more."""
+    """Request the charge for a held booking.
+
+    Its outcome arrives later and confirms the booking or releases the slot. Paying again returns
+    the booking unchanged and charges nothing. Raises ConflictError if the booking is not held or
+    its hold has expired.
+    """
     async with session.begin():
         membership = await require_membership(session, organisation_id, actor_id)
         booking = await _visible_booking(session, membership, booking_id, for_update=True)
@@ -147,14 +152,18 @@ async def pay_for_booking(
 async def cancel_booking(
     session: AsyncSession, actor_id: UUID, organisation_id: UUID, booking_id: UUID
 ) -> Booking:
-    """Cancel a booking that has not started. A paid booking is refunded in full."""
+    """Cancel a booking that has not started, and request a full refund if it was paid.
+
+    A booking that is already cancelled or expired is returned unchanged. Raises ConflictError if
+    the booking has started.
+    """
     async with session.begin():
         membership = await require_membership(session, organisation_id, actor_id)
         booking = await _visible_booking(session, membership, booking_id, for_update=True)
         cancelled = booking.cancel(now=datetime.now(UTC))
         if cancelled is not booking:
             await bookings.save(session, cancelled)
-            await events.publish_cancelled(session, cancelled)
+            await events.publish_booking_cancelled(session, cancelled)
             if cancelled.payment_status is PaymentStatus.REFUNDING:
                 await payments.request_refund(session, cancelled)
         return cancelled
@@ -163,8 +172,10 @@ async def cancel_booking(
 async def _visible_booking(
     session: AsyncSession, membership: Membership, booking_id: UUID, *, for_update: bool = False
 ) -> Booking:
-    """The booking, if this member may see it. Someone else's booking is reported as missing to a
-    plain member, exactly like a booking that does not exist."""
+    """Return the booking, or raise NotFoundError if the member may not see it.
+
+    A plain member gets the same error for another member's booking as for one that does not exist.
+    """
     booking = await bookings.get(
         session, membership.organisation_id, booking_id, for_update=for_update
     )
@@ -173,7 +184,7 @@ async def _visible_booking(
     return booking
 
 
-async def _booking_made_earlier(
+async def _find_previous_booking(
     session: AsyncSession,
     actor_id: UUID,
     idempotency_key: str | None,
@@ -181,8 +192,10 @@ async def _booking_made_earlier(
     resource_id: UUID,
     period: Period,
 ) -> Booking | None:
-    """The booking that an earlier request with this idempotency key made, if any. A key may
-    only be repeated with the same request."""
+    """Return the booking already made with this idempotency key, or None.
+
+    Raises IdempotencyKeyReusedError if the key was used for a different request.
+    """
     if idempotency_key is None:
         return None
     earlier = await bookings.find_by_idempotency_key(session, actor_id, idempotency_key)

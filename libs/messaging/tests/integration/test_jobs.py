@@ -1,6 +1,4 @@
-"""The job queue against a real Postgres: retries until a job dies, a savepoint that undoes only a
-failing job's own writes, workers that pass over each other's jobs, a kind nobody handles, the
-replay that brings a dead job back, and the deletion of jobs long dead."""
+"""Tests of the job queue against real Postgres."""
 
 import asyncio
 import logging
@@ -8,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging.jobs import (
@@ -53,8 +51,10 @@ async def test_a_failing_job_is_retried_later_until_its_last_attempt_leaves_it_d
 async def test_a_job_that_fails_at_the_database_leaves_only_its_failure_behind(
     sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """The savepoint undoes the job's own writes and keeps the transaction usable after the
-    database refused a statement, so the failure can still be recorded."""
+    """The savepoint keeps the transaction usable after the database rejects a statement.
+
+    It undoes the job's own writes, and the failure is recorded in the same transaction.
+    """
 
     async def write_then_fail(session: AsyncSession, payload: Payload, now: datetime) -> None:
         await enqueue(session, "written_by_the_failing_job", {}, now)
@@ -71,11 +71,13 @@ async def test_a_job_that_fails_at_the_database_leaves_only_its_failure_behind(
     assert "division by zero" in (job.last_error or "")
 
 
-async def test_a_worker_passes_over_a_job_another_holds_and_runs_the_most_overdue_of_the_rest(
+async def test_a_worker_skips_a_locked_job_and_runs_the_most_overdue_of_the_rest(
     sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """Every job fails, so the one that ran records an attempt. Without SKIP LOCKED, the worker
-    would wait for the job that the other one holds."""
+    """Every job fails, so the recorded attempt shows which one ran.
+
+    Without SKIP LOCKED, the worker would wait for the job that the other worker has locked.
+    """
 
     async def fail(*_: Any) -> None:
         raise LookupError("Gone.")
@@ -99,7 +101,7 @@ async def test_a_worker_passes_over_a_job_another_holds_and_runs_the_most_overdu
 async def test_a_job_whose_kind_has_no_handler_fails_like_any_other(
     sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """So a worker that has yet to learn a kind, during a deploy, leaves it to one that has."""
+    """During a deployment, a retry lets a newer worker run a job that an older one cannot."""
     now = datetime.now(UTC)
     await _queue(sessions, "learnt_later", now)
 
@@ -123,9 +125,11 @@ async def test_a_dead_job_requeued_as_the_readme_shows_runs_once_more(
     now = datetime.now(UTC)
     await _queue(sessions, "fixed_since", now)
     async with sessions() as session, session.begin():
-        await session.execute(update(JobRecord).values(status=JobStatus.DEAD, attempts=10))
-        [dead] = (await session.scalars(text("SELECT id FROM jobs"))).all()
-        # The replay statement from the README.
+        await session.execute(
+            update(JobRecord).values(status=JobStatus.DEAD, attempts=MAX_ATTEMPTS)
+        )
+        dead = await session.scalar(select(JobRecord.id))
+        # The statement that the README gives operators for replaying a dead job.
         await session.execute(
             text("UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = :id"),
             {"id": dead},
@@ -141,7 +145,7 @@ async def test_a_dead_job_requeued_as_the_readme_shows_runs_once_more(
 async def test_jobs_dead_for_more_than_30_days_are_deleted_and_counted_in_the_log(
     sessions: Sessions, stored_jobs: StoredJobs, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A queued job stays however overdue it is, as after a long outage: it has yet to run."""
+    """A queued job is kept however overdue it is, because it has not run yet."""
     now = datetime.now(UTC)
     await _queue(sessions, "overdue", now - timedelta(days=31))
     for kind, days_dead in (("charge", 31), ("charge", 40), ("email", 31), ("recent", 29)):
@@ -162,11 +166,13 @@ async def test_jobs_dead_for_more_than_30_days_are_deleted_and_counted_in_the_lo
     ]
 
 
-async def test_a_long_dead_job_someone_holds_is_left_rather_than_waited_for(
+async def test_the_purge_of_dead_jobs_skips_a_locked_one(
     sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """An operator may leave a transaction open that runs the job again, and must not hold up the
-    worker, which would wait for them even when told to stop."""
+    """An operator who is replaying the job may hold its lock in an open transaction.
+
+    Waiting for that lock would block the worker, even when it is asked to stop.
+    """
     await _queue(sessions, "held", datetime.now(UTC) - timedelta(days=31))
     async with sessions() as session, session.begin():
         await session.execute(update(JobRecord).values(status=JobStatus.DEAD))

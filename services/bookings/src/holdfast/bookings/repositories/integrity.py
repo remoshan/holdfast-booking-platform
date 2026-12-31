@@ -1,4 +1,4 @@
-"""Turning constraint violations reported by Postgres into domain errors."""
+"""Translates Postgres constraint violations into domain errors."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,10 +14,10 @@ FOREIGN_KEY_VIOLATION = "23503"
 
 @contextmanager
 def violation_raises(sqlstate: str, error: DomainError) -> Iterator[None]:
-    """Raise `error` if the wrapped statements break a constraint of the given kind.
+    """Raise `error` if the wrapped statements fail with the given SQLSTATE.
 
-    Letting the database reject the write, rather than checking first, leaves no gap for a
-    concurrent request to slip through between the check and the write.
+    Relying on the constraint, instead of checking first, avoids a race between the check and
+    the write.
     """
     try:
         yield

@@ -1,10 +1,12 @@
-"""Workers killed at the worst moments, mid-step, as if their process died, and then restarted: what
-each held rolls back and runs again, a message goes out twice or is delivered twice, and still
-nothing is charged, refunded, settled or told twice."""
+"""Tests of workers killed at critical points and then restarted.
+
+Their open work is rolled back and repeated, and some messages are published or delivered
+twice. No charge, refund, state change or email may happen twice.
+"""
 
 import pytest
 
-from faults import DeathPoint
+from faults import CrashPoint
 from holdfast.bookings.services import events
 from holdfast.messaging import inbox, outbox
 from holdfast.payments.provider import Provider
@@ -14,13 +16,13 @@ from system import Booker, Service, System
 pytestmark = pytest.mark.anyio
 
 
-async def test_the_payments_worker_dies_after_the_provider_charged(
+async def test_a_payments_worker_killed_after_the_provider_charged_charges_once(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    death = DeathPoint(monkeypatch, Provider, "charge")
+    crash_point = CrashPoint(monkeypatch, Provider, "charge")
     booking = await booker.book()
     await booker.pay(booking)
-    await system.wait_for(death.reached)
+    await system.wait_for(crash_point.reached)
 
     await system.crash(Service.PAYMENTS)
     system.start(Service.PAYMENTS)
@@ -31,15 +33,15 @@ async def test_the_payments_worker_dies_after_the_provider_charged(
     await assert_consistent(system)
 
 
-async def test_the_payments_worker_dies_after_the_provider_refunded(
+async def test_a_payments_worker_killed_after_the_provider_refunded_refunds_once(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     booking = await booker.book()
     await booker.pay(booking)
     await system.settle()
-    death = DeathPoint(monkeypatch, Provider, "refund")
+    crash_point = CrashPoint(monkeypatch, Provider, "refund")
     await booker.cancel(booking)
-    await system.wait_for(death.reached)
+    await system.wait_for(crash_point.reached)
 
     await system.crash(Service.PAYMENTS)
     system.start(Service.PAYMENTS)
@@ -50,10 +52,10 @@ async def test_the_payments_worker_dies_after_the_provider_refunded(
     await assert_consistent(system)
 
 
-async def test_the_payments_worker_dies_after_sending_an_outcome_before_deleting_it(
+async def test_an_outcome_sent_again_after_a_payments_worker_was_killed_is_settled_once(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    death = DeathPoint(
+    crash_point = CrashPoint(
         monkeypatch,
         outbox,
         "_publish",
@@ -61,7 +63,7 @@ async def test_the_payments_worker_dies_after_sending_an_outcome_before_deleting
     )
     booking = await booker.book()
     await booker.pay(booking)
-    await system.wait_for(death.reached)
+    await system.wait_for(crash_point.reached)
 
     await system.crash(Service.PAYMENTS)
     system.start(Service.PAYMENTS)
@@ -72,10 +74,10 @@ async def test_the_payments_worker_dies_after_sending_an_outcome_before_deleting
     await assert_consistent(system)
 
 
-async def test_the_bookings_worker_dies_after_storing_an_outcome_before_acknowledging_it(
+async def test_an_outcome_delivered_again_after_a_bookings_worker_was_killed_is_settled_once(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    death = DeathPoint(
+    crash_point = CrashPoint(
         monkeypatch,
         inbox,
         "_store",
@@ -83,7 +85,7 @@ async def test_the_bookings_worker_dies_after_storing_an_outcome_before_acknowle
     )
     booking = await booker.book()
     await booker.pay(booking)
-    await system.wait_for(death.reached)
+    await system.wait_for(crash_point.reached)
 
     await system.crash(Service.BOOKINGS)
     system.start(Service.BOOKINGS)
@@ -94,13 +96,13 @@ async def test_the_bookings_worker_dies_after_storing_an_outcome_before_acknowle
     await assert_consistent(system)
 
 
-async def test_the_bookings_worker_dies_while_settling_an_outcome(
+async def test_an_outcome_whose_settling_was_interrupted_is_settled_once(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    death = DeathPoint(monkeypatch, events, "publish_confirmed")
+    crash_point = CrashPoint(monkeypatch, events, "publish_booking_confirmed")
     booking = await booker.book()
     await booker.pay(booking)
-    await system.wait_for(death.reached)
+    await system.wait_for(crash_point.reached)
 
     await system.crash(Service.BOOKINGS)
     system.start(Service.BOOKINGS)

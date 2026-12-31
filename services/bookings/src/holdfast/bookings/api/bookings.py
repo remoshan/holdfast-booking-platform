@@ -1,4 +1,4 @@
-"""Bookings: claims on a resource for a period of time."""
+"""Routes for booking a resource, and for listing, paying for and cancelling bookings."""
 
 import logging
 from datetime import UTC, datetime, timedelta
@@ -20,9 +20,6 @@ from holdfast.bookings.services import bookings as service
 router = APIRouter(prefix="/organisations/{organisation_id}", tags=["bookings"])
 logger = logging.getLogger(__name__)
 
-BOOKING_ID = "holdfast.booking.id"
-"""The span attribute that names the booking a request made, paid for or cancelled."""
-
 IdempotencyKey = Annotated[
     str | None,
     Header(
@@ -30,15 +27,14 @@ IdempotencyKey = Annotated[
         min_length=1,
         max_length=255,
         description=(
-            "A unique value, such as a UUID, that makes retrying safe: a request that repeats "
-            "the key gets the booking the first request made instead of booking again."
+            "A unique value, such as a UUID, that makes retries safe: repeating the key returns "
+            "the booking the first request made instead of booking again."
         ),
     ),
 ]
 
-
-# Every instant a day or more inside the calendar's ends can be placed in UTC, and in any time
-# zone a location has, none of which is a day away from UTC; nearer the ends, one cannot.
+# One day inside datetime's range, so that converting to UTC or to a location's time zone cannot
+# overflow.
 _EARLIEST = datetime.min.replace(tzinfo=UTC) + timedelta(days=1)
 _LATEST = datetime.max.replace(tzinfo=UTC) - timedelta(days=1)
 
@@ -51,11 +47,7 @@ class BookingRequest(RequestSchema):
     def check_period(self) -> Self:
         if self.end <= self.start:
             raise ValueError("end must be later than start.")
-        try:
-            period = self.to_period()
-        except OverflowError:
-            period = None
-        if period is None or period.start < _EARLIEST or period.end > _LATEST:
+        if self.start < _EARLIEST or self.end > _LATEST:
             raise ValueError("start and end must fall between 0001-01-02 and 9999-12-30, in UTC.")
         return self
 
@@ -73,13 +65,13 @@ class BookingResponse(ResponseSchema):
     status: BookingStatus
     price: int = Field(description="In minor units of the organisation's currency.")
     hold_expires_at: datetime | None = Field(
-        description="When the hold on a booking that costs something runs out; null if free."
+        description="When the hold expires; null for a free booking."
     )
     payment_status: PaymentStatus | None = Field(
         description=(
-            "Where the booking's payment stands: charging until its outcome arrives, then paid,"
-            " declined, or refunding and refunded. Null until someone pays, and always for a"
-            " free booking."
+            "The state of the payment: charging until its outcome arrives, then paid or declined."
+            " A charge that is returned is refunding, then refunded. Null until the booking is"
+            " paid for, and always null for a free booking."
         )
     )
     created_at: datetime
@@ -107,9 +99,9 @@ class PaymentRequest(RequestSchema):
         max_length=255,
         pattern=r"^[A-Za-z0-9_]+$",
         description=(
-            "The token the payment provider's checkout gave whoever pays. Card details never reach"
-            " Holdfast. The simulated provider charges pm_card_ok and declines pm_card_declined;"
-            " pm_card_slow is charged, but answers too late the first time."
+            "Payment method token issued by the payment provider's checkout; card details never"
+            " reach Holdfast. With the simulated provider, pm_card_ok is charged, pm_card_declined"
+            " is declined, and pm_card_slow is charged but times out on the first attempt."
         ),
     )
 
@@ -126,16 +118,18 @@ async def book_resource(
     response: Response,
     idempotency_key: IdempotencyKey = None,
 ) -> BookingResponse:
-    """Book the resource for the caller. A booking that costs something is held for 10 minutes
-    and must be paid for within them, or it expires and frees the slot. A booker whose email
-    address is not verified yet is refused with 403 (email-not-verified); POST
-    /auth/verification-email sends them a new link. Too many booking requests by one user are
-    refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(rate_limiter, rate_limits.BOOKING_PER_USER, str(actor_id))
+    """Book the resource for yourself.
+
+    A free booking is confirmed immediately. Any other is held for 10 minutes, and expires
+    unless it is paid for in that time. Responds with 403 (email-not-verified) until you have
+    verified your email address. Rate limited per user: excess requests get 429 with a
+    Retry-After header.
+    """
+    await rate_limits.enforce(rate_limiter, rate_limits.BOOKING_PER_USER, str(actor_id))
     booking = await service.book_resource(
         session, actor_id, organisation_id, resource_id, body.to_period(), idempotency_key
     )
-    _name_the_booking(booking)
+    _record_booking_id(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -178,15 +172,17 @@ async def pay_for_booking(
     request: Request,
     response: Response,
 ) -> BookingResponse:
-    """Pay for a held booking before its hold runs out. The charge runs in the background: the
-    booking is confirmed once it succeeds, or cancelled if it is declined, or expired if its hold
-    ran out meanwhile. A charge whose success arrives after the hold ran out, or after the booking
-    was cancelled, is refunded in full. Follow the Location header to see the outcome. Paying again
-    returns the booking as it is now, and charges nothing more."""
+    """Pay for a held booking before its hold expires.
+
+    The charge runs in the background; poll the URL in the Location header for the outcome. The
+    booking is confirmed if the charge succeeds, and cancelled if it is declined. If the hold
+    expires or the booking is cancelled first, a successful charge is refunded in full. Paying
+    again returns the booking as it is and charges nothing.
+    """
     booking = await service.pay_for_booking(
         session, actor_id, organisation_id, booking_id, body.payment_method
     )
-    _name_the_booking(booking)
+    _record_booking_id(booking)
     response.headers["Location"] = str(
         request.url_for("get_booking", organisation_id=organisation_id, booking_id=booking.id)
     )
@@ -197,17 +193,22 @@ async def pay_for_booking(
 async def cancel_booking(
     organisation_id: UUID, booking_id: UUID, actor_id: CurrentUserId, session: DatabaseSession
 ) -> BookingResponse:
-    """Cancel a booking that has not started. A paid booking is refunded in full: it comes back with
-    payment_status refunding, which becomes refunded once the payments service has made the refund.
-    Cancelling a booking that is already cancelled or expired returns it unchanged."""
+    """Cancel a booking that has not started.
+
+    A paid booking is refunded in full: its payment_status is refunding until the refund has been
+    made, then refunded. Cancelling a booking that is already cancelled or expired returns it
+    unchanged.
+    """
     booking = await service.cancel_booking(session, actor_id, organisation_id, booking_id)
-    _name_the_booking(booking)
+    _record_booking_id(booking)
     return BookingResponse.from_booking(booking)
 
 
-def _name_the_booking(booking: Booking) -> None:
-    """Name the booking on the request's span and in its log, so that every trace and log line
-    the booking set off can be found by its id: its making, its payment and its cancellation,
-    with all they queued and sent."""
-    trace.get_current_span().set_attribute(BOOKING_ID, str(booking.id))
+def _record_booking_id(booking: Booking) -> None:
+    """Record the booking's id on the request's span and in the log.
+
+    A search for the id then finds every trace that belongs to the booking, including the jobs and
+    messages that its requests caused.
+    """
+    trace.get_current_span().set_attribute("holdfast.booking.id", str(booking.id))
     logger.info("Booking %s is %s", booking.id, booking.status)

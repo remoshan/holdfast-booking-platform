@@ -1,6 +1,4 @@
-"""The emails composed from the booking service's events: what each one says, with the booking's
-times on the location's clock and amounts in each currency's own unit, and the link that verifies
-an email address."""
+"""Unit tests of the emails composed from the booking service's events."""
 
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -23,7 +21,7 @@ LINE_SEPARATOR = chr(0x2028)
 
 
 def _event(**fields: Any) -> dict[str, Any]:
-    """An event's data for a booking on Tuesday 3 November 2026, 09:00 to 10:30 in Amsterdam."""
+    """Return the data of an event for a booking on 3 November 2026, 09:00-10:30 in Amsterdam."""
     return {
         "booking_id": str(uuid4()),
         "recipient": "ada@example.com",
@@ -132,8 +130,7 @@ def test_a_refund_says_how_much_was_refunded() -> None:
 
 
 def test_a_time_the_clock_shows_twice_carries_its_zone() -> None:
-    """When the clocks go back, an hour comes twice: this booking starts in the first 01:45 and ends
-    in the second 01:15."""
+    """The booking spans the end of summer time: it starts at 01:45 BST and ends at 01:15 GMT."""
     event = ReminderDue.model_validate(
         _event(
             timezone="Europe/London",
@@ -173,5 +170,5 @@ def test_a_name_with_line_breaks_stays_on_one_line_in_the_subject(name: str) -> 
     email = emails.reminder(ReminderDue.model_validate(_event(resource_name=name)))
 
     message = EmailMessage()
-    message["Subject"] = email.subject  # refuses a value with a line break
+    message["Subject"] = email.subject  # Raises if the value contains a line break.
     assert email.subject.startswith("Reminder: Room 4 Second floor, ")

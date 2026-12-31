@@ -1,10 +1,10 @@
-"""The worker, end to end: the events the booking service's user publishes to RabbitMQ come out
-as emails, received by the worker logged in as the service's own user."""
+"""End-to-end test of the worker: events published to RabbitMQ are sent as emails.
+
+The events are published and received as the two services' own RabbitMQ users.
+"""
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import uuid4
 
 import aio_pika
@@ -12,18 +12,13 @@ import pytest
 
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.outbox import get_exchange
-from holdfast.messaging.records import JobRecord
 from holdfast.notifications import worker
 from holdfast.notifications.config import WorkerSettings
 from holdfast.notifications.events import BOOKING_CANCELLED, BOOKING_CONFIRMED
-from holdfast.notifications.mail import Mailer
+from holdfast.notifications.mailer import Mailer
+from tests.support import BrokerUrl, SentEmails, StoredJobs, booking_data
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Inbox = Callable[[], Awaitable[list[Json]]]
-type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
-type BrokerUrl = Callable[[str], str]
 
 WAIT_SECONDS = 30
 
@@ -32,24 +27,17 @@ async def test_a_confirmation_delivered_twice_is_emailed_once(
     database_url: str,
     rabbitmq_url: BrokerUrl,
     mailer: Mailer,
-    inbox: Inbox,
+    sent_emails: SentEmails,
     stored_jobs: StoredJobs,
 ) -> None:
-    """RabbitMQ delivers a message again when a consumer stopped before acknowledging it. The
-    cancellation is published last, so once its email is out, both copies of the confirmation
-    have arrived."""
+    """RabbitMQ redelivers a message when a consumer stops before acknowledging it.
+
+    The cancellation is published last, so its email shows that both copies of the confirmation
+    have arrived.
+    """
     now = datetime.now(UTC)
-    booking_id = uuid4()
-    booking = {
-        "booking_id": str(booking_id),
-        "recipient": "ada@example.com",
-        "resource_name": "Room 1",
-        "location_name": "Central",
-        "address": "Damrak 1, Amsterdam",
-        "timezone": "Europe/Amsterdam",
-        "start": (now + timedelta(days=1)).isoformat(),
-        "end": (now + timedelta(days=1, hours=1)).isoformat(),
-    }
+    booking = booking_data(start=now + timedelta(days=1))
+    booking_id = booking["booking_id"]
     confirmed = Envelope(
         id=uuid4(), type=BOOKING_CONFIRMED, time=now, data=booking | {"price": 0, "currency": "EUR"}
     )
@@ -73,7 +61,7 @@ async def test_a_confirmation_delivered_twice_is_emailed_once(
     try:
         async with asyncio.timeout(WAIT_SECONDS):
             while True:
-                sent = {email["MessageID"] for email in await inbox()}
+                sent = {email["MessageID"] for email in await sent_emails()}
                 if f"cancelled.{booking_id}@holdfast" in sent and await stored_jobs() == []:
                     break
                 await asyncio.sleep(0.1)
@@ -81,7 +69,7 @@ async def test_a_confirmation_delivered_twice_is_emailed_once(
         stopping.set()
         await running
 
-    assert sorted(email["MessageID"] for email in await inbox()) == [
+    assert sorted(email["MessageID"] for email in await sent_emails()) == [
         f"cancelled.{booking_id}@holdfast",
         f"confirmed.{booking_id}@holdfast",
     ]

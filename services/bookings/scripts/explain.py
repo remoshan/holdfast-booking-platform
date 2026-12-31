@@ -1,13 +1,13 @@
-"""Measure Holdfast's hot queries with EXPLAIN ANALYZE, before and after the indexes added for
-them.
+"""Measure Holdfast's hot queries with EXPLAIN ANALYZE, with and without their indexes.
 
-Every query is the exact SQL the application sends: a repository function runs and SQLAlchemy's
-statements are captured on their way to Postgres. Only the OFFSET pages are written here, to
-compare the keyset pages with. "Before" drops the measured indexes inside a transaction that is
-rolled back, so both sides run on the same data and the database is left as it was. Each side
-reports the median of several warm runs. Run it on seeded data, with the worker stopped: its jobs
-would compete with the measurements, and could deadlock with the index drops. `make explain` runs
-it from the repository root; from this service's folder:
+The SQL is captured from the application's own functions, except for the OFFSET pages, which are a
+baseline for the keyset pages. The output compares the runs without the measured indexes ("Before")
+with the runs that have them ("After"). Each run without them drops them in a transaction that is
+rolled back, so both sides use the same data. Each side reports the median of several warm runs.
+
+Needs seeded data and a stopped worker, whose jobs would compete with the measurements and could
+deadlock with the index drops. Run it with `make explain` from the repository root, or from this
+service's folder:
 
     uv run python scripts/explain.py [--database-url URL]
 """
@@ -44,7 +44,7 @@ WARM_UP_RUNS = 1
 MEASURED_RUNS = 7
 PAGE_SIZE = 20
 
-# Queries that pick the heaviest parameters the data holds.
+# Queries that find the worst-case parameters in the data.
 BUSIEST_RESOURCE = text(
     "SELECT organisation_id, resource_id, count(*) FROM bookings"
     " GROUP BY organisation_id, resource_id ORDER BY count(*) DESC LIMIT 1"
@@ -112,9 +112,9 @@ async def main(database_url: str) -> None:
 
 
 async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
-    """The queries to measure, each with the heaviest parameters the data holds."""
+    """Return the queries to measure, with the worst-case parameters found in the data."""
     async with engine.connect() as connection:
-        organisation_id, resource_id, resource_bookings = (
+        organisation_id, resource_id, booking_count = (
             await connection.execute(BUSIEST_RESOURCE)
         ).one()
         busiest_day = await connection.scalar(BUSIEST_DAY, {"resource_id": resource_id})
@@ -122,11 +122,12 @@ async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
             select(ResourceRecord.location_id).where(ResourceRecord.id == resource_id)
         )
         heaviest_booker = await connection.scalar(HEAVIEST_BOOKER)
-        most_organisations = await connection.scalar(MOST_ORGANISATIONS)
+        user_in_most_organisations = await connection.scalar(MOST_ORGANISATIONS)
         live_token_hash = await connection.scalar(LARGEST_LIVE_FAMILY)
-        # A member who booked the resource the fewest times has the most of its bookings to skip.
+        # The member with the fewest bookings of the resource is the worst case: the query has to
+        # skip the most rows of other members.
         rare_booker = await connection.scalar(RAREST_BOOKER, {"resource_id": resource_id})
-        depths = (0, resource_bookings // 2, resource_bookings - PAGE_SIZE)
+        depths = (0, booking_count // 2, booking_count - PAGE_SIZE)
         cursors = {
             depth: await connection.scalar(
                 NTH_BOOKING, {"resource_id": resource_id, "depth": depth}
@@ -135,12 +136,12 @@ async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
         }
     day = Period(busiest_day, busiest_day + timedelta(days=1))
     now = datetime.now(UTC)
-    # Two years ahead the resource is certainly free, so the insert succeeds every run.
+    # Far beyond the booking horizon, so the resource is free and the insert succeeds in every run.
     free_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(days=730)
     free_slot = Period(free_hour, free_hour + timedelta(hours=1))
     unused_resource_id = uuid7()
 
-    async def delete_an_unused_resource(session: AsyncSession) -> None:
+    async def delete_unused_resource(session: AsyncSession) -> None:
         session.add(
             ResourceRecord(
                 id=unused_resource_id,
@@ -183,7 +184,7 @@ async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
     scenarios: list[tuple[str, Scenario]] = [
         (
             "Availability: one resource's active bookings on its busiest day",
-            lambda session: bookings.active_periods(session, resource_id, day),
+            lambda session: bookings.list_active_periods(session, resource_id, day),
         ),
         (
             "My upcoming bookings, first page, for the user with the most bookings",
@@ -203,13 +204,15 @@ async def _scenarios(engine: AsyncEngine) -> list[tuple[str, Scenario]]:
         ),
         (
             "My organisations, for the user in the most organisations",
-            lambda session: organisations.list_page(session, most_organisations, None, PAGE_SIZE),
+            lambda session: organisations.list_page(
+                session, user_in_most_organisations, None, PAGE_SIZE
+            ),
         ),
         (
             "Log out: revoke every refresh token of the largest live sign-in",
-            lambda session: refresh_tokens.revoke_family_of(session, live_token_hash, now),
+            lambda session: refresh_tokens.revoke_family(session, live_token_hash, now),
         ),
-        ("Delete a resource that has no bookings", delete_an_unused_resource),
+        ("Delete a resource that has no bookings", delete_unused_resource),
         (
             "A worker's poll for the most overdue job among the seeded reminders",
             lambda session: jobs.claim_next(session, now),
@@ -264,8 +267,11 @@ async def _capture(engine: AsyncEngine, scenario: Scenario) -> list[Statement]:
 async def _measure(
     engine: AsyncEngine, statements: Sequence[Statement], *, without_indexes: bool
 ) -> Measurement:
-    """EXPLAIN ANALYZE the scenario's last statement after replaying the ones before it, each
-    run in its own transaction that is rolled back."""
+    """Measure the scenario's last statement with EXPLAIN ANALYZE.
+
+    Every run first replays the statements before it, in a transaction that is rolled back. Returns
+    the median time of the measured runs and the plan of the last one.
+    """
     *setup, measured = statements
     timings = []
     plan = ""

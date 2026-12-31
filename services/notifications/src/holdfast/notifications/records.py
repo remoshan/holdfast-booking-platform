@@ -1,5 +1,7 @@
-"""The notifications service's tables: the messaging library's job queue and the ids of the messages
-it received. The service keeps no data of its own; the events carry everything an email needs."""
+"""The notifications service's tables, all from the messaging library.
+
+The service stores no data itself, because each event contains everything its email needs.
+"""
 
 from sqlalchemy import MetaData
 from sqlalchemy.orm import DeclarativeBase
@@ -16,5 +18,6 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
-# Copied in, so the migrations, the schema test and the tests' cleanup see the whole database.
+# Registers the messaging library's tables, so that the migrations, the schema test and the
+# tests' clean-up cover the whole database.
 add_tables_to(Base.metadata, JobRecord, ReceivedMessageRecord)

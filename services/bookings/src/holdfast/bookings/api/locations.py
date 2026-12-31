@@ -1,4 +1,4 @@
-"""Locations: an organisation's sites, each with a time zone and weekly opening hours."""
+"""Routes for locations: an organisation's sites, with their time zones and opening hours."""
 
 import contextlib
 from datetime import datetime
@@ -24,8 +24,11 @@ Address = Annotated[
 
 
 def _time_zone(name: object) -> ZoneInfo:
-    """An IANA time zone. Unlike pydantic's own type, it never repeats the input in its error: a
-    validation problem repeats no value from the body (ADR-0004)."""
+    """Return the IANA time zone with this name, or raise ValueError.
+
+    Pydantic's own validator repeats the input in its error, but a validation problem must not
+    repeat any value from the body.
+    """
     if isinstance(name, str):
         with contextlib.suppress(KeyError, ValueError, OSError):
             return ZoneInfo(name)
@@ -74,12 +77,15 @@ async def create_location(
     request: Request,
     response: Response,
 ) -> LocationResponse:
-    """Add a location. Too many locations and resources created from one client, or by one user,
-    are refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Add a location to the organisation.
+
+    Locations and resources share a rate limit per client and per user: excess requests get 429
+    with a Retry-After header.
+    """
+    await rate_limits.enforce(
         rate_limiter, rate_limits.SETUP_PER_CLIENT, rate_limits.client_address(request)
     )
-    await rate_limits.stay_within(rate_limiter, rate_limits.SETUP_PER_USER, str(actor_id))
+    await rate_limits.enforce(rate_limiter, rate_limits.SETUP_PER_USER, str(actor_id))
     location = await service.create_location(session, actor_id, organisation_id, body.to_details())
     response.headers["Location"] = str(
         request.url_for("get_location", organisation_id=organisation_id, location_id=location.id)

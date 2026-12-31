@@ -1,7 +1,4 @@
-"""The API's process: uvicorn serving the application, with logs set up as every service's are.
-
-Run it with `python -m holdfast.bookings.server`.
-"""
+"""Serves the API with uvicorn: `python -m holdfast.bookings.server`."""
 
 import uvicorn
 
@@ -12,17 +9,18 @@ def main() -> None:
     uvicorn.run(
         "holdfast.bookings.main:create_app",
         factory=True,
-        # Every interface of its container; Compose publishes the port on this machine only.
+        # All interfaces of the container. Compose publishes the port only on the host's loopback,
+        # and on staging not at all.
         host="0.0.0.0",  # noqa: S104
         port=8000,
-        # Applied by uvicorn in each process it starts, so that its records, each request's
-        # access line among them, are lines of JSON like every other record.
+        # uvicorn applies this in every process it starts, so that its own lines, including the
+        # access log, are JSON like all others.
         log_config=logging_config(),
-        # Each request starts in a context of its own. Otherwise a request on a reused connection
-        # can start in a copy of an earlier one's, and lines written outside its span would name
-        # the earlier request's trace.
+        # Runs each request in a fresh context. Otherwise a request on a reused connection could
+        # inherit an earlier request's context, and its log lines outside the span would name the
+        # wrong trace.
         reset_contextvars=True,
-        # Naming the server tells an attacker which flaws to try first, and a client nothing.
+        # The Server header would only help an attacker choose which vulnerabilities to try.
         server_header=False,
     )
 

@@ -1,4 +1,7 @@
-"""Every error leaves the API as an RFC 9457 problem details document, except /health's own 503."""
+"""Exception handlers that turn every error into an RFC 9457 problem details response.
+
+The one error in another format is the 503 of /health, which has its own schema.
+"""
 
 import logging
 from collections.abc import Callable, Coroutine, Mapping
@@ -36,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ProblemType:
-    """A problem with its own documented meaning, beyond what the HTTP status says."""
+    """A documented kind of problem that the HTTP status alone does not identify."""
 
     uri: str
     title: str
@@ -68,10 +71,10 @@ _DOMAIN_PROBLEMS: Mapping[type[DomainError], tuple[int, ProblemType | None]] = {
     IdempotencyKeyReusedError: (status.HTTP_422_UNPROCESSABLE_CONTENT, IDEMPOTENCY_KEY_REUSED),
 }
 
+# SQLSTATE classes that mean the database could not serve the request: connection exceptions (08),
+# insufficient resources (53) and operator intervention (57), which includes statements cancelled by
+# statement_timeout.
 _UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "53", "57"})
-"""Postgres error classes that say the database could not serve a request, not that the request
-was wrong: connection exceptions, insufficient resources such as too many connections, and
-operator intervention, a statement cancelled at its statement_timeout among them."""
 
 type ProblemHandler = Callable[[Request, Any], Coroutine[Any, Any, Response]]
 
@@ -136,8 +139,10 @@ async def _validation_problem(request: Request, error: RequestValidationError) -
 
 
 def _domain_problem(status_code: int, problem_type: ProblemType | None) -> ProblemHandler:
-    # RFC 9110 requires every 401 to name the authentication scheme the client should use.
-    headers = {"WWW-Authenticate": "Bearer"} if status_code == 401 else None
+    # RFC 9110 requires a WWW-Authenticate header on every 401.
+    headers = (
+        {"WWW-Authenticate": "Bearer"} if status_code == status.HTTP_401_UNAUTHORIZED else None
+    )
 
     async def handle(request: Request, error: DomainError) -> Response:
         return _problem_response(request, status_code, str(error), problem_type, headers=headers)
@@ -146,11 +151,11 @@ def _domain_problem(status_code: int, problem_type: ProblemType | None) -> Probl
 
 
 async def _unexpected_problem(request: Request, error: Exception) -> Response:
-    # The traceback goes to the log, from within the request's span, so that its line names the
-    # request's trace; the client learns nothing about the internals.
+    # Logged here, inside the request's span, so that the line names the request's trace. The
+    # response reveals nothing about the cause.
     logger.error("An unexpected error ended the request", exc_info=error)
-    # Starlette sends this response from outside the app's middleware, so it carries the
-    # security headers itself.
+    # Starlette sends this response from outside the app's middleware, so SecurityHeadersMiddleware
+    # does not add the headers.
     return _problem_response(
         request,
         status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -160,18 +165,21 @@ async def _unexpected_problem(request: Request, error: Exception) -> Response:
 
 
 async def _database_problem(request: Request, error: Exception) -> Response:
-    """While the database is away, overloaded or too slow, a request fails as a 503 its client can
-    retry, logged in one line. Any other database error is a bug, and goes on as it is, to the
-    500 handler and the request's span. An OSError here comes from the database's connection:
-    the one other service a request reaches is Redis, whose errors the rate limiter handles."""
+    """Return 503 while the database is unavailable, overloaded or too slow.
+
+    Any other database error is a bug, so it is raised again for the 500 handler and the request's
+    span. An OSError can only come from the database connection: Redis is the only other service
+    that a request reaches, and the rate limiter handles its errors.
+    """
     if not _database_unavailable(error):
         raise error
-    # With its type, since a timeout's message is empty.
+    # Includes the type, because a timeout's message is empty.
     logger.warning("The database could not serve the request (%s): %s", type(error).__name__, error)
     return _problem_response(
         request,
         status.HTTP_503_SERVICE_UNAVAILABLE,
-        "Unavailable for a moment. Try again once the seconds in Retry-After have passed.",
+        "The service is temporarily unavailable. Retry after the number of seconds in the"
+        " Retry-After header.",
         headers={"Retry-After": "5"},
     )
 
@@ -180,19 +188,21 @@ def _database_unavailable(error: Exception) -> bool:
     if isinstance(error, OSError | PoolTimeoutError):
         return True
     if isinstance(error, DBAPIError):
-        # SQLAlchemy marks the error of a connection that has gone as invalidating it.
         sqlstate = getattr(error.orig, "sqlstate", None) or ""
+        # SQLAlchemy sets connection_invalidated when the error means that the connection was lost.
         return error.connection_invalidated or sqlstate[:2] in _UNAVAILABLE_SQLSTATE_CLASSES
     return False
 
 
 def _field_error(error: Mapping[str, Any]) -> dict[str, str]:
-    """Point at the invalid input: a JSON pointer into the body, or a parameter or header name."""
+    """Describe an invalid field, located by JSON pointer, parameter name or header name."""
     source, *path = error["loc"]
     if error["type"] == "json_invalid":
-        path = []  # How far the body could be read as JSON, not a place in it.
+        path = []  # The offset at which the JSON is malformed, not a field.
     elif path[-1:] == ["[key]"] and error["type"] in {"enum", "string_unicode"}:
-        path.pop()  # Pydantic's mark for an invalid key. A field of that name has other errors.
+        # Pydantic's marker for an invalid mapping key. A field that is really named "[key]" fails
+        # with other error types.
+        path.pop()
     cause = error.get("ctx", {}).get("error")
     detail = str(cause) if error["type"] == "value_error" and cause else error["msg"]
     if source == "body":

@@ -1,6 +1,7 @@
-"""Security headers: every response carries them, and the documentation page, the one page the API
-serves, may load and run Swagger UI and nothing else. The 500 that Starlette sends from outside the
-middleware carries them too (test_problems.py)."""
+"""Tests of the security headers, and of the content security policy of the documentation page.
+
+test_error_responses.py covers the 500, which Starlette sends from outside the middleware.
+"""
 
 import base64
 import hashlib
@@ -12,6 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 pytestmark = pytest.mark.anyio
 
+# Written out instead of imported, so that weakening a header in the API fails the tests.
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
@@ -21,7 +23,6 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
-"""As the README lists them, written out here so that weakening one fails the test."""
 
 
 @pytest.mark.parametrize(
@@ -47,9 +48,10 @@ async def test_every_response_carries_the_security_headers(
 async def test_the_documentation_page_may_load_and_run_swagger_ui_and_nothing_else(
     anonymous_client: AsyncClient,
 ) -> None:
-    """The page loads exactly these scripts, stylesheet and icon, all within its policy, which is
-    the one the README describes: a FastAPI release that changes them fails here before it breaks
-    the page."""
+    """The test lists everything that FastAPI's page loads, and the policy that allows it.
+
+    A FastAPI release that changes the page therefore fails the test before it breaks the page.
+    """
     swagger_ui = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/"
     favicon = "https://fastapi.tiangolo.com/img/favicon.png"
 
@@ -78,7 +80,7 @@ async def test_the_documentation_page_may_load_and_run_swagger_ui_and_nothing_el
     assert {name: response.headers.get(name) for name in others} == others
 
 
-async def test_the_documentation_page_answers_head_like_get(anonymous_client: AsyncClient) -> None:
+async def test_the_documentation_page_handles_head_like_get(anonymous_client: AsyncClient) -> None:
     page = await anonymous_client.get("/docs")
     head = await anonymous_client.head("/docs")
 
@@ -93,8 +95,7 @@ async def test_the_documentation_page_answers_head_like_get(anonymous_client: As
 async def test_the_documentation_page_behind_a_path_prefix_asks_for_the_schema_under_it(
     app: FastAPI, root_path: str, path: str, schema: str
 ) -> None:
-    """Served under a prefix by a proxy, the page asks for the schema under that prefix, and its
-    policy allows the script that says so."""
+    """The prefix changes the inline script, which contains the schema's URL, and so its hash."""
     transport = ASGITransport(app=app, root_path=root_path)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(path)

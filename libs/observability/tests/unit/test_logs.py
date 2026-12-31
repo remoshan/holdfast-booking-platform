@@ -1,5 +1,4 @@
-"""How a service process logs: a line of JSON on standard output for each record, naming the trace
-and span it was written in, and the client whose request it was written for."""
+"""Unit tests of the JSON log format and the logging configuration."""
 
 import contextvars
 import json
@@ -12,9 +11,14 @@ from types import TracebackType
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.sdk.environment_variables import OTEL_SERVICE_NAME
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
-from holdfast.observability.logs import CLIENT, SERVICE, JsonFormatter, name_path_as_read
+from holdfast.observability.logs import (
+    CLIENT_ADDRESS,
+    JsonFormatter,
+    normalise_access_path,
+)
 
 IN_A_SPAN = SpanContext(
     trace_id=0x0AF7651916CD43DD8448EB211C80319C,
@@ -50,7 +54,7 @@ def test_a_line_written_outside_any_trace_names_none() -> None:
 
 def test_a_line_written_while_a_request_is_served_names_its_client() -> None:
     def written_for_a_request() -> str:
-        CLIENT.set("203.0.113.7")
+        CLIENT_ADDRESS.set("203.0.113.7")
         return JsonFormatter().format(_record("Login failed"))
 
     line = contextvars.copy_context().run(written_for_a_request)
@@ -84,31 +88,31 @@ def test_an_exception_is_written_with_its_traceback_on_the_same_line() -> None:
 def test_an_access_line_names_the_path_the_api_read(sent: str, written: str) -> None:
     record = _record('%s - "%s %s HTTP/%s" %d', "203.0.113.7:50000", "GET", sent, "1.1", 404)
 
-    assert name_path_as_read(record)
+    assert normalise_access_path(record)
 
     assert record.getMessage() == f'203.0.113.7:50000 - "GET {written} HTTP/1.1" 404'
 
 
 def test_a_process_writes_a_line_of_json_for_each_record_to_standard_output() -> None:
-    """In a process of its own, since setting up logs replaces the handlers of the process."""
+    """Runs in a subprocess, because configure_logging() replaces the handlers of the process."""
     script = (
         "import logging\n"
         "from holdfast.observability.logs import configure_logging\n"
-        # Made before the logs are set up, as a module's logger is when the module is imported.
+        # Created before the configuration, like the logger of an imported module.
         "early = logging.getLogger('holdfast.messaging.jobs')\n"
         "configure_logging()\n"
         "early.info('Job 01a2 (expire_hold) succeeded')\n"
-        # As uvicorn writes it.
+        # An access line in uvicorn's format.
         "logging.getLogger('uvicorn.access').info(\n"
         "    '%s - \"%s %s HTTP/%s\" %d',\n"
         "    '203.0.113.7:50000', 'POST', '/%61uth/login', '1.1', 401)\n"
         "logging.getLogger('holdfast.test').debug('Below INFO, so never written.')\n"
     )
 
-    # This interpreter, running the script above.
+    # S603 does not apply: the command is this interpreter and the script above.
     process = subprocess.run(  # noqa: S603
         [sys.executable, "-c", script],
-        env={**os.environ, SERVICE: "bookings-api"},
+        env={**os.environ, OTEL_SERVICE_NAME: "bookings-api"},
         capture_output=True,
         text=True,
         check=True,

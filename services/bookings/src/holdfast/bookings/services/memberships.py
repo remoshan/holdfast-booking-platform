@@ -47,7 +47,7 @@ async def change_role(
         actor.require_can_manage(member.role)
         actor.require_can_manage(role)
         if member.role is Role.OWNER and role is not Role.OWNER:
-            await _keep_an_owner(session, organisation_id)
+            await _require_another_owner(session, organisation_id)
         return await memberships.change_role(session, organisation_id, user_id, role)
 
 
@@ -60,28 +60,29 @@ async def remove_member(
         member = await memberships.get(session, organisation_id, user_id)
         actor.require_can_manage(member.role)
         if member.role is Role.OWNER:
-            await _keep_an_owner(session, organisation_id)
+            await _require_another_owner(session, organisation_id)
         await memberships.remove(session, organisation_id, user_id)
 
 
-async def leave(session: AsyncSession, actor_id: UUID, organisation_id: UUID) -> None:
-    """End the caller's own membership, whatever its role, unless they are the last owner. Their
-    bookings stay, as a removed member's do."""
+async def leave_organisation(session: AsyncSession, actor_id: UUID, organisation_id: UUID) -> None:
+    """End the caller's membership. Their bookings are kept, as when a member is removed.
+
+    Raises ConflictError if the caller is the last owner.
+    """
     async with session.begin():
-        # The role is read under the lock: one read before it could be stale, and let the last
-        # owner leave.
+        # Lock before reading the role: a stale role could let the last owner leave.
         await organisations.lock(session, organisation_id)
         actor = await require_membership(session, organisation_id, actor_id)
         if actor.role is Role.OWNER:
-            await _keep_an_owner(session, organisation_id)
+            await _require_another_owner(session, organisation_id)
         await memberships.remove(session, organisation_id, actor_id)
 
 
-async def _keep_an_owner(session: AsyncSession, organisation_id: UUID) -> None:
-    """Refuse to remove or demote the last owner.
+async def _require_another_owner(session: AsyncSession, organisation_id: UUID) -> None:
+    """Raise ConflictError if the organisation has only one owner.
 
-    Callers hold the organisation's lock, taken before reading any membership, so two owners
-    who step down at the same moment cannot both pass this check.
+    Callers must lock the organisation before they read any membership. Otherwise two owners who
+    step down concurrently could both pass this check.
     """
     if await memberships.count_owners(session, organisation_id) <= 1:
         raise ConflictError("An organisation must keep at least one owner.")

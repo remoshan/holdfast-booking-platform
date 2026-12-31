@@ -24,11 +24,11 @@ requires = ["uv_build>=0.13.6,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# Every service is one part of the holdfast namespace package, so there is no holdfast/__init__.py.
+# Part of the holdfast namespace package, so there is no holdfast/__init__.py.
 module-name = "holdfast.payments"
 
 [tool.alembic]
-# Relative to this file, not to the folder Alembic runs in.
+# Relative to this file, not to the working directory.
 script_location = "%(here)s/migrations"
 
 [tool.mypy]
@@ -39,10 +39,9 @@ mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The other services and the messaging library are roots too, so that contracts can name them.
+# The other services are listed so that the contracts can name them.
 root_packages = [
     "holdfast.payments",
-    "holdfast.messaging",
     "holdfast.bookings",
     "holdfast.notifications",
 ]
@@ -58,7 +57,7 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "The service knows no other service"
+name = "The service does not import other services"
 type = "forbidden"
 source_modules = ["holdfast.payments"]
 forbidden_modules = ["holdfast.bookings", "holdfast.notifications"]
@@ -67,6 +66,6 @@ forbidden_modules = ["holdfast.bookings", "holdfast.notifications"]
 strict = true
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
-# Lets tests import what they share, from tests.support.
+# Lets the tests import tests.support.
 pythonpath = ["."]
 filterwarnings = ["error"]

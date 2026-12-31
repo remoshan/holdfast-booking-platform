@@ -9,7 +9,7 @@ from holdfast.bookings.domain.errors import PermissionDeniedError
 
 
 class Role(StrEnum):
-    """Roles from least to most powerful. Each may do everything the roles before it may."""
+    """Roles in ascending order. Each role has the permissions of the roles before it."""
 
     MEMBER = auto()
     ADMIN = auto()
@@ -30,7 +30,7 @@ class Membership:
 
     @property
     def sees_all_bookings(self) -> bool:
-        """Admins and owners see every booking; members see only their own."""
+        """Whether the member sees every booking of the organisation, not only their own."""
         return self.role.includes(Role.ADMIN)
 
     def require(self, minimum: Role) -> None:
@@ -38,6 +38,9 @@ class Membership:
             raise PermissionDeniedError(f"This action needs the {minimum} role or higher.")
 
     def require_can_manage(self, role: Role) -> None:
-        """Owners manage everyone, while admins may only add and remove plain members."""
+        """Raise PermissionDeniedError unless this member may manage members with the given role.
+
+        Owners manage every role. Admins manage only plain members.
+        """
         if not (self.role is Role.OWNER or (self.role is Role.ADMIN and role is Role.MEMBER)):
             raise PermissionDeniedError(f"Only owners can manage members with the {role} role.")

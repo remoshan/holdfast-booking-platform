@@ -1,5 +1,4 @@
-"""The rate limits' answers, without Redis: the limits themselves, what client a request counts
-as, and how a refusal tells the client how long to wait."""
+"""Tests of the rate limits without Redis: their values, the client address and Retry-After."""
 
 from datetime import timedelta
 from unittest.mock import AsyncMock
@@ -8,12 +7,12 @@ import pytest
 from fastapi import HTTPException, Request
 
 from holdfast.bookings.api import rate_limits
-from holdfast.bookings.api.rate_limits import BOOKING_PER_USER, client_address, stay_within
+from holdfast.bookings.api.rate_limits import BOOKING_PER_USER, client_address, enforce
 from holdfast.bookings.core.rate_limits import RateLimit, RateLimiter
 
 
-def test_the_limits_are_the_ones_the_readme_lists() -> None:
-    """Every limit, written out here, so that loosening one, or adding one, fails the test."""
+def test_each_rate_limit_has_its_documented_values() -> None:
+    """The values are written out, so that changing, adding or removing a limit fails the test."""
     limits = {
         name: (limit.name, limit.hits, limit.window, limit.fails_open)
         for name, limit in vars(rate_limits).items()
@@ -58,18 +57,18 @@ def test_the_limits_are_the_ones_the_readme_lists() -> None:
     ],
 )
 def test_a_request_counts_as_the_client_its_address_belongs_to(address: str, client: str) -> None:
-    """An IPv4 address however it is written, and a whole IPv6 /64, since one host can hold one."""
+    """An IPv4-mapped address counts as its IPv4 address, and an IPv6 address as its /64."""
     request = Request({"type": "http", "client": (address, 50000), "headers": []})
 
     assert client_address(request) == client
 
 
 @pytest.mark.anyio
-async def test_a_refusal_rounds_the_wait_up_so_that_a_client_that_waits_it_is_not_early() -> None:
+async def test_retry_after_is_rounded_up_to_whole_seconds() -> None:
     rate_limiter = AsyncMock(spec=RateLimiter)
     rate_limiter.hit.return_value = timedelta(seconds=1.2)
 
     with pytest.raises(HTTPException) as refused:
-        await stay_within(rate_limiter, BOOKING_PER_USER, "a key")
+        await enforce(rate_limiter, BOOKING_PER_USER, "a key")
 
     assert (refused.value.status_code, refused.value.headers) == (429, {"Retry-After": "2"})

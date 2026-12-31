@@ -1,4 +1,4 @@
-"""A worker process killed in the middle of sending an email."""
+"""Test of a worker process that is killed while it sends an email."""
 
 import asyncio
 import os
@@ -6,67 +6,55 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.inbox import receive
 from holdfast.messaging.records import JobRecord
 from holdfast.notifications.events import BOOKING_CANCELLED
-from holdfast.notifications.mail import Mailer
+from holdfast.notifications.mailer import Mailer
+from tests.support import SentEmails, Sessions, booking_data
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Inbox = Callable[[], Awaitable[list[Json]]]
-type Sessions = async_sessionmaker[AsyncSession]
 
 WAIT_FOR_WORKER_SECONDS = 30
 
 
 async def test_killing_a_worker_mid_send_loses_nothing_and_duplicates_nothing(
-    sessions: Sessions, database_url: str, mailer: Mailer, inbox: Inbox
+    sessions: Sessions, database_url: str, mailer: Mailer, sent_emails: SentEmails
 ) -> None:
     booking_id = uuid4()
     await _receive_a_cancellation(sessions, booking_id)
-    # A mail server that accepts the connection and never answers holds the worker mid-send.
+    # A server that accepts the connection but never answers keeps the worker in the send.
     mid_send = asyncio.Event()
     stalling_server = await asyncio.start_server(_stall(mid_send), "127.0.0.1", 0)
     host, port = stalling_server.sockets[0].getsockname()
     async with stalling_server, _worker(database_url, mailer, host, port) as worker:
         async with asyncio.timeout(WAIT_FOR_WORKER_SECONDS):
             await mid_send.wait()
-        assert await _claimable_jobs(sessions) == 0  # the worker's transaction holds the job's lock
+        # The worker's transaction holds the lock on the job.
+        assert await _claimable_jobs(sessions) == 0
         worker.kill()
         await worker.wait()
-    await _eventually(lambda: _claimable_jobs_equal(sessions, 1))  # Postgres rolled back
+    # Postgres rolls the killed worker's transaction back, which releases the lock.
+    await _eventually(lambda: _claimable_jobs_equal(sessions, 1))
 
     async with _worker(database_url, mailer, mailer.host, mailer.port):
         await _eventually(lambda: _no_jobs_left(sessions))
 
-    emails = await inbox()
+    emails = await sent_emails()
     assert [email["MessageID"] for email in emails] == [f"cancelled.{booking_id}@holdfast"]
-    # The worker read its sender from MAIL_FROM and kept the quotes the name needs.
+    # The sender is read from MAIL_FROM, with the quotes that the display name needs.
     assert emails[0]["From"] == {"Name": "Holdfast, Inc.", "Address": "bookings@example.com"}
 
 
 async def _receive_a_cancellation(sessions: Sessions, booking_id: UUID) -> None:
-    """Store the event as the worker's consumer does, so that its job is due at once."""
+    """Store the event as the worker's consumer does, as a job that is due immediately."""
     now = datetime.now(UTC)
-    data = {
-        "booking_id": str(booking_id),
-        "recipient": "ada@example.com",
-        "resource_name": "Room 1",
-        "location_name": "Central",
-        "address": "Damrak 1, Amsterdam",
-        "timezone": "Europe/Amsterdam",
-        "start": (now + timedelta(days=1)).isoformat(),
-        "end": (now + timedelta(days=1, hours=1)).isoformat(),
-    }
+    data = booking_data(start=now + timedelta(days=1)) | {"booking_id": str(booking_id)}
     envelope = Envelope(id=uuid4(), type=BOOKING_CANCELLED, time=now, data=data)
     async with sessions() as session, session.begin():
         await receive(session, envelope.model_dump_json().encode(), sender_of(envelope.type), now)
@@ -78,7 +66,8 @@ def _stall(
     async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         mid_send.set()
         with suppress(ConnectionError):
-            await reader.read()  # returns once the worker's end of the connection closes
+            # Returns when the worker's end of the connection closes.
+            await reader.read()
         writer.close()
 
     return accept
@@ -88,14 +77,16 @@ def _stall(
 async def _worker(
     database_url: str, mailer: Mailer, smtp_host: str, smtp_port: int
 ) -> AsyncIterator[asyncio.subprocess.Process]:
-    """A worker in its own process, as in production, killed on the way out if it still runs.
-    Its log goes to the test's output."""
+    """Run a worker in its own process, as in production, and kill it on exit if it still runs.
+
+    Its log goes to the test's output.
+    """
     settings = {
         "DATABASE_URL": database_url,
         "SMTP_HOST": smtp_host,
         "SMTP_PORT": str(smtp_port),
         "MAIL_FROM": mailer.sender,
-        # Nothing listens there: the job is already stored, so the worker needs no broker.
+        # Nothing listens here: the job is already stored, so the worker does not need the broker.
         "RABBITMQ_URL": "amqp://notifications:notifications@127.0.0.1:1/",
     }
     process = await asyncio.create_subprocess_exec(
@@ -110,7 +101,7 @@ async def _worker(
 
 
 async def _claimable_jobs(sessions: Sessions) -> int:
-    """How many jobs a worker could claim now: those no other transaction has locked."""
+    """Return how many jobs are not locked by another transaction."""
     async with sessions() as session, session.begin():
         claimable = await session.scalars(select(JobRecord.id).with_for_update(skip_locked=True))
         return len(claimable.all())
@@ -126,7 +117,7 @@ async def _no_jobs_left(sessions: Sessions) -> bool:
 
 
 async def _eventually(condition: Callable[[], Awaitable[bool]]) -> None:
-    """Wait for a worker process to make the condition true."""
+    """Wait until the condition holds, or raise TimeoutError after WAIT_FOR_WORKER_SECONDS."""
     async with asyncio.timeout(WAIT_FOR_WORKER_SECONDS):
         while True:
             if await condition():

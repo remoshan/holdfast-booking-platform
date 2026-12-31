@@ -1,22 +1,14 @@
-"""The events the booking service publishes through its outbox: one for each change that a service
-receiving them cares about, carrying everything it needs, and none for a request that changes
-nothing."""
+"""Tests of the events that the booking service writes to its outbox."""
 
-from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any
 from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
+
+from tests.support import Book, Factory, Json, Pay, Published, Settle
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Book = Callable[..., Awaitable[Response]]
-type Pay = Callable[..., Awaitable[Response]]
-type Settle = Callable[..., Awaitable[bool]]
-type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 
 
 async def test_a_free_booking_announces_that_it_is_confirmed(
@@ -82,8 +74,7 @@ async def test_cancelling_a_booking_announces_it_once(
 async def test_a_request_that_changes_nothing_announces_nothing(
     book: Book, free_resource: Json, published: Published
 ) -> None:
-    """A retried request returns the booking the first one made, and a refused one writes
-    nothing: neither announces anything."""
+    """A retry returns the first booking, and a refused request writes nothing."""
     key = {"Idempotency-Key": str(uuid4())}
     for _ in range(2):
         await book("09:00", "10:00", headers=key, resource_id=free_resource["id"])
@@ -93,16 +84,15 @@ async def test_a_request_that_changes_nothing_announces_nothing(
     assert [message_type for message_type, _ in await published()] == ["bookings.booking_confirmed"]
 
 
-async def test_nothing_is_announced_to_a_booker_who_has_left_the_organisation(
+async def test_no_event_is_published_for_a_booker_who_has_left_the_organisation(
     client: AsyncClient,
     organisation: Json,
     book: Book,
     free_resource: Json,
-    add_member: Callable[..., Awaitable[Json]],
+    add_member: Factory,
     published: Published,
 ) -> None:
-    """They can no longer see the booking, and must not be sent its current details, so an admin
-    cancelling it afterwards sends them nothing."""
+    """A former member cannot see the booking, so they must not be sent its current details."""
     member = await add_member(organisation["id"], "member")
     booking = (
         await book("09:00", "10:00", headers=member["headers"], resource_id=free_resource["id"])

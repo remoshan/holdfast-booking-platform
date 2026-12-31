@@ -1,10 +1,8 @@
-"""The booking service's worker: runs the service's jobs, settles each payment from the outcomes the
-payments service sends back, publishes the events and commands its changes leave in the outbox,
-and cleans up ended sign-ins once a day, until stopped.
+"""Runs the booking service's worker: `python -m holdfast.bookings.worker`.
 
-Run it with `python -m holdfast.bookings.worker`. Any number of workers can run side by side,
-though only as many send and receive messages as the limits on the service's RabbitMQ user let
-connect.
+The worker runs the service's jobs, handles payment outcomes, publishes the outbox and purges ended
+sign-ins daily. Any number of workers can run in parallel, but the connection limit of the
+service's RabbitMQ user caps how many of them send and receive messages.
 """
 
 import asyncio
@@ -13,23 +11,22 @@ from datetime import timedelta
 from holdfast.bookings.core.config import WorkerSettings
 from holdfast.bookings.services import auth, jobs, payments
 from holdfast.messaging import worker as messaging_worker
-from holdfast.messaging.worker import Messaging
+from holdfast.messaging.worker import MessagingConfig
 from holdfast.observability.logs import configure_logging
 from holdfast.observability.tracing import configure_tracing
 
+# The service's RabbitMQ queue, which stores payment outcomes while no worker is running.
 QUEUE = "bookings"
-"""The service's queue on RabbitMQ, which keeps the payments service's replies while it is down."""
 
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
     await messaging_worker.run_worker(
         database_url=str(settings.database_url),
         jobs=jobs.HANDLERS,
-        # The jobs, and the handlers of the payments service's replies, wait on nothing but the
-        # database.
-        longest_job=timedelta(0),
+        # No handler waits for anything but the database, so none leaves its transaction idle.
+        longest_external_wait=timedelta(0),
         daily=[auth.purge_ended_sign_ins],
-        messaging=Messaging(
+        messaging=MessagingConfig(
             str(settings.rabbitmq_url), queue=QUEUE, messages=payments.HANDLERS, publishes=True
         ),
         stopping=stopping,

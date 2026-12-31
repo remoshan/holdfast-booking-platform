@@ -18,6 +18,6 @@ class Organisation:
     id: UUID
     name: str
     slug: str
+    # ISO 4217 code. Every price in the organisation uses it, so it never changes.
     currency: str
-    """ISO 4217 code shared by every price in the organisation, so it never changes."""
     created_at: datetime

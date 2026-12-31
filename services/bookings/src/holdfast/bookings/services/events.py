@@ -1,9 +1,8 @@
-"""The events the booking service publishes when a booking changes, or an account's email address
-needs verifying, and what each one carries: everything the services that receive it need, since
-none of them can read this service's database.
+"""Events that the booking service publishes.
 
-An event is written to the outbox in the transaction of the change it announces, so it is
-published exactly when that change commits.
+An event is written to the outbox in the transaction of the change it reports, so it is published
+if and only if that change commits. It carries all the data its receivers need, because they cannot
+read this service's database.
 """
 
 from datetime import datetime
@@ -26,23 +25,23 @@ VERIFICATION_REQUESTED = "bookings.verification_requested"
 
 
 class BookingDetails(BaseModel):
-    """What every booking event carries: the booking, who booked it, and where and when it is."""
+    """The fields that every booking event carries."""
 
     booking_id: UUID
+    # The booker's email address.
     recipient: str
-    """The booker's email address."""
     resource_name: str
     location_name: str
     address: str
+    # The location's IANA time zone, in which emails show the times.
     timezone: str
-    """The location's IANA time zone, in which the booker expects to read the times."""
     start: AwareDatetime
     end: AwareDatetime
 
 
 class BookingConfirmed(BookingDetails):
+    # In minor units of the currency; 0 for a free booking.
     price: int
-    """What the booking cost, in minor units of the currency; 0 if it was free."""
     currency: str
 
 
@@ -55,26 +54,24 @@ class ReminderDue(BookingDetails):
 
 
 class PaymentFailed(BookingDetails):
-    """The payment was declined, so the booking was not made and nothing was taken."""
+    """The payment was declined: the booking is not confirmed and nothing was charged."""
 
+    # What the booking would have cost, in minor units of the currency.
     price: int
-    """What the booking would have cost, in minor units of the currency."""
     currency: str
 
 
 class RefundIssued(BookingDetails):
+    # The whole charge, in minor units of the currency.
     amount: int
-    """What was refunded, in minor units of the currency: the whole charge."""
     currency: str
 
 
 class VerificationRequested(BaseModel):
-    """A link that verifies an account's email address, to be emailed to it: when the account
-    registers, and whenever its user asks for a new one."""
+    """A request to email a verification link to an account's address."""
 
     recipient: str
     link: str
-    """Opening it verifies the address."""
     expires_at: AwareDatetime
 
 
@@ -85,8 +82,7 @@ async def publish_verification_requested(
     await outbox.publish(session, VERIFICATION_REQUESTED, requested)
 
 
-async def publish_confirmed(session: AsyncSession, booking: Booking) -> None:
-    """Announce that a booking was confirmed: at once if it is free, once paid if not."""
+async def publish_booking_confirmed(session: AsyncSession, booking: Booking) -> None:
     details = await _details(session, booking)
     if details is not None:
         currency = await _currency(session, booking)
@@ -103,7 +99,6 @@ async def publish_payment_failed(session: AsyncSession, booking: Booking) -> Non
 
 
 async def publish_refund_issued(session: AsyncSession, booking: Booking) -> None:
-    """Announce that a booking's charge was refunded in full."""
     details = await _details(session, booking)
     if details is not None:
         currency = await _currency(session, booking)
@@ -111,22 +106,23 @@ async def publish_refund_issued(session: AsyncSession, booking: Booking) -> None
         await outbox.publish(session, REFUND_ISSUED, refunded)
 
 
-async def publish_cancelled(session: AsyncSession, booking: Booking) -> None:
+async def publish_booking_cancelled(session: AsyncSession, booking: Booking) -> None:
     details = await _details(session, booking)
     if details is not None:
         await outbox.publish(session, BOOKING_CANCELLED, BookingCancelled(**details.model_dump()))
 
 
 async def publish_reminder_due(session: AsyncSession, booking: Booking) -> None:
-    """Announce that the booker is due their reminder of the booking."""
     details = await _details(session, booking)
     if details is not None:
         await outbox.publish(session, REMINDER_DUE, ReminderDue(**details.model_dump()))
 
 
 async def _details(session: AsyncSession, booking: Booking) -> BookingDetails | None:
-    """The details every event about the booking carries, or None if its booker has left the
-    organisation: they can no longer see the booking, and must not be sent its current details."""
+    """Return the common event fields, or None if the booker has left the organisation.
+
+    A former member cannot see the booking, so they must not be sent its current details.
+    """
     if await memberships.find(session, booking.organisation_id, booking.user_id) is None:
         return None
     resource = await resources.get(session, booking.organisation_id, booking.resource_id)
@@ -145,5 +141,4 @@ async def _details(session: AsyncSession, booking: Booking) -> BookingDetails | 
 
 
 async def _currency(session: AsyncSession, booking: Booking) -> str:
-    """The currency of the booking's price: its organisation's."""
     return (await organisations.get(session, booking.organisation_id)).currency

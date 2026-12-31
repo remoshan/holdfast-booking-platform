@@ -17,10 +17,9 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Built concurrently, so bookings keep flowing meanwhile (ADR-0011). Such statements run
-    # outside a transaction, so a failure partway leaves work behind, such as an invalid,
-    # half-built index. Each step first drops what a failed run may have left, so running the
-    # migration again recovers.
+    # CONCURRENTLY does not block writes, but it cannot run in a transaction, so a failed run
+    # can leave an invalid index behind. Each step drops such an index first, so the migration
+    # can be run again.
     with op.get_context().autocommit_block():
         _drop_if_exists("uq_bookings_user_id_idempotency_key")
         op.create_index(
@@ -41,8 +40,11 @@ def downgrade() -> None:
 
 
 def _rebuild_active_user_index(where: str) -> None:
-    """Rebuild ix_bookings_active_user_id_end with a new condition. The new index is built next to
-    the old one and takes its name once the old one is gone, so the query never goes without."""
+    """Rebuild ix_bookings_active_user_id_end with a new condition.
+
+    The new index is built under a temporary name and renamed after the old one is dropped, so
+    that queries always have an index to use.
+    """
     _drop_if_exists("ix_bookings_active_user_id_end_rebuilt")
     op.create_index(
         "ix_bookings_active_user_id_end_rebuilt",

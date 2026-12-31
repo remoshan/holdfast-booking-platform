@@ -1,1 +1,1 @@
-"""HTTP layer: FastAPI routers and request/response schemas."""
+"""HTTP API: routers, request and response schemas, middleware and error handlers."""

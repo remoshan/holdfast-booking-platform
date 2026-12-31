@@ -1,9 +1,8 @@
-"""A booking traced end to end through the three services. Paying for it, the command to charge it,
-the charge, its outcome, the confirmation and the email that tells its booker are spans of one
-trace, each the child of the span that caused it; and a hold that runs out is part of the trace of
-the request that made the booking, which names it. No request continues a trace its client names, a
-health check leaves no span, and the API's lines about a booking or an unexpected error name the
-trace of their request."""
+"""Tests of the traces that span the three services.
+
+A payment is one trace from the request to the email, and the expiry of a hold belongs to the
+trace of the request that made the booking.
+"""
 
 import logging
 from collections.abc import Callable, Iterator
@@ -22,8 +21,10 @@ pytestmark = pytest.mark.anyio
 
 type Spans = Callable[[], list[ReadableSpan]]
 
-RECORDED = InMemorySpanExporter()
+SPAN_EXPORTER = InMemorySpanExporter()
 CLIENT_TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
+# The spans that a payment request causes, in order. Each is the child of the one before it,
+# and the first is the child of the request.
 PAYMENT = [
     "publish bookings.charge_booking",
     "receive bookings.charge_booking",
@@ -35,33 +36,33 @@ PAYMENT = [
     "receive bookings.booking_confirmed",
     "run bookings.booking_confirmed",
 ]
-"""What paying sets off, in order: each span the child of the one before it, the request first."""
 
 
 @pytest.fixture(scope="module", autouse=True)
 def record_spans() -> None:
-    """Record every span the process finishes, the services' included, since they all run here.
-    OpenTelemetry lets a process set its tracer provider only once, so it stays for the rest of
-    the run."""
+    """Record every span that the process finishes.
+
+    OpenTelemetry allows one tracer provider per process, so it stays for the rest of the run.
+    """
     provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(RECORDED))
+    provider.add_span_processor(SimpleSpanProcessor(SPAN_EXPORTER))
     trace.set_tracer_provider(provider)
     assert trace.get_tracer_provider() is provider, "A tracer provider was set before this one."
 
 
 @pytest.fixture
 def spans() -> Spans:
-    """The spans finished during the test."""
-    RECORDED.clear()
+    """A function that returns the spans finished since the test started."""
+    SPAN_EXPORTER.clear()
 
     def finished() -> list[ReadableSpan]:
-        return list(RECORDED.get_finished_spans())
+        return list(SPAN_EXPORTER.get_finished_spans())
 
     return finished
 
 
-class SpanOfEachRecord(logging.Handler):
-    """Notes the span in hand as each record is written, the span a JSON log line names."""
+class SpanRecordingHandler(logging.Handler):
+    """Records the span that is current when each log record is written."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -72,10 +73,10 @@ class SpanOfEachRecord(logging.Handler):
 
 
 @pytest.fixture
-def api_records() -> Iterator[SpanOfEachRecord]:
-    """The records the API's routes write, each with the span in hand as it was written."""
+def api_records() -> Iterator[SpanRecordingHandler]:
+    """The log records of the API's routes, each with the span that was current."""
     api = logging.getLogger("holdfast.bookings.api")
-    written, level = SpanOfEachRecord(), api.level
+    written, level = SpanRecordingHandler(), api.level
     api.setLevel(logging.INFO)
     api.addHandler(written)
     yield written
@@ -93,8 +94,8 @@ async def test_paying_for_a_booking_is_one_trace_from_the_request_to_the_email(
 
     finished = spans()
     [request] = [span for span in _requests_about(finished, booking) if span.name.endswith("/pay")]
-    # A step that failed, such as a publish RabbitMQ was too slow to confirm, is tried again in
-    # a span beside it: the chain runs through the steps that succeeded.
+    # A failed step, such as a publish that RabbitMQ confirmed too late, is retried in a
+    # sibling span. The chain follows the steps that succeeded.
     succeeded = [span for span in finished if span.status.status_code is not StatusCode.ERROR]
     chain = [request]
     for name in PAYMENT:
@@ -110,7 +111,7 @@ async def test_a_hold_that_runs_out_is_part_of_the_trace_of_its_booking(
 ) -> None:
     booking = await booker.book()
 
-    await system.until(booking, "expired", None)
+    await system.wait_for_state(booking, "expired", None)
     await system.settle()
 
     finished = spans()
@@ -122,8 +123,10 @@ async def test_a_hold_that_runs_out_is_part_of_the_trace_of_its_booking(
 async def test_a_request_continues_no_trace_that_its_client_names(
     booker: Booker, spans: Spans
 ) -> None:
-    """Requests come from anywhere: continuing a client's trace would let it switch tracing off
-    for all its request sets off, or send state of its own along into every service."""
+    """An untrusted client could use trace headers to disable sampling or to inject tracestate.
+
+    Both would propagate to every service.
+    """
     booking = await booker.book(
         {
             "traceparent": f"00-{CLIENT_TRACE_ID}-b7ad6b7169203331-01",
@@ -140,14 +143,14 @@ async def test_a_request_continues_no_trace_that_its_client_names(
 
 
 async def test_a_health_check_leaves_no_span(system: System, spans: Spans) -> None:
-    """Health checks never stop, and would bury the rest."""
+    """The spans of frequent health checks would make the other traces hard to find."""
     await system.check_health()
 
     assert [span.name for span in spans() if span.kind is SpanKind.SERVER] == []
 
 
 async def test_the_line_about_a_booking_names_the_trace_of_its_request(
-    booker: Booker, spans: Spans, api_records: SpanOfEachRecord
+    booker: Booker, spans: Spans, api_records: SpanRecordingHandler
 ) -> None:
     booking = await booker.book()
 
@@ -156,7 +159,7 @@ async def test_the_line_about_a_booking_names_the_trace_of_its_request(
 
 
 async def test_an_unexpected_error_is_logged_in_the_trace_of_its_request(
-    booker: Booker, spans: Spans, api_records: SpanOfEachRecord, monkeypatch: pytest.MonkeyPatch
+    booker: Booker, spans: Spans, api_records: SpanRecordingHandler, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     booking = await booker.book()
 
@@ -164,7 +167,7 @@ async def test_an_unexpected_error_is_logged_in_the_trace_of_its_request(
         raise RuntimeError("The test broke cancelling.")
 
     monkeypatch.setattr(booking_service, "cancel_booking", fails)
-    # The test's client raises what the application raised, after its problem response.
+    # The test client re-raises the application's exception after the problem response.
     with pytest.raises(RuntimeError):
         await booker.ask_to_cancel(booking)
 
@@ -177,7 +180,7 @@ async def test_an_unexpected_error_is_logged_in_the_trace_of_its_request(
 
 
 def _requests_about(spans: list[ReadableSpan], booking: dict[str, str]) -> list[ReadableSpan]:
-    """The API's spans for the requests that made, paid for or cancelled the booking."""
+    """Return the API's spans for the requests that made, paid for or cancelled the booking."""
     return [
         span
         for span in spans

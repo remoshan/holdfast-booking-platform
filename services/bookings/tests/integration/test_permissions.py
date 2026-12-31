@@ -1,24 +1,21 @@
-"""Every endpoint inside an organisation, called by every kind of caller.
+"""Calls every endpoint inside an organisation as every kind of caller.
 
-Anonymous callers get 401 and outsiders 404, so outsiders learn nothing about the organisation.
-Members whose role is too low get 403, except for other people's bookings, which a plain member
-is told do not exist; and the organisation's only owner may not leave it. A test fails when an
-endpoint is added without an entry in the matrix.
+Anonymous callers get 401. Outsiders get 404, so they learn nothing about the organisation.
+Members whose role is too low get 403, except for other members' bookings, where plain members
+get 404. The only owner of an organisation may not leave it. An endpoint that is missing from
+the matrix fails the suite.
 """
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
 
 import pytest
 from fastapi import FastAPI, status
 from httpx import AsyncClient
 
-pytestmark = pytest.mark.anyio
+from tests.support import At, Create, Factory, Json
 
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
+pytestmark = pytest.mark.anyio
 
 ROLE_RANKS = {"member": 1, "admin": 2, "owner": 3}
 CALLERS = ("anonymous", "outsider", "member", "admin", "owner")
@@ -33,8 +30,8 @@ class Endpoint:
     success: int
     body: str | None = None
     denied: int = status.HTTP_403_FORBIDDEN
+    # Replaces `success` for the owner, who is the organisation's only one.
     for_the_only_owner: int | None = None
-    """What the owner, the organisation's only one, gets instead of success, if anything else."""
 
     def __str__(self) -> str:
         return f"{self.method} {self.path}"
@@ -122,19 +119,17 @@ async def test_each_caller_gets_exactly_the_access_their_role_allows(
     caller: str,
     anonymous_client: AsyncClient,
     user: Json,
-    create: Callable[[str, Json], Awaitable[Json]],
+    organisation: Json,
+    create: Create,
     create_user: Factory,
     add_member: Factory,
     location_request: Json,
     resource_request: Json,
     booking_day: date,
-    at: Callable[..., str],
+    at: At,
 ) -> None:
     booking_request = {"start": at("09:00"), "end": at("10:00")}
-    organisation = await create(
-        "/organisations", {"name": "Acme", "slug": "acme", "currency": "EUR"}
-    )
-    ids = await _create_what_the_path_needs(
+    ids = await _create_path_entities(
         endpoint.path,
         organisation["id"],
         create,
@@ -168,17 +163,19 @@ async def test_each_caller_gets_exactly_the_access_their_role_allows(
     assert response.status_code == _expected_status(endpoint, caller), response.text
 
 
-async def _create_what_the_path_needs(
+async def _create_path_entities(
     path: str,
     organisation_id: str,
-    create: Callable[[str, Json], Awaitable[Json]],
+    create: Create,
     add_member: Factory,
     location_request: Json,
     resource_request: Json,
     booking_request: Json,
 ) -> dict[str, str]:
-    """Create only the entities the path names, so that deleting a location or a resource is
-    never blocked by children the endpoint does not care about."""
+    """Create the entities that the path names and those they belong to, and return the ids.
+
+    Nothing else is created, so no dependent entity blocks deleting a location or a resource.
+    """
     ids = {"organisation_id": organisation_id}
     base = f"/organisations/{organisation_id}"
     needs_resource = "{resource_id}" in path or "{booking_id}" in path

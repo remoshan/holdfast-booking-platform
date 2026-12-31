@@ -1,7 +1,9 @@
-"""The notifications service's contract with the booking service, as its consumer: an example of
-each event it receives, about a booking or an email address to verify, with only the fields it
-reads, which its own handlers must accept and turn into an email. The test writes the contract to
-pacts/, where the booking service's tests verify that it publishes every event as described."""
+"""The notifications service's contract with the booking service, as its consumer.
+
+Each example holds only the fields that this service reads, and its own handlers must turn
+every example into an email. The test writes the contract to pacts/, and the booking service's
+tests check its events against that file.
+"""
 
 import asyncio
 from datetime import UTC, datetime
@@ -13,14 +15,14 @@ from pact import Pact, match
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging.envelope import Envelope
-from holdfast.notifications.handlers import handlers
-from holdfast.notifications.mail import Mailer
+from holdfast.notifications.handlers import build_handlers
+from holdfast.notifications.mailer import Mailer
 
 PACTS = Path(__file__).parents[4] / "pacts"
 TIMESTAMP = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$"
+# When the handlers run: before the example booking starts and before the example link expires,
+# so that no handler skips its email.
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
-"""When the handlers run: before every example booking starts, so the reminder is still due, and
-before the example verification link expires."""
 
 
 def _envelope(message_type: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -33,7 +35,7 @@ def _envelope(message_type: str, data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _booking(**money: Any) -> dict[str, Any]:
-    """What every event about a booking carries, as this service reads it, and any money."""
+    """Return the fields that this service reads from every booking event, plus the given ones."""
     return {
         "booking_id": match.uuid("01a20000-0000-7000-8000-000000000002", format="lowercase"),
         "recipient": match.str("ada@example.com"),
@@ -103,17 +105,18 @@ def test_the_service_turns_every_booking_event_into_an_email(
         sent.append(message_id)
 
     monkeypatch.setattr(Mailer, "send", keep)
-    run = handlers(Mailer("mail.example.com", 25, "Holdfast <bookings@example.com>"))
+    handlers = build_handlers(Mailer("mail.example.com", 25, "Holdfast <bookings@example.com>"))
 
     def handle(body: str | bytes | None, metadata: dict[str, object]) -> None:
-        # Stored as the inbox stores it, then handled as the worker would.
+        # Converts the body as the inbox does, then handles it as the worker does.
         payload = Envelope.model_validate_json(body or b"").model_dump(mode="json")
-        asyncio.run(run[payload["type"]](AsyncSession(), payload, LONG_AGO))
+        asyncio.run(handlers[payload["type"]](AsyncSession(), payload, LONG_AGO))
         handled.add(payload["type"])
 
     errors = pact.verify(handle, "Async", raises=False)
 
     assert not errors, "\n".join(map(str, errors))
-    assert handled == set(run), "every event the worker takes needs an example"
+    assert handled == set(handlers), "every event the worker handles needs an example"
     assert len(sent) == len(EVENTS)
-    pact.write_file(PACTS, overwrite=True)  # written only once the handlers took every example
+    # Written only after the handlers have accepted every example.
+    pact.write_file(PACTS, overwrite=True)

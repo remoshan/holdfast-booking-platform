@@ -1,50 +1,60 @@
-"""What the three services must agree on once the system has settled, whatever was injected: the
-saga's invariants, checked across the three databases and the mail catcher. No double booking, the
-one invariant left out, is enforced by the bookings table's exclusion constraint."""
+"""The invariants that must hold across the three services once the system has settled.
+
+They are checked in the three databases and in Mailpit. The absence of double bookings is not
+checked here: the exclusion constraint of the bookings table enforces it.
+"""
 
 from datetime import UTC, datetime
 
 from system import BookingState, Charge, ProviderCharge, Service, System
 
+# Every state that a booking may have in a settled system, as (status, payment status), with
+# the lists of emails that its booker may have received, each sorted by kind. Charging and
+# refunding are absent, because no payment may be left unfinished.
 EMAILS_BY_ENDING: dict[tuple[str, str | None], tuple[tuple[str, ...], ...]] = {
-    # Held and unpaid while its hold lasts: nothing to tell yet.
+    # Held and not paid for: the hold has not expired, and no email has been sent.
     ("held", None): ((),),
-    # Confirmed once paid: every room the suite books costs something.
+    # The charge succeeded, and its outcome was settled before the hold expired. Every booking
+    # in this suite has a price, so none is confirmed without a payment.
     ("confirmed", "paid"): (("confirmed",),),
-    # Cancelled by the booker before paying.
+    # Cancelled by the booker before any payment.
     ("cancelled", None): (("cancelled",),),
-    # Declined while held, which cancels it, or cancelled by the booker while the charge was in
-    # flight, who was told so then.
+    # The card was declined. Either the decline cancelled the held booking, or the booker had
+    # cancelled it while the charge was in flight and gets no second email.
     ("cancelled", "declined"): (("payment_failed",), ("cancelled",)),
-    # Cancelled while the charge was in flight, or once paid, and refunded.
+    # The booker cancelled while the charge was in flight, or after the booking was confirmed.
     ("cancelled", "refunded"): (
         ("cancelled", "refund_issued"),
         ("cancelled", "confirmed", "refund_issued"),
     ),
-    # A hold that runs out publishes nothing.
+    # The hold expired before any payment. Its expiry sends no email.
     ("expired", None): ((),),
-    # The charge landed after the hold ran out.
+    # The card was declined, and the outcome was settled after the hold had expired.
     ("expired", "declined"): (("payment_failed",),),
+    # The charge succeeded, but its outcome was settled after the hold had expired.
     ("expired", "refunded"): (("refund_issued",),),
 }
-"""Every way a booking can stand once the system has settled, with each sorted set of emails its
-booker may have had about it: one of each kind, as one email per outcome. Still charging or still
-refunding is no way to end."""
 
+# For each payment status: the status in the payments ledger, and whether the provider charged
+# and refunded.
 MONEY_BY_PAYMENT: dict[str | None, tuple[str, bool, bool] | None] = {
+    # Never paid for, so neither the ledger nor the provider has a record.
     None: None,
+    # Charged once, and nothing refunded.
     "paid": ("charged", True, False),
+    # The provider recorded the decline, but no money moved.
     "declined": ("declined", False, False),
+    # Charged once and refunded in full.
     "refunded": ("refunded", True, True),
 }
-"""For each payment status, the payments ledger's entry and whether the provider charged and
-refunded: nothing at all for a booking never paid for."""
 
 
 async def assert_consistent(system: System) -> None:
-    """Fail unless the system has nothing left to do, no job is failing or dead, and every service
-    agrees on every booking: where it stands, what money moved, and what its booker was told."""
-    problems = [f"Work in hand: {work}" for work in await system.work_in_hand()]
+    """Fail if work is pending, a job has failed or the services disagree about a booking.
+
+    They must agree on the booking's state, the money moved and the emails sent.
+    """
+    problems = [f"Pending work: {work}" for work in await system.pending_work()]
     for service in Service:
         problems.extend(
             f"A {service} job that failed: {kind}, now {status}"
@@ -52,27 +62,27 @@ async def assert_consistent(system: System) -> None:
         )
     bookings = await system.bookings()
     ledger = await system.ledger()
-    provider_books = await system.provider_books()
+    provider_charges = await system.provider_charges()
     emails = await system.sent_emails()
-    # A notifications worker killed after the mail server accepted an email, but before its job
-    # committed, sends the email again under the same Message-ID (ADR-0012): the one exception to
-    # one email per outcome.
-    sent_again = Service.NOTIFICATIONS in system.crashed
+    # If a notifications worker is killed after the mail server has accepted an email, but before
+    # its job commits, the email is sent again with the same Message-ID. This is the only
+    # accepted duplicate.
+    resent = Service.NOTIFICATIONS in system.crashed
     now = datetime.now(UTC)
     for booking_id, booking in bookings.items():
         kinds = [kind for kind, about in emails if about == booking_id]
-        told = tuple(sorted(set(kinds) if sent_again else kinds))
-        charge, provider_charge = ledger.get(booking_id), provider_books.get(booking_id)
+        notified = tuple(sorted(set(kinds) if resent else kinds))
+        charge, provider_charge = ledger.get(booking_id), provider_charges.get(booking_id)
         problems.extend(
             f"Booking {booking_id}: {problem}"
-            for problem in _disagreements(booking, charge, provider_charge, told, now)
+            for problem in _disagreements(booking, charge, provider_charge, notified, now)
         )
     problems.extend(
         f"A charge in the ledger for no booking: {orphan}" for orphan in ledger.keys() - bookings
     )
     problems.extend(
         f"A charge at the provider for no booking: {orphan}"
-        for orphan in provider_books.keys() - bookings
+        for orphan in provider_charges.keys() - bookings
     )
     problems.extend(
         f"A {kind} email about no booking: {about}"
@@ -86,18 +96,18 @@ def _disagreements(
     booking: BookingState,
     charge: Charge | None,
     provider_charge: ProviderCharge | None,
-    told: tuple[str, ...],
+    notified: tuple[str, ...],
     now: datetime,
 ) -> list[str]:
     ending = (booking.status, booking.payment_status)
     if ending not in EMAILS_BY_ENDING:
-        return [f"stands {booking.status}/{booking.payment_status}, which is no way to end"]
+        return [f"is {booking.status}/{booking.payment_status}, which is not a valid final state"]
     problems = []
     hold_ran_out = booking.hold_expires_at is not None and booking.hold_expires_at <= now
     if booking.status == "held" and hold_ran_out:
         problems.append("is still held after its hold ran out")
-    if told not in EMAILS_BY_ENDING[ending]:
-        problems.append(f"its booker was told {list(told)}")
+    if notified not in EMAILS_BY_ENDING[ending]:
+        problems.append(f"its booker was notified of {list(notified)}")
     money = MONEY_BY_PAYMENT[booking.payment_status]
     expected_charge = None if money is None else Charge(money[0], booking.price)
     if charge != expected_charge:

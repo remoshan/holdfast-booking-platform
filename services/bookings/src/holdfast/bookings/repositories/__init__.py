@@ -1,1 +1,1 @@
-"""Persistence layer: table mappings and the only place SQL is written."""
+"""Persistence layer: the table mappings and the queries."""

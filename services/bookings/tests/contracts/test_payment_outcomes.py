@@ -1,7 +1,8 @@
-"""The booking service's contract with the payments service, as the consumer of its outcomes: an
-example of each, with only the fields this service reads, which its handlers must take. The test
-writes the contract to pacts/, where the payments service's tests verify that it sends every
-outcome as described."""
+"""The booking service's contract for the payment outcomes that it receives.
+
+The examples contain only the fields that this service reads. The test writes the contract to
+pacts/, and the payments service's tests check its outcomes against that file.
+"""
 
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ def _envelope(message_type: str) -> dict[str, Any]:
     }
 
 
-def test_the_service_takes_every_outcome_the_payments_service_sends() -> None:
+def test_the_service_handles_every_outcome_the_payments_service_sends() -> None:
     pact = Pact("bookings", "payments")
     for description, message_type in OUTCOMES:
         pact.upon_receiving(description, "Async").with_body(
@@ -44,7 +45,7 @@ def test_the_service_takes_every_outcome_the_payments_service_sends() -> None:
     handled: set[str] = set()
 
     def handle(body: str | bytes | None, metadata: dict[str, object]) -> None:
-        # What each handler reads before it locks the booking.
+        # The inbox reads the envelope, and each handler reads its data as an Outcome.
         envelope = Envelope.model_validate_json(body or b"")
         payments.Outcome.model_validate(envelope.data)
         handled.add(envelope.type)
@@ -52,5 +53,6 @@ def test_the_service_takes_every_outcome_the_payments_service_sends() -> None:
     errors = pact.verify(handle, "Async", raises=False)
 
     assert not errors, "\n".join(map(str, errors))
-    assert handled == set(payments.HANDLERS), "every outcome the worker takes needs an example"
-    pact.write_file(PACTS, overwrite=True)  # written only once the handlers took every example
+    assert handled == set(payments.HANDLERS), "every outcome the worker handles needs an example"
+    # Written only after every example has passed the validation.
+    pact.write_file(PACTS, overwrite=True)

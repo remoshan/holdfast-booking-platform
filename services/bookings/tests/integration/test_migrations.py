@@ -1,7 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -10,7 +8,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from fastapi import FastAPI
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 from sqlalchemy import Connection, delete, select, text, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.exc import IntegrityError
@@ -26,10 +24,9 @@ from holdfast.bookings.services.jobs import JobKind
 from holdfast.messaging.inbox import UNREADABLE
 from holdfast.messaging.jobs import enqueue
 from holdfast.messaging.records import JobRecord, JobStatus
+from tests.support import At, Book, Json, Pay, Settle, StoredJobs, WaitForBlockedQueries
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
 
 
 def _schema_differences(connection: Connection) -> list[object]:
@@ -37,7 +34,7 @@ def _schema_differences(connection: Connection) -> list[object]:
 
 
 async def test_migrations_match_records(database_url: str) -> None:
-    """Fails when a record changes without a matching migration."""
+    """Fails if a record changes without a matching migration."""
     engine = create_async_engine(database_url)
     async with engine.connect() as connection:
         differences = await connection.run_sync(_schema_differences)
@@ -52,11 +49,13 @@ async def test_only_inactive_bookings_leave_their_slot_free(
     organisation: Json,
     resource: Json,
     user: Json,
-    at: Callable[..., str],
+    at: At,
     status: BookingStatus,
 ) -> None:
-    """Fails when a status becomes inactive without a migration that frees its slot, which the
-    comparison above cannot see: Alembic does not compare exclusion constraints."""
+    """Fails if a status becomes inactive without a migration that changes the constraint.
+
+    Alembic does not compare exclusion constraints, so the test above cannot detect it.
+    """
     organisation_id, resource_id, user_id = (
         UUID(entity["id"]) for entity in (organisation, resource, user)
     )
@@ -93,18 +92,20 @@ async def test_the_reminder_backfill_queues_what_confirming_would_have(
     client: AsyncClient,
     organisation: Json,
     user: Json,
-    book: Callable[..., Awaitable[Response]],
+    book: Book,
     free_resource: Json,
-    stored_jobs: Callable[[], Awaitable[list[JobRecord]]],
+    stored_jobs: StoredJobs,
 ) -> None:
-    """Replays migration 0008 over bookings from before reminders existed. Only a confirmed
-    booking that starts more than a day ahead, and has no reminder yet, not even a dead one,
-    gets one."""
+    """Runs migration 0008 again over bookings whose reminder is missing or dead.
+
+    Only a confirmed booking that starts more than a day ahead and has no reminder job, not
+    even a dead one, gets one.
+    """
     reminded = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
     forgotten = (await book("11:00", "12:00", resource_id=free_resource["id"])).json()
     cancelled = (await book("13:00", "14:00", resource_id=free_resource["id"])).json()
     await client.post(f"/organisations/{organisation['id']}/bookings/{cancelled['id']}/cancel")
-    await book("15:00", "16:00")  # held: it costs something and nobody confirmed it
+    await book("15:00", "16:00")  # Held: it has a price and is not paid.
     expired = (await book("17:00", "18:00")).json()
     soon = datetime.now(UTC) + timedelta(hours=2)
     async with app.state.sessions() as session, session.begin():
@@ -121,8 +122,8 @@ async def test_the_reminder_backfill_queues_what_confirming_would_have(
             .where(BookingRecord.id == UUID(expired["id"]))
             .values(status=BookingStatus.EXPIRED)
         )
-        # As if every booking but the first had been confirmed before migration 0006, and the
-        # first one's reminder had failed for good.
+        # Simulates bookings confirmed before migration 0006, except the first, whose reminder
+        # is a dead job.
         await session.execute(
             delete(JobRecord).where(
                 JobRecord.kind == JobKind.SEND_REMINDER,
@@ -151,14 +152,14 @@ async def test_the_reminder_backfill_queues_what_confirming_would_have(
 async def test_undoing_the_holds_migration_cancels_unpaid_holds_and_keeps_the_rest(
     app: FastAPI,
     alembic_config: Config,
-    database_url: str,
-    book: Callable[..., Awaitable[Response]],
+    book: Book,
     free_resource: Json,
 ) -> None:
-    """The schema before migration 0006 knows neither held nor expired bookings, and its overlap
-    constraint counts both as active. Undoing it must therefore cancel them before it rebuilds
-    that constraint, since the held booking here sits in the slot the expired one freed. Redoing
-    it afterwards works over the bookings that are left."""
+    """Downgrading 0006 must cancel held and expired bookings before it rebuilds the constraint.
+
+    The old constraint counts both as active, and here a held booking uses the slot that an
+    expired one freed. The upgrade afterwards must accept the remaining bookings.
+    """
     expired = (await book("09:00", "10:00")).json()
     async with app.state.sessions() as session, session.begin():
         await session.execute(
@@ -170,13 +171,9 @@ async def test_undoing_the_holds_migration_cancels_unpaid_holds_and_keeps_the_re
     confirmed = (await book("09:00", "10:00", resource_id=free_resource["id"])).json()
 
     await asyncio.to_thread(command.downgrade, alembic_config, "0005")
-    engine = create_async_engine(database_url)
-    try:
-        async with engine.connect() as connection:
-            rows = await connection.execute(text("SELECT id::text, status FROM bookings"))
-            statuses: dict[str, str] = dict(rows.all())
-    finally:
-        await engine.dispose()
+    async with app.state.sessions() as session:
+        rows = await session.execute(text("SELECT id::text, status FROM bookings"))
+        statuses: dict[str, str] = dict(rows.all())
     await asyncio.to_thread(command.upgrade, alembic_config, "head")
 
     assert statuses == {
@@ -189,13 +186,13 @@ async def test_undoing_the_holds_migration_cancels_unpaid_holds_and_keeps_the_re
 async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_kinds(
     app: FastAPI,
     alembic_config: Config,
-    database_url: str,
-    stored_jobs: Callable[[], Awaitable[list[JobRecord]]],
+    stored_jobs: StoredJobs,
 ) -> None:
-    """At head the database stores a job of any kind, such as a message the booking service will
-    receive or a delivery the messaging library buried; each worker decides what it runs. Below
-    migration 0009, only the booking service's own kinds remain and the check refuses any other.
-    Redoing the migration lets every kind in again."""
+    """From 0009 the database accepts jobs of any kind, such as received or unreadable messages.
+
+    The downgrade keeps only the jobs of the booking service's own two kinds, and restores the
+    check that refuses all others. The upgrade removes the check again.
+    """
     now = datetime.now(UTC)
     async with app.state.sessions() as session, session.begin():
         await enqueue(session, JobKind.EXPIRE_HOLD, {}, now)
@@ -211,21 +208,17 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
         )
 
     await asyncio.to_thread(command.downgrade, alembic_config, "0008")
-    # The kinds alone: the table lacks columns that later migrations added to the record.
+    # Selects only the kind: at this revision, the table lacks some of JobRecord's columns.
     async with app.state.sessions() as session:
         kinds_kept = list(await session.scalars(select(JobRecord.kind)))
-    engine = create_async_engine(database_url)
-    try:
-        with pytest.raises(IntegrityError):
-            async with engine.begin() as connection:
-                await connection.execute(
-                    text(
-                        "INSERT INTO jobs (kind, payload, status, attempts, run_at)"
-                        " VALUES ('payments.charge_succeeded', '{}', 'queued', 0, now())"
-                    )
+    with pytest.raises(IntegrityError):
+        async with app.state.engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO jobs (kind, payload, status, attempts, run_at)"
+                    " VALUES ('payments.charge_succeeded', '{}', 'queued', 0, now())"
                 )
-    finally:
-        await engine.dispose()
+            )
     await asyncio.to_thread(command.upgrade, alembic_config, "head")
     async with app.state.sessions() as session, session.begin():
         await enqueue(session, "payments.charge_succeeded", {}, now)
@@ -238,7 +231,7 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
 
 
 @pytest.mark.parametrize(
-    ("revision_before", "leftovers", "rebuilt", "gone"),
+    ("revision_before", "leftovers", "rebuilt", "removed"),
     [
         pytest.param(
             "0004",
@@ -268,7 +261,7 @@ async def test_undoing_the_job_kinds_migration_keeps_only_the_booking_services_k
         ),
         pytest.param(
             "0013",
-            # Undoing 0014 keeps its columns, as a failed run would.
+            # The downgrade of 0014 keeps its columns, as a failed run would.
             ["CREATE UNIQUE INDEX uq_users_verification_token_hash ON users (id)"],
             {"uq_users_verification_token_hash": "WHERE (verification_token_hash IS NOT NULL)"},
             [],
@@ -282,11 +275,13 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
     revision_before: str,
     leftovers: list[str],
     rebuilt: dict[str, str],
-    gone: list[str],
+    removed: list[str],
 ) -> None:
-    """Concurrent index builds cannot be rolled back, so a failed run leaves indexes behind,
-    possibly half built. The leftovers here carry the right names and the wrong definitions:
-    running the migration again must replace them, not keep them."""
+    """A failed run can leave indexes behind, because concurrent builds cannot be rolled back.
+
+    The leftovers here have the right names but wrong definitions, so the test fails if the
+    migration keeps them.
+    """
     await asyncio.to_thread(command.downgrade, alembic_config, revision_before)
     engine = create_async_engine(owner_url)
     try:
@@ -309,44 +304,41 @@ async def test_an_index_migration_recovers_when_run_again_after_failing_halfway(
         await engine.dispose()
     for name, definition in rebuilt.items():
         assert definition in indexes[name]
-    assert not set(gone) & set(indexes)
+    assert not set(removed) & set(indexes)
     assert differences == []
 
 
 async def test_undoing_the_verification_migration_and_applying_it_again_keeps_verifications(
-    database_url: str, alembic_config: Config, user: Json
+    app: FastAPI, alembic_config: Config, user: Json
 ) -> None:
-    """Otherwise a rollback and roll-forward would lock every account out of booking, until each
-    asked for a new link."""
+    """Losing verifications would block every account from booking until it verified again."""
     await asyncio.to_thread(command.downgrade, alembic_config, "0013")
     await asyncio.to_thread(command.upgrade, alembic_config, "head")
 
-    engine = create_async_engine(database_url)
-    try:
-        async with engine.connect() as connection:
-            verified_at = await connection.scalar(
-                text("SELECT email_verified_at FROM users WHERE id = :id"), {"id": UUID(user["id"])}
-            )
-    finally:
-        await engine.dispose()
+    async with app.state.sessions() as session:
+        verified_at = await session.scalar(
+            text("SELECT email_verified_at FROM users WHERE id = :id"), {"id": UUID(user["id"])}
+        )
     assert verified_at is not None
 
 
 async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_one_fails(
     owner_url: str,
     alembic_config: Config,
-    book: Callable[..., Awaitable[Response]],
+    book: Book,
     free_resource: Json,
 ) -> None:
-    """Migration 0007 builds its indexes outside a transaction. Its revision stamp must commit
-    with it, not with migration 0008: otherwise a failure of 0008 leaves the indexes built in a
-    database that still says 0006."""
+    """Migration 0007 runs outside a transaction, so its revision stamp must be committed with it.
+
+    If the stamp were committed with 0008, a failure of 0008 would leave the indexes of 0007 in
+    a database stamped 0006.
+    """
     await book("09:00", "10:00", resource_id=free_resource["id"])
     await asyncio.to_thread(command.downgrade, alembic_config, "0006")
     engine = create_async_engine(owner_url)
     try:
         async with engine.begin() as connection:
-            # Migration 0008 queues the reminder this booking lacks, which the check refuses.
+            # Migration 0008 queues the missing reminder, which this check refuses.
             await connection.execute(text("DELETE FROM jobs"))
             await connection.execute(
                 text("ALTER TABLE jobs ADD CONSTRAINT refuses_every_job CHECK (false)")
@@ -365,19 +357,18 @@ async def test_a_migration_outside_a_transaction_keeps_its_stamp_when_the_next_o
 @pytest.mark.parametrize(
     ("money", "settled_by"), [("charge", "charge_declined"), ("refund", "charge_refunded")]
 )
-async def test_undoing_the_payment_migrations_waits_for_money_in_flight(
-    database_url: str,
+async def test_undoing_the_payment_migrations_is_refused_while_money_is_in_flight(
+    app: FastAPI,
     alembic_config: Config,
     client: AsyncClient,
     organisation: Json,
-    book: Callable[..., Awaitable[Response]],
-    pay: Callable[..., Awaitable[Response]],
-    settle: Callable[..., Awaitable[bool]],
+    book: Book,
+    pay: Pay,
+    settle: Settle,
     money: str,
     settled_by: str,
 ) -> None:
-    """Dropping the payment's state while a charge or a refund is moving would lose track of the
-    money, so migration 0011 refuses to be undone until it has settled."""
+    """Dropping the payment state while a charge or refund is in flight would lose track of it."""
     booking = (await book("09:00", "10:00")).json()
     await pay(booking)
     if money == "refund":
@@ -386,36 +377,31 @@ async def test_undoing_the_payment_migrations_waits_for_money_in_flight(
 
     with pytest.raises(RuntimeError, match=r"in flight: 1\. Run `alembic upgrade head`"):
         await asyncio.to_thread(command.downgrade, alembic_config, "0010")
-    # The refused undo leaves the database at 0011, without the trace columns the code writes,
-    # so the money settles once the later migrations are applied again, as the refusal says.
+    # The refused downgrade leaves the database at 0011, without the trace columns that the code
+    # writes. The payment can be settled only after the upgrade that the error message asks for.
     await asyncio.to_thread(command.upgrade, alembic_config, "head")
     await settle(settled_by, booking)
     await asyncio.to_thread(command.downgrade, alembic_config, "0010")
 
-    engine = create_async_engine(database_url)
-    try:
-        async with engine.connect() as connection:
-            columns = await connection.scalars(
-                text(
-                    "SELECT column_name FROM information_schema.columns"
-                    " WHERE table_name = 'bookings'"
-                )
-            )
-            assert "payment_status" not in columns.all()
-    finally:
-        await engine.dispose()
+    async with app.state.sessions() as session:
+        columns = await session.scalars(
+            text("SELECT column_name FROM information_schema.columns WHERE table_name = 'bookings'")
+        )
+        assert "payment_status" not in columns.all()
 
 
 async def test_undoing_the_payment_migrations_counts_a_payment_made_while_it_waits(
     app: FastAPI,
     alembic_config: Config,
     organisation: Json,
-    book: Callable[..., Awaitable[Response]],
-    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+    book: Book,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The undo locks the bookings before it counts the money in flight. Otherwise a payment that
-    commits after the count, as one from an API still serving would, loses its state with the
-    column, and its charge is never settled."""
+    """The downgrade locks the table before it counts the payments in flight.
+
+    Otherwise a payment that a running API commits after the count would lose its state with
+    the column, and its charge would never be settled.
+    """
     held = (await book("09:00", "10:00")).json()
     async with app.state.sessions() as paying, paying.begin():
         booking = await bookings.get(
@@ -423,7 +409,7 @@ async def test_undoing_the_payment_migrations_counts_a_payment_made_while_it_wai
         )
         await bookings.save(paying, booking.pay(datetime.now(UTC)))
         undoing = asyncio.create_task(asyncio.to_thread(command.downgrade, alembic_config, "0010"))
-        await until_a_query_waits_for_a_lock()
+        await wait_for_blocked_queries()
 
     with pytest.raises(RuntimeError, match="in flight: 1"):
         await undoing
@@ -431,18 +417,19 @@ async def test_undoing_the_payment_migrations_counts_a_payment_made_while_it_wai
 
 async def test_the_payment_migrations_redo_over_bookings_in_every_status(
     app: FastAPI,
-    database_url: str,
     alembic_config: Config,
     client: AsyncClient,
     organisation: Json,
-    book: Callable[..., Awaitable[Response]],
-    pay: Callable[..., Awaitable[Response]],
-    settle: Callable[..., Awaitable[bool]],
+    book: Book,
+    pay: Pay,
+    settle: Settle,
     free_resource: Json,
 ) -> None:
-    """Undone and redone, they leave every booking's status as it was. A paid booking then looks
-    like one confirmed before payments existed, and validating the checks over all of them
-    passes."""
+    """The downgrade and upgrade keep every status, and the checks accept every booking.
+
+    A paid booking loses its payment status, and then looks like one confirmed before payments
+    existed.
+    """
     held = (await book("09:00", "10:00")).json()
     paid = (await book("10:00", "11:00")).json()
     await pay(paid)
@@ -461,15 +448,9 @@ async def test_the_payment_migrations_redo_over_bookings_in_every_status(
     await asyncio.to_thread(command.downgrade, alembic_config, "0010")
     await asyncio.to_thread(command.upgrade, alembic_config, "head")
 
-    engine = create_async_engine(database_url)
-    try:
-        async with engine.connect() as connection:
-            rows = await connection.execute(
-                text("SELECT id::text, status, payment_status FROM bookings")
-            )
-            states = {booking_id: (state, payment) for booking_id, state, payment in rows.all()}
-    finally:
-        await engine.dispose()
+    async with app.state.sessions() as session:
+        rows = await session.execute(text("SELECT id::text, status, payment_status FROM bookings"))
+        states = {booking_id: (state, payment) for booking_id, state, payment in rows.all()}
     assert states == {
         held["id"]: ("held", None),
         paid["id"]: ("confirmed", None),

@@ -1,5 +1,7 @@
-"""The seed script that `make seed` runs, at a tiny scale, as the database's owner: it drops and
-rebuilds constraints and indexes."""
+"""Tests of the seed script on a small scale.
+
+They connect as the owner role, because the script drops and rebuilds constraints and indexes.
+"""
 
 import pytest
 from fastapi import status
@@ -15,8 +17,8 @@ async def test_seed_fills_every_table_with_data_the_api_can_use(
 ) -> None:
     counts = await seed.seed(owner_url, organisation_count=2, history_days=3)
 
-    # History has nothing left to announce, so the seed publishes no events, and has received no
-    # replies from payments, as its bookings were confirmed without being paid for.
+    # The seed publishes no events and receives no messages: its bookings are confirmed without
+    # a payment.
     assert (counts.pop("outbox"), counts.pop("received_messages")) == (0, 0)
     assert all(counts.values()), counts
     credentials = {"email": "user-00001@example.com", "password": seed.PASSWORD}
@@ -25,7 +27,7 @@ async def test_seed_fills_every_table_with_data_the_api_can_use(
     upcoming = await anonymous_client.get("/users/me/bookings", headers=headers)
     me = await anonymous_client.get("/users/me", headers=headers)
     assert upcoming.status_code == status.HTTP_200_OK
-    # Made-up addresses that no one could open a link in: seeded users may book at once.
+    # The seed marks every address as verified, because none is real and no link could be opened.
     assert me.json()["email_verified_at"] is not None
 
 

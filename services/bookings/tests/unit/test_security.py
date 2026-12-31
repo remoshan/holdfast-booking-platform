@@ -13,9 +13,9 @@ from holdfast.bookings.core.security import (
     read_access_token,
     verify_password,
 )
+from tests.support import PASSWORD
 
 SECRET = "a-secret-used-only-by-the-unit-tests"
-PASSWORD = "correct horse battery staple"
 
 
 def test_an_access_token_names_its_user() -> None:
@@ -60,7 +60,7 @@ async def test_a_password_matches_only_its_own_hash() -> None:
 
 @pytest.mark.anyio
 async def test_a_missing_hash_never_matches() -> None:
-    """Not even the password that the stand-in hash is made from."""
+    """The password that the dummy hash is made from must be refused as well."""
     assert not await verify_password(None, "a password that belongs to no account")
 
 
@@ -68,8 +68,7 @@ async def test_a_missing_hash_never_matches() -> None:
 async def test_the_hash_for_unknown_emails_is_made_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Argon2 takes long enough to stall every request, so even making the hash that unknown
-    emails are checked against, the first time, happens in the worker thread."""
+    """The dummy hash is made on first use. On the event loop, that would stall every request."""
     unused_hash = await hash_password("a password that belongs to no account")
     threads: list[threading.Thread] = []
 
@@ -77,7 +76,7 @@ async def test_the_hash_for_unknown_emails_is_made_off_the_event_loop(
         threads.append(threading.current_thread())
         return unused_hash
 
-    monkeypatch.setattr(security, "_unused_hash", record_thread)
+    monkeypatch.setattr(security, "_dummy_hash", record_thread)
 
     assert not await verify_password(None, PASSWORD)
     assert [thread is threading.main_thread() for thread in threads] == [False]

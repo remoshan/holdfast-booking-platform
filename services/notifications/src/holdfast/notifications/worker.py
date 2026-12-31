@@ -1,27 +1,23 @@
-"""The notifications service's worker: receives the booking service's events and sends the email
-for each one, until stopped.
+"""Runs the notifications service's worker: `python -m holdfast.notifications.worker`.
 
-Run it with `python -m holdfast.notifications.worker`. Any number of workers can run side by
-side, though only as many receive messages as the limits on the service's RabbitMQ user let
-connect.
+The worker sends emails for the booking service's events. Any number of workers can run in
+parallel, but the connection limit of the service's RabbitMQ user caps how many of them receive
+messages.
 """
 
 import asyncio
 from datetime import timedelta
 
 from holdfast.messaging import worker as messaging_worker
-from holdfast.messaging.worker import Messaging
+from holdfast.messaging.worker import MessagingConfig
 from holdfast.notifications.config import WorkerSettings
-from holdfast.notifications.handlers import handlers
-from holdfast.notifications.mail import SEND_DEADLINE_SECONDS, Mailer
+from holdfast.notifications.handlers import build_handlers
+from holdfast.notifications.mailer import SEND_DEADLINE_SECONDS, Mailer
 from holdfast.observability.logs import configure_logging
 from holdfast.observability.tracing import configure_tracing
 
+# The service's RabbitMQ queue, which stores events while no worker is running.
 QUEUE = "notifications"
-"""The service's queue on RabbitMQ, which keeps the events while the service is down."""
-LONGEST_JOB = timedelta(seconds=SEND_DEADLINE_SECONDS)
-"""An email whose send is cut off at its deadline. The limit on how long Postgres lets one of the
-worker's sessions sit idle in a transaction is derived from it."""
 
 
 async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
@@ -29,10 +25,14 @@ async def run_worker(settings: WorkerSettings, stopping: asyncio.Event) -> None:
     await messaging_worker.run_worker(
         database_url=str(settings.database_url),
         jobs={},
-        longest_job=LONGEST_JOB,
+        # A send is aborted at this deadline.
+        longest_external_wait=timedelta(seconds=SEND_DEADLINE_SECONDS),
         daily=[],
-        messaging=Messaging(
-            str(settings.rabbitmq_url), queue=QUEUE, messages=handlers(mailer), publishes=False
+        messaging=MessagingConfig(
+            str(settings.rabbitmq_url),
+            queue=QUEUE,
+            messages=build_handlers(mailer),
+            publishes=False,
         ),
         stopping=stopping,
     )

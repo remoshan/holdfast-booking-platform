@@ -1,15 +1,13 @@
-"""Inserts for one slot that start at the same instant, below the HTTP layer.
+"""Simultaneous inserts for one slot, below the HTTP layer.
 
-Through HTTP only a few pooled connections reach the INSERT together. Here every session connects
-first and then all of them insert at once: the contention under which a plain INSERT into an
-exclusion constraint can deadlock instead of failing cleanly.
+Through HTTP, only a few pooled connections reach the INSERT together. Here every session
+connects first, and then all insert at the same moment. Under that contention, a plain INSERT
+into a table with an exclusion constraint can deadlock instead of failing cleanly.
 """
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -18,19 +16,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from holdfast.bookings.domain.errors import BookingConflictError
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.repositories import bookings
+from tests.support import At, Json
 
 pytestmark = pytest.mark.anyio
 
-type Json = dict[str, Any]
-
 RACING_SESSIONS = 20
-# One hour-long slot per round, 08:00 to 18:00. Later rounds reuse connections whose prepared
-# statements are already cached, so their inserts collide within microseconds.
+# One hour-long slot per round, from 08:00 to 18:00. Later rounds reuse connections with cached
+# prepared statements, so their inserts collide within microseconds.
 ROUNDS = 10
 
 
 async def test_racing_inserts_for_a_slot_end_in_one_booking_and_clean_conflicts(
-    database_url: str, organisation: Json, resource: Json, user: Json, at: Callable[..., str]
+    database_url: str, organisation: Json, resource: Json, user: Json, at: At
 ) -> None:
     engine = create_async_engine(database_url, pool_size=RACING_SESSIONS)
     sessions = async_sessionmaker(engine)

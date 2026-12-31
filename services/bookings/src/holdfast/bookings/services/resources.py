@@ -79,7 +79,7 @@ async def get_availability(
         booked = (
             []
             if opening_period is None
-            else await bookings.active_periods(session, resource.id, opening_period)
+            else await bookings.list_active_periods(session, resource.id, opening_period)
         )
     free = bookable_periods(location, day, booked, now=datetime.now(UTC))
     return Availability(resource_id=resource.id, timezone=location.timezone, free=free)

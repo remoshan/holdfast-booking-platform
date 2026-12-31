@@ -1,5 +1,4 @@
-"""Accounts and tokens: register, verify the email address, log in, refresh, log out, change the
-password and log out everywhere."""
+"""Routes for accounts, email verification, passwords and sign-ins."""
 
 from typing import Annotated, Literal, Self
 
@@ -21,7 +20,7 @@ from holdfast.bookings.services.auth import IssuedTokens
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-# OWASP ASVS 4.0 V2.1: at least 12 characters, and at least 64 allowed. The cap bounds hashing work.
+# OWASP ASVS 4.0 V2.1: require at least 12 characters, accept 64 and refuse more than 128.
 NewPassword = Annotated[str, StringConstraints(min_length=12, max_length=128)]
 
 
@@ -35,7 +34,7 @@ class LoginRequest(RequestSchema):
     password: Annotated[str, StringConstraints(max_length=128)]
 
 
-# What new_random_token makes: 43 URL-safe characters.
+# The format of the tokens that new_random_token generates.
 RefreshToken = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 
 
@@ -52,7 +51,7 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"  # noqa: S105 - the OAuth 2.0 scheme name, not a secret
     expires_in: int = Field(description="Seconds until the access token expires.")
-    refresh_token: str = Field(description="Exchange once at POST /auth/refresh for new tokens.")
+    refresh_token: str = Field(description="Exchange it once at POST /auth/refresh for new tokens.")
 
     @classmethod
     def from_tokens(cls, tokens: IssuedTokens) -> Self:
@@ -71,10 +70,12 @@ async def register(
     rate_limiter: AppRateLimiter,
     request: Request,
 ) -> UserResponse:
-    """Create an account, and email its address a link to verify it: the account can book only
-    once the link is opened. Too many registrations from one client are refused with 429 until
-    the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Create an account and email it a verification link.
+
+    The account cannot book until the link is opened. Rate limited per client: excess requests get
+    429 with a Retry-After header.
+    """
+    await rate_limits.enforce(
         rate_limiter, rate_limits.REGISTRATION_PER_CLIENT, rate_limits.client_address(request)
     )
     user = await service.register(session, body.email, body.password, str(settings.public_url))
@@ -89,9 +90,11 @@ async def register(
 async def verify_email(
     token: Annotated[str, Query(max_length=64)], session: DatabaseSession
 ) -> str:
-    """Verify your email address: the link emailed to you opens this. A link works for 48 hours,
-    and only the latest one sent; opening it again does no harm. An invalid or expired link is
-    refused with 401."""
+    """Verify your email address with the link emailed to you.
+
+    Only the latest link works, for 48 hours. Opening it again has no effect, even after that
+    time. An invalid link, or one that expired before it was first opened, gets 401.
+    """
     await service.verify_email(session, token)
     return "Your email address is verified. You can close this page."
 
@@ -103,12 +106,12 @@ async def send_verification_email(
     settings: AppSettings,
     rate_limiter: AppRateLimiter,
 ) -> None:
-    """Email yourself a new link to verify your address, in place of any earlier one. An address
-    verified already is refused with 409. Too many requests for one account are refused with
-    429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
-        rate_limiter, rate_limits.VERIFICATION_EMAIL_PER_USER, str(actor_id)
-    )
+    """Email yourself a new verification link, which replaces any earlier one.
+
+    Responds with 409 if the address is already verified. Rate limited per account: excess
+    requests get 429 with a Retry-After header.
+    """
+    await rate_limits.enforce(rate_limiter, rate_limits.VERIFICATION_EMAIL_PER_USER, str(actor_id))
     await service.send_verification_email(session, actor_id, str(settings.public_url))
 
 
@@ -120,12 +123,15 @@ async def log_in(
     rate_limiter: AppRateLimiter,
     request: Request,
 ) -> TokenResponse:
-    """Exchange an email and password for tokens. Too many attempts, for one email address or
-    from one client, are refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Exchange an email address and a password for tokens.
+
+    Rate limited per email address and per client: excess requests get 429 with a Retry-After
+    header.
+    """
+    await rate_limits.enforce(
         rate_limiter, rate_limits.LOGIN_PER_CLIENT, rate_limits.client_address(request)
     )
-    await rate_limits.stay_within(rate_limiter, rate_limits.LOGIN_PER_EMAIL, body.email)
+    await rate_limits.enforce(rate_limiter, rate_limits.LOGIN_PER_EMAIL, body.email)
     tokens = await service.log_in(
         session, body.email, body.password, settings.jwt_secret.get_secret_value()
     )
@@ -139,13 +145,15 @@ async def refresh(
     settings: AppSettings,
     rate_limiter: AppRateLimiter,
 ) -> TokenResponse:
-    """Exchange a refresh token for new tokens. Sending a used one again logs that sign-in out.
-    Too many refreshes of one sign-in are refused with 429 until the seconds in Retry-After have
-    passed."""
-    # A token no sign-in has goes on to be refused, without counting against anyone.
-    sign_in = await service.sign_in_of(session, body.refresh_token)
-    if sign_in is not None:
-        await rate_limits.stay_within(rate_limiter, rate_limits.REFRESH_PER_SIGN_IN, str(sign_in))
+    """Exchange a refresh token for new tokens.
+
+    A refresh token works once: sending it again ends its sign-in. Rate limited per sign-in:
+    excess requests get 429 with a Retry-After header.
+    """
+    # An unknown token has no sign-in to count against, and service.refresh rejects it.
+    sign_in_id = await service.find_sign_in_id(session, body.refresh_token)
+    if sign_in_id is not None:
+        await rate_limits.enforce(rate_limiter, rate_limits.REFRESH_PER_SIGN_IN, str(sign_in_id))
     tokens = await service.refresh(
         session, body.refresh_token, settings.jwt_secret.get_secret_value()
     )
@@ -154,7 +162,10 @@ async def refresh(
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def log_out(body: RefreshTokenRequest, session: DatabaseSession) -> None:
-    """End the sign-in this refresh token belongs to. Issued access tokens expire on their own."""
+    """End the sign-in that the refresh token belongs to.
+
+    Access tokens already issued stay valid until they expire, up to 15 minutes later.
+    """
     await service.log_out(session, body.refresh_token)
 
 
@@ -165,15 +176,20 @@ async def change_password(
     session: DatabaseSession,
     rate_limiter: AppRateLimiter,
 ) -> None:
-    """Change your password, given the current one. Every sign-in of yours ends, this one too, so
-    each client logs in again; access tokens already issued last out their 15 minutes. Too many
-    attempts for one account are refused with 429 until the seconds in Retry-After have passed."""
-    await rate_limits.stay_within(rate_limiter, rate_limits.PASSWORD_CHANGE_PER_USER, str(actor_id))
+    """Change your password, given the current one.
+
+    All your sign-ins end, including this one, so every client has to log in again. Access tokens
+    already issued stay valid until they expire, up to 15 minutes later. Rate limited per account:
+    excess requests get 429 with a Retry-After header.
+    """
+    await rate_limits.enforce(rate_limiter, rate_limits.PASSWORD_CHANGE_PER_USER, str(actor_id))
     await service.change_password(session, actor_id, body.current_password, body.new_password)
 
 
 @router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT)
 async def log_out_everywhere(actor_id: CurrentUserId, session: DatabaseSession) -> None:
-    """End every sign-in of yours, on every device. Access tokens already issued last out their 15
-    minutes."""
+    """End all your sign-ins, on every device.
+
+    Access tokens already issued stay valid until they expire, up to 15 minutes later.
+    """
     await service.log_out_everywhere(session, actor_id)

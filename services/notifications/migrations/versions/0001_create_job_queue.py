@@ -1,4 +1,4 @@
-"""Create the job queue that runs the emails, and the record of the messages received.
+"""Create the job queue and the table of received message ids.
 
 Revision ID: 0001
 Revises:
@@ -18,8 +18,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # The messaging library's tables, written out in full so this migration never changes when
-    # the library does.
+    # Written out in full, so that later changes to the messaging library do not alter this
+    # migration.
     op.create_table(
         "jobs",
         sa.Column("id", sa.Uuid(), server_default=sa.func.uuidv7(), nullable=False),
@@ -49,6 +49,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Emails not sent yet are lost with the jobs.
+    # Emails that have not been sent yet are lost with the jobs.
     op.drop_table("received_messages")
     op.drop_table("jobs")

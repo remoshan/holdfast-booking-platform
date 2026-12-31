@@ -1,4 +1,4 @@
-"""Organisations: the tenants that own locations, resources and bookings."""
+"""Routes for organisations, the tenants that own locations, resources and bookings."""
 
 from datetime import datetime
 from typing import Annotated
@@ -32,7 +32,7 @@ class OrganisationRequest(RequestSchema):
 
 class NewOrganisationRequest(OrganisationRequest):
     currency: CurrencyCode = Field(
-        description="ISO 4217 code for every price in the organisation. It cannot change later."
+        description="ISO 4217 code of every price in the organisation; it cannot be changed later."
     )
 
 
@@ -53,15 +53,16 @@ async def create_organisation(
     request: Request,
     response: Response,
 ) -> OrganisationResponse:
-    """Create an organisation. Its creator becomes its first owner. Too many organisations
-    created from one client, or by one user, are refused with 429 until the seconds in
-    Retry-After have passed."""
-    await rate_limits.stay_within(
+    """Create an organisation and become its first owner.
+
+    Rate limited per client and per user: excess requests get 429 with a Retry-After header.
+    """
+    await rate_limits.enforce(
         rate_limiter,
         rate_limits.ORGANISATION_CREATION_PER_CLIENT,
         rate_limits.client_address(request),
     )
-    await rate_limits.stay_within(
+    await rate_limits.enforce(
         rate_limiter, rate_limits.ORGANISATION_CREATION_PER_USER, str(actor_id)
     )
     organisation = await service.create_organisation(
@@ -77,7 +78,7 @@ async def create_organisation(
 async def list_organisations(
     page_query: PageQuery, actor_id: CurrentUserId, session: DatabaseSession
 ) -> PageResponse[OrganisationResponse]:
-    """List the organisations the caller belongs to."""
+    """List the organisations you belong to."""
     page = await service.list_organisations(session, actor_id, page_query.after, page_query.limit)
     return PageResponse(
         items=[OrganisationResponse.model_validate(item) for item in page.items],

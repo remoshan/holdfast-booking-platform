@@ -18,8 +18,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # A nullable column without a default changes only the catalog, so the lock lasts a moment.
-    # Jobs queued before it carry no trace, and start one of their own when they run.
+    # Adding a nullable column without a default changes only the catalog, so the lock is
+    # brief. Existing jobs have no context and start a new trace when they run.
     op.add_column("jobs", sa.Column("trace_context", postgresql.JSONB(), nullable=True))
 
 

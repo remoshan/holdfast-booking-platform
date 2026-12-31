@@ -14,7 +14,7 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_migrations_match_records(database_url: str) -> None:
-    """Fails when a record changes without a matching migration."""
+    """Fails if a record changes without a matching migration."""
     assert await _schema_differences(database_url) == []
 
 

@@ -1,42 +1,40 @@
-"""Many requests for one slot, or one booking, at the same moment: the database decides who wins."""
+"""Simultaneous booking and payment requests against the real database."""
 
 import asyncio
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, status
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 
 from holdfast.bookings.repositories import bookings
+from tests.support import AddMembers, Book, Json, Pay, Published, WaitForBlockedQueries
 
 pytestmark = pytest.mark.anyio
 
-type Json = dict[str, Any]
-type Book = Callable[..., Awaitable[Response]]
-type Members = Callable[[int], Awaitable[list[dict[str, str]]]]
-
 SIMULTANEOUS_REQUESTS = 50
-POOLED_CONNECTIONS = 5  # SQLAlchemy's default pool_size: idle connections the pool keeps open
+# SQLAlchemy's default pool_size: the number of connections that the pool keeps open.
+POOLED_CONNECTIONS = 5
 
 
 async def _open_pooled_connections(client: AsyncClient) -> None:
-    """Connect before the race, as a running server would have.
+    """Fill the connection pool before the race.
 
-    Opening a connection takes longer than a whole booking, so on a cold pool the first request
-    finishes before the others can start their transactions, and a race could go unnoticed.
+    Opening a connection takes longer than a whole booking. On a cold pool, the first request
+    would finish before the others start their transactions, and the race would not happen.
     """
     await asyncio.gather(*(client.get("/health") for _ in range(POOLED_CONNECTIONS)))
 
 
 async def test_only_one_of_many_simultaneous_requests_for_a_slot_succeeds(
-    client: AsyncClient, organisation: Json, resource: Json, book: Book, members: Members
+    client: AsyncClient, organisation: Json, resource: Json, book: Book, add_members: AddMembers
 ) -> None:
-    """Each request comes from a member of its own, so that none waits for another on one
-    member's lock: they reach the INSERT together, and the exclusion constraint decides."""
-    racers = await members(SIMULTANEOUS_REQUESTS)
+    """Each request comes from a different member, so that the requests race at the INSERT.
+
+    Requests of one member would be serialised by that member's lock.
+    """
+    racers = await add_members(SIMULTANEOUS_REQUESTS)
     await _open_pooled_connections(client)
 
     responses = await asyncio.gather(*(book("09:00", "10:00", headers=racer) for racer in racers))
@@ -56,8 +54,7 @@ async def test_only_one_of_many_simultaneous_requests_for_a_slot_succeeds(
 async def test_simultaneous_retries_with_one_idempotency_key_make_one_booking(
     client: AsyncClient, organisation: Json, resource: Json, book: Book
 ) -> None:
-    """One member's retries take turns on the member's lock, so each finds the booking that the
-    first one made."""
+    """The member's lock serialises the retries, so each finds the booking of the first."""
     await _open_pooled_connections(client)
     key = {"Idempotency-Key": str(uuid4())}
 
@@ -74,10 +71,10 @@ async def test_simultaneous_retries_with_one_idempotency_key_make_one_booking(
 
 
 async def test_simultaneous_requests_for_different_slots_all_succeed(
-    client: AsyncClient, book: Book, slots: list[tuple[str, str]], members: Members
+    client: AsyncClient, book: Book, slots: list[tuple[str, str]], add_members: AddMembers
 ) -> None:
-    """Each from a member of its own, so that they reach the INSERT together."""
-    racers = await members(len(slots))
+    """Each request comes from a different member, so that no member's lock serialises them."""
+    racers = await add_members(len(slots))
     await _open_pooled_connections(client)
 
     responses = await asyncio.gather(
@@ -95,19 +92,21 @@ async def test_simultaneous_payments_for_one_booking_charge_it_once(
     client: AsyncClient,
     organisation: Json,
     book: Book,
-    pay: Callable[..., Coroutine[Any, Any, Response]],
-    published: Callable[[], Awaitable[list[tuple[str, Json]]]],
-    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+    pay: Pay,
+    published: Published,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """Paying locks the booking's row, so each payment waits for the one before it to commit,
-    then finds the charge already asked for. The test holds the row until several payments wait
-    on it, so that they really overlap: without the lock, each would read the booking as unpaid."""
+    """Paying locks the booking's row, so each later payment finds the charge already requested.
+
+    The test holds the row until several payments wait for it, which proves that they overlap.
+    Without the lock, each would read the booking as unpaid.
+    """
     held = (await book("09:00", "10:00")).json()
     await _open_pooled_connections(client)
     async with app.state.sessions() as holding, holding.begin():
         await bookings.get(holding, UUID(organisation["id"]), UUID(held["id"]), for_update=True)
         paying = [asyncio.create_task(pay(held)) for _ in range(SIMULTANEOUS_REQUESTS)]
-        await until_a_query_waits_for_a_lock(at_least=POOLED_CONNECTIONS)
+        await wait_for_blocked_queries(at_least=POOLED_CONNECTIONS)
 
     responses = await asyncio.gather(*paying)
 

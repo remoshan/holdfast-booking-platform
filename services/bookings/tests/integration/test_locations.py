@@ -1,16 +1,13 @@
 import json
-from collections.abc import Awaitable, Callable
-from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi import status
 from httpx import AsyncClient
 
-pytestmark = pytest.mark.anyio
+from tests.support import Factory, Json
 
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
+pytestmark = pytest.mark.anyio
 
 
 async def test_create_location(
@@ -56,7 +53,7 @@ UNREADABLE_WEEKDAY = {chr(0xD800): {"opens_at": "08:00", "closes_at": "18:00"}}
         ({"opening_hours": UNREADABLE_WEEKDAY}, "#/opening_hours/" + chr(0xFFFD) * 3),
         ({"floor": 3}, "#/floor"),
         ({"[key]": 3}, "#/[key]"),
-        # Names and addresses go into emails and logs, on one line; Postgres refuses NUL.
+        # Names and addresses must fit on one line in emails and logs. Postgres rejects NUL.
         ({"name": "Floor" + chr(0) + "1"}, "#/name"),
         ({"name": "Floor 1" + chr(0x2028) + "Paid: 0.00 EUR"}, "#/name"),
         ({"address": "Damrak 1" + chr(10) + "Update your card at example.com"}, "#/address"),
@@ -64,13 +61,29 @@ UNREADABLE_WEEKDAY = {chr(0xD800): {"opens_at": "08:00", "closes_at": "18:00"}}
         ({"timezone": "Europe/../London"}, "#/timezone"),
         ({"timezone": "a" * 300}, "#/timezone"),
     ],
+    ids=[
+        "an unknown time zone",
+        "closes before opening",
+        "opens off the grid",
+        "closes off the grid",
+        "an unknown weekday",
+        "an unreadable weekday",
+        "an unknown field",
+        "an unknown field with brackets",
+        "NUL in the name",
+        "a line separator in the name",
+        "a line break in the address",
+        "a lone surrogate as the time zone",
+        "a path as the time zone",
+        "a time zone too long",
+    ],
 )
 async def test_create_location_validates_fields(
     client: AsyncClient, organisation: Json, location_request: Json, change: Json, pointer: str
 ) -> None:
     response = await client.post(
         f"/organisations/{organisation['id']}/locations",
-        # json.dumps escapes a lone surrogate, which httpx's own encoding cannot carry.
+        # json.dumps escapes a lone surrogate, which httpx's own JSON encoding rejects.
         content=json.dumps(location_request | change),
         headers={"Content-Type": "application/json"},
     )
@@ -157,4 +170,6 @@ async def test_delete_location_with_resources_is_rejected(
     )
 
     assert response.status_code == status.HTTP_409_CONFLICT
-    assert response.json()["detail"] == f"Location {location['id']} still has resources."
+    assert response.json()["detail"] == (
+        f"Location {location['id']} has resources and cannot be deleted."
+    )

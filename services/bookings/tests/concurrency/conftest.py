@@ -1,14 +1,13 @@
-"""The concurrency suite sends 50 retries of one booking as one member at the same moment, more
-than the booking rate limit lets through, and books 40 slots as one member, more than the cap on
-upcoming bookings allows, so here neither stops them. Races that must reach the database together
-come from members of their own, whose bookings do not take turns on one member's lock."""
+"""Fixtures for the concurrency suite.
+
+Races that must reach the database together use a different member for each request, because
+one member's bookings are serialised by a lock.
+"""
 
 import sys
-from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import pairwise
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,12 +20,12 @@ from holdfast.bookings.domain import bookings
 from holdfast.bookings.domain.memberships import Role
 from holdfast.bookings.repositories import memberships, users
 from holdfast.bookings.repositories.records import UserRecord
-
-type Json = dict[str, Any]
+from tests.support import AddMembers, Json
 
 
 @pytest.fixture(autouse=True)
 def unlimited_booking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lift the rate limit and the cap on upcoming bookings, which the races would exceed."""
     monkeypatch.setattr(
         rate_limits, "BOOKING_PER_USER", replace(rate_limits.BOOKING_PER_USER, hits=sys.maxsize)
     )
@@ -35,17 +34,19 @@ def unlimited_booking(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def slots() -> list[tuple[str, str]]:
-    """Forty back-to-back 15-minute slots, which fill the 08:00 to 18:00 opening hours exactly."""
+    """Forty back-to-back 15-minute slots that fill the opening hours, 08:00 to 18:00."""
     times = [f"{minutes // 60:02}:{minutes % 60:02}" for minutes in range(8 * 60, 18 * 60 + 1, 15)]
     return list(pairwise(times))
 
 
 @pytest.fixture
-def members(app: FastAPI, organisation: Json) -> Callable[[int], Awaitable[list[dict[str, str]]]]:
-    """Make plain members of the organisation straight in the database, each with the header that
-    signs them in: as many as a race needs, past the limits on registering and adding members."""
+def add_members(app: FastAPI, organisation: Json) -> AddMembers:
+    """A function that creates members directly in the database and returns their sign-in headers.
 
-    async def members(count: int) -> list[dict[str, str]]:
+    This bypasses the rate limits on registering and adding members.
+    """
+
+    async def add_members(count: int) -> list[dict[str, str]]:
         secret = app.state.settings.jwt_secret.get_secret_value()
         now = datetime.now(UTC)
         async with app.state.sessions() as session, session.begin():
@@ -53,7 +54,7 @@ def members(app: FastAPI, organisation: Json) -> Callable[[int], Awaitable[list[
                 await users.add(session, f"racer-{uuid4().hex}@example.com", "no password")
                 for _ in range(count)
             ]
-            # Verified at once: no one could open a link sent to these addresses.
+            # Booking requires a verified address, and these users are sent no link.
             await session.execute(
                 update(UserRecord)
                 .where(UserRecord.id.in_([user.id for user in made]))
@@ -65,4 +66,4 @@ def members(app: FastAPI, organisation: Json) -> Callable[[int], Awaitable[list[
             {"Authorization": f"Bearer {issue_access_token(user.id, secret, now)}"} for user in made
         ]
 
-    return members
+    return add_members

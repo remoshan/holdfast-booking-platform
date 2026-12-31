@@ -1,1 +1,1 @@
-"""Business entities and rules, in plain Python: nothing from FastAPI, Pydantic or SQLAlchemy."""
+"""Business entities and rules, independent of FastAPI, Pydantic and SQLAlchemy."""

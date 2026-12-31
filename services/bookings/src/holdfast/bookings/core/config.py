@@ -1,33 +1,35 @@
-"""Settings for each process, read from environment variables. Each process gets only what it
-needs, so the worker never holds the key that signs access tokens."""
+"""Settings read from environment variables.
+
+Each process loads only the settings it needs, so the worker never holds the key that signs access
+tokens.
+"""
 
 from pydantic import AmqpDsn, Field, HttpUrl, PostgresDsn, RedisDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class DatabaseSettings(BaseSettings):
-    """What every process needs, migrations included."""
+    """Settings that every process needs, including the migrations."""
 
-    # A value the settings refuse never reaches the error, and so the log: some are secrets.
+    # Keeps rejected values out of the error message, and so out of the log: some are secrets.
     model_config = SettingsConfigDict(frozen=True, hide_input_in_errors=True)
 
+    # Must use the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db.
     database_url: PostgresDsn
-    """SQLAlchemy URL using the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db."""
 
 
 class ApiSettings(DatabaseSettings):
+    # Signs access tokens, and is the source of the key that hashes rate-limit keys. Use at least 32
+    # random characters, and a different value in every environment.
     jwt_secret: SecretStr = Field(min_length=32)
-    """Key that signs access tokens: at least 32 random characters, different per environment."""
+    # Holds the rate-limit counters, e.g. redis://host:6379/0.
     redis_url: RedisDsn
-    """Where the API counts requests against its rate limits, e.g. redis://host:6379/0."""
+    # Base URL of the links in emails, e.g. https://api.example.com. Taking it from the request's
+    # Host header instead would let a client send other users links to its own server.
     public_url: HttpUrl
-    """Where clients reach the API, e.g. https://api.example.com. The links the API emails point
-    there: taking their address from a request's Host header would let a client point the link
-    in someone else's email at a server of its own."""
 
 
 class WorkerSettings(DatabaseSettings):
+    # Must log in as the service's own user, e.g. amqp://bookings:pass@host:5672/. The other
+    # services reject its messages from any other user.
     rabbitmq_url: AmqpDsn
-    """The broker the worker publishes the service's events and commands to, and receives the
-    payments service's outcomes from, logged in to as the service's own user, e.g.
-    amqp://bookings:pass@host:5672/: the other services accept its messages only from it."""

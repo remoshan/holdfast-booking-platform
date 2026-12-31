@@ -1,7 +1,9 @@
-"""The emails the notifications service sends: one for each kind of booking event, written for the
-booker, with the booking's resource, place and times on the location's clock; and one with the
-link that verifies an account's email address."""
+"""Composes the emails: one for each booking event, and one to verify an email address.
 
+Booking times are shown in the location's time zone.
+"""
+
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -17,8 +19,8 @@ from holdfast.notifications.events import (
     VerificationRequested,
 )
 
-# ISO 4217 currencies whose minor unit is not a hundredth of the major one. Prices travel as whole
-# minor units, so showing one needs the number of digits after the decimal point.
+# The ISO 4217 currencies that do not have two decimal places, with the number they have.
+# Prices are integers in minor units, so formatting a price depends on that number.
 _MINOR_UNIT_DIGITS = {
     **dict.fromkeys(
         (
@@ -52,20 +54,19 @@ class Email:
     recipient: str
     subject: str
     body: str
+    # The same for every attempt to send the email. If a worker stops after the mail server has
+    # accepted it but before the job commits, the email is sent again. Mail clients that drop
+    # repeated ids then show it once.
     message_id: str
-    """The same for every attempt to send it. A worker that stops after the mail server accepted
-    the email sends it again, and mail clients that drop repeated message ids show it once."""
 
 
 def booking_confirmed(event: BookingConfirmed) -> Email:
     paid = [f"Paid: {format_amount(event.price, event.currency)}"] if event.price else []
-    return _email(event, "confirmed", "Booking confirmed", "Your booking is confirmed:", paid, "")
+    return _email(event, "confirmed", "Booking confirmed", "Your booking is confirmed:", paid)
 
 
 def booking_cancelled(event: BookingCancelled) -> Email:
-    return _email(
-        event, "cancelled", "Booking cancelled", "Your booking has been cancelled:", [], ""
-    )
+    return _email(event, "cancelled", "Booking cancelled", "Your booking has been cancelled:")
 
 
 def reminder(event: ReminderDue) -> Email:
@@ -74,8 +75,7 @@ def reminder(event: ReminderDue) -> Email:
         "reminder",
         "Reminder",
         "This is a reminder of your booking:",
-        [],
-        "If you no longer need it, please cancel it so that someone else can book it.\n\n",
+        closing="If you no longer need it, please cancel it so that someone else can book it.\n\n",
     )
 
 
@@ -97,13 +97,15 @@ def refund_issued(event: RefundIssued) -> Email:
         "Refund issued",
         "The payment for this booking has been refunded in full:",
         [f"Refunded: {format_amount(event.amount, event.currency)}"],
-        "",
     )
 
 
 def email_verification(event: VerificationRequested, message_key: str) -> Email:
-    """The email with the link, named by the message that asked for it: the same for every
-    attempt to send it, and new for every link."""
+    """Compose the email with the verification link.
+
+    `message_key` is the id of the message that requested it, so the Message-ID is the same for
+    every attempt to send the email and different for every link.
+    """
     expires_at = event.expires_at.astimezone(UTC)
     return Email(
         recipient=event.recipient,
@@ -121,8 +123,7 @@ def email_verification(event: VerificationRequested, message_key: str) -> Email:
 
 
 def format_amount(minor_units: int, currency: str) -> str:
-    """An amount in a currency's major unit, with as many decimal places as its minor unit needs,
-    such as 20.00 EUR or 2000 JPY."""
+    """Format an amount with its currency's decimal places, e.g. 20.00 EUR or 2000 JPY."""
     digits = _MINOR_UNIT_DIGITS.get(currency, 2)
     return f"{Decimal(minor_units).scaleb(-digits):.{digits}f} {currency}"
 
@@ -132,14 +133,14 @@ def _email(
     kind: str,
     heading: str,
     opening: str,
-    extra_lines: list[str],
-    closing: str,
+    extra_lines: Sequence[str] = (),
+    closing: str = "",
 ) -> Email:
     timezone = ZoneInfo(event.timezone)
     start = event.start.astimezone(timezone)
     end = event.end.astimezone(timezone)
-    # The API refuses line breaks in names now, but one stored before may hold some, and an email
-    # header must stay on one line.
+    # The subject is a header and must stay on one line. The API rejects line breaks in new
+    # names, but older names can contain them.
     resource_name = " ".join(event.resource_name.split())
     lines = [
         resource_name,
@@ -157,9 +158,11 @@ def _email(
 
 
 def _clock(moment: datetime) -> str:
-    """A time on the location's clock, with its zone's abbreviation if the clock shows that time
-    twice, as in the hour repeated when the clocks go back; without it, a booking across the change
-    could read 01:45 to 01:15."""
+    """Format a local time, with the zone's abbreviation if the clock shows that time twice.
+
+    This happens in the hour that is repeated when the clocks go back. Without the
+    abbreviation, a booking across the change could read 01:45 to 01:15.
+    """
     if moment.replace(fold=1 - moment.fold).utcoffset() == moment.utcoffset():
         return f"{moment:%H:%M}"
     return f"{moment:%H:%M %Z}"
