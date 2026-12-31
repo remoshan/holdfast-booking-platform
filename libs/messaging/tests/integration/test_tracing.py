@@ -1,6 +1,4 @@
-"""Each message and each job carries the trace of the work that created it: publishing the message,
-receiving it and running the job continue that trace, whenever and wherever they happen. Only the
-trace travels, and a step that fails, cancelled ones included, is an error in it."""
+"""Tests of trace propagation through the outbox, RabbitMQ, the inbox and the job queue."""
 
 import asyncio
 import logging
@@ -28,6 +26,7 @@ from holdfast.messaging.outbox import get_exchange, publish
 from holdfast.messaging.records import JobRecord, JobStatus
 from tests.support import (
     SENDER,
+    WAIT_SECONDS,
     Ping,
     Sessions,
     StoredJobs,
@@ -41,27 +40,29 @@ pytestmark = pytest.mark.anyio
 
 type Spans = Callable[[], list[ReadableSpan]]
 
-RECORDED = InMemorySpanExporter()
+SPAN_EXPORTER = InMemorySpanExporter()
 tracer = trace.get_tracer("tests")
 
 
 @pytest.fixture(scope="module", autouse=True)
 def record_spans() -> None:
-    """Record every span the process finishes. OpenTelemetry lets a process set its tracer
-    provider only once, so it stays for the rest of the run."""
+    """Record every span that the process finishes.
+
+    OpenTelemetry allows one tracer provider per process, so it stays for the rest of the run.
+    """
     provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(RECORDED))
+    provider.add_span_processor(SimpleSpanProcessor(SPAN_EXPORTER))
     trace.set_tracer_provider(provider)
     assert trace.get_tracer_provider() is provider, "A tracer provider was set before this one."
 
 
 @pytest.fixture
 def spans() -> Spans:
-    """The spans finished during the test."""
-    RECORDED.clear()
+    """A function that returns the spans finished since the test started."""
+    SPAN_EXPORTER.clear()
 
     def finished() -> list[ReadableSpan]:
-        return list(RECORDED.get_finished_spans())
+        return list(SPAN_EXPORTER.get_finished_spans())
 
     return finished
 
@@ -85,7 +86,7 @@ async def test_a_message_continues_the_trace_of_the_change_that_sent_it(
 async def test_a_publish_that_fails_is_an_error_and_the_next_one_a_span_of_its_own(
     sessions: Sessions, rabbitmq_url: str, spans: Spans
 ) -> None:
-    """No queue takes the message, so RabbitMQ returns it at every pass of the relay."""
+    """No queue is bound to the type, so RabbitMQ returns the message on each pass."""
     with tracer.start_as_current_span("change") as change:
         async with sessions() as session, session.begin():
             await publish(session, "test.unbound", Ping(number=1))
@@ -120,11 +121,10 @@ async def test_a_job_runs_in_the_trace_of_the_work_that_queued_it(
     assert run.attributes["holdfast.job.attempt"] == 1
 
 
-async def test_a_job_keeps_its_trace_and_none_of_the_baggage_beside_it(
+async def test_a_job_keeps_its_trace_but_no_baggage(
     sessions: Sessions, stored_jobs: StoredJobs
 ) -> None:
-    """Baggage is data that anyone upstream could add, so it must not travel on into every row and
-    message after it."""
+    """Any caller upstream can set baggage, so it must not reach the stored rows and messages."""
     with tracer.start_as_current_span("request"):
         token = context.attach(baggage.set_baggage("added.by", "anyone"))
         try:
@@ -149,7 +149,7 @@ async def test_a_job_queued_outside_any_trace_starts_one_of_its_own(
         pass
 
     async with sessions() as session:
-        # SQL NULL, not JSON's null, so that a query for jobs without a trace finds it.
+        # SQL NULL rather than JSON null, so that IS NULL finds jobs without a trace.
         stored_without_trace = await session.scalar(select(JobRecord.trace_context.is_(None)))
     await run_next_job(sessions, {"test.job": handler}, now)
 
@@ -199,8 +199,7 @@ async def test_a_retry_runs_in_the_trace_of_the_attempt_before_it(
 async def test_a_cancelled_attempt_is_an_error_in_its_trace(
     sessions: Sessions, spans: Spans
 ) -> None:
-    """As when its worker's task is cancelled, as Ctrl+C does on Windows: the attempt rolls back,
-    and did not happen."""
+    """Ctrl+C on Windows cancels the worker's task like this. The attempt rolls back."""
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         await enqueue(session, "test.job", {}, now)
@@ -211,7 +210,7 @@ async def test_a_cancelled_attempt_is_an_error_in_its_trace(
         await asyncio.Event().wait()
 
     attempt = asyncio.create_task(run_next_job(sessions, {"test.job": hangs}, now))
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(WAIT_SECONDS):
         await started.wait()
     attempt.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -224,7 +223,7 @@ async def test_a_cancelled_attempt_is_an_error_in_its_trace(
 async def test_an_attempt_whose_commit_fails_is_an_error_in_its_trace(
     sessions: Sessions, stored_jobs: StoredJobs, spans: Spans
 ) -> None:
-    """As when the connection drops at the last moment: the attempt did not happen."""
+    """The connection can drop at the commit, after the handler has succeeded."""
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         await enqueue(session, "test.job", {}, now)
@@ -245,7 +244,7 @@ async def test_a_delivery_is_received_in_the_trace_its_headers_carry(
     sessions: Sessions, rabbitmq_url: str, queue: str, stored_jobs: StoredJobs, spans: Spans
 ) -> None:
     with tracer.start_as_current_span("publisher") as publisher:
-        headers = tracing.current()
+        headers = tracing.current_context()
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
@@ -258,23 +257,22 @@ async def test_a_delivery_is_received_in_the_trace_its_headers_carry(
     assert job.trace_context == {"traceparent": _traceparent(received)}
 
 
-async def test_an_unreadable_delivery_is_buried_in_the_trace_its_headers_carry(
+async def test_an_unreadable_delivery_is_stored_in_the_trace_its_headers_carry(
     sessions: Sessions, rabbitmq_url: str, queue: str, stored_jobs: StoredJobs, spans: Spans
 ) -> None:
-    """So that the dead job, and the delivery read again once it is requeued after a fix, can be
-    traced back to the work that sent it."""
+    """The dead job and its replays can then be traced to the work that sent the message."""
     with tracer.start_as_current_span("publisher") as publisher:
-        headers = tracing.current()
+        headers = tracing.current_context()
     await _deliver(rabbitmq_url, b"not an envelope", headers)
 
     await _consume_until(rabbitmq_url, sessions, queue, lambda: has_jobs(stored_jobs))
 
     [received] = _named(spans(), "receive test.ping")
-    [buried] = await stored_jobs()
-    assert (buried.kind, buried.status) == (UNREADABLE, JobStatus.DEAD)
+    [dead_job] = await stored_jobs()
+    assert (dead_job.kind, dead_job.status) == (UNREADABLE, JobStatus.DEAD)
     assert received.status.status_code is StatusCode.ERROR
     assert _is_child(received, publisher.get_span_context())
-    assert buried.trace_context == {"traceparent": _traceparent(received)}
+    assert dead_job.trace_context == {"traceparent": _traceparent(received)}
 
 
 async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_attempt(
@@ -285,7 +283,7 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     spans: Spans,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each attempt is a span of its own, an error until its transaction commits."""
+    """Each attempt has a separate span, which is an error if its transaction does not commit."""
     receive = inbox.receive
     failed: list[bool] = []
 
@@ -298,10 +296,10 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
             event.listen(session.sync_session, "before_commit", _fail_the_commit)
 
     monkeypatch.setattr(inbox, "receive", fails_to_commit_once)
-    written = _SpanOfEachRecord()
+    written = _SpanRecordingHandler()
     logging.getLogger(inbox.__name__).addHandler(written)
     with tracer.start_as_current_span("publisher") as publisher:
-        headers = tracing.current()
+        headers = tracing.current_context()
     envelope = Envelope(id=uuid4(), type="test.ping", time=datetime.now(UTC), data={"number": 1})
     await _deliver(rabbitmq_url, envelope.model_dump_json().encode(), headers)
 
@@ -317,14 +315,14 @@ async def test_a_delivery_whose_store_fails_to_commit_is_stored_by_the_next_atte
     ]
     assert all(_is_child(attempt, publisher.get_span_context()) for attempt in attempts)
     assert len(await stored_jobs()) == 1
-    # The failure is logged in the span of the attempt that failed, so its line names the trace.
+    # The failure is logged inside the span of its attempt, so the log line names the trace.
     assert written.records == [
         ("A delivery could not be stored; trying again shortly", attempts[0].context)
     ]
 
 
-class _SpanOfEachRecord(logging.Handler):
-    """Notes the span in hand as each record is written, the span a JSON log line names."""
+class _SpanRecordingHandler(logging.Handler):
+    """Records the span that is current when each log record is written."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -335,7 +333,7 @@ class _SpanOfEachRecord(logging.Handler):
 
 
 def _fail_the_commit(session: Session) -> None:
-    """Fail the transaction's own commit, not the release of a savepoint inside it."""
+    """Raise for the commit of the transaction, but not for the release of a savepoint."""
     if not session.in_nested_transaction():
         raise OSError("The test failed the commit.")
 
@@ -353,15 +351,14 @@ def _is_child(span: ReadableSpan, parent: SpanContext) -> bool:
 
 
 def _traceparent(span: ReadableSpan) -> str:
-    """The W3C traceparent header that names the span as the parent of what follows it."""
+    """Return the W3C traceparent header that identifies the span."""
     named = span.get_span_context()
     assert named is not None
     return f"00-{named.trace_id:032x}-{named.span_id:016x}-{named.trace_flags:02x}"
 
 
 async def _deliver(rabbitmq_url: str, body: bytes, headers: dict[str, str] | None) -> None:
-    """Publish a test.ping straight to the exchange, as the service that sends it, carrying the
-    headers given."""
+    """Publish a test.ping message directly to the exchange, with the given headers."""
     async with await aio_pika.connect(rabbitmq_url) as connection:
         exchange = await get_exchange(await connection.channel())
         message = Message(body, headers={**(headers or {})}, user_id=SENDER)
@@ -371,7 +368,7 @@ async def _deliver(rabbitmq_url: str, body: bytes, headers: dict[str, str] | Non
 async def _consume_until(
     rabbitmq_url: str, sessions: Sessions, queue: str, condition: Callable[[], Awaitable[bool]]
 ) -> None:
-    """Run the consumer of the test's queue until the condition holds."""
+    """Run the consumer on the test's queue until the condition holds."""
     stopping = asyncio.Event()
     async with await aio_pika.connect(rabbitmq_url) as connection:
         consumer = asyncio.create_task(consume(connection, sessions, queue, stopping))

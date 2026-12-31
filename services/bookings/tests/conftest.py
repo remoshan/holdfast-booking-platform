@@ -1,10 +1,12 @@
-"""Fixtures for the suites that run against Postgres: a disposable database migrated to head and
-emptied after every test, a Redis for the rate limits, emptied likewise, signed-in clients, and
-factories for the entities most tests need."""
+"""Fixtures for the suites that run against Postgres and Redis.
+
+The database is migrated when a test first needs it. Every test that uses the app leaves the
+tables and Redis empty.
+"""
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import count
 from pathlib import Path
@@ -33,49 +35,64 @@ from holdfast.messaging import inbox
 from holdfast.messaging.envelope import Envelope, sender_of
 from holdfast.messaging.jobs import run_next_job
 from holdfast.messaging.records import JobRecord, OutboxRecord
+from tests.support import (
+    JWT_SECRET,
+    PASSWORD,
+    At,
+    Book,
+    Create,
+    Factory,
+    Json,
+    Pay,
+    Published,
+    Receive,
+    Settle,
+    StoredJobs,
+    VerificationLink,
+    WaitForBlockedQueries,
+    booking_path,
+)
 
+# The worker's handlers: the service's own jobs and the payments service's outcomes.
 WORKER_HANDLERS = jobs.HANDLERS | payments.HANDLERS
-"""What the worker runs: the service's own jobs, and the payments service's outcomes."""
-# The images Compose runs, digests included, so that the suite tests exactly them.
+# The images that Compose runs, digests included, so that the suite tests the same versions.
 COMPOSE = (Path(__file__).parents[3] / "compose.yaml").read_text(encoding="utf-8")
 [POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
 [REDIS_IMAGE] = set(re.findall(r"image: (redis:\S+)", COMPOSE))
 POSTGRES_ROLES = Path(__file__).parents[3] / "deploy" / "postgres" / "roles.sql"
 PYPROJECT_PATH = Path(__file__).parents[1] / "pyproject.toml"
-JWT_SECRET = "a-secret-used-only-by-the-test-suite"
+# Also the base URL of the test clients, so that they can open the links that the API emails.
 PUBLIC_URL = "http://test"
-"""Where the suite's apps say clients reach them: the clients' own base URL, so that a link the
-API emails opens through them."""
-PASSWORD = "correct horse battery staple"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 BOOKING_DAYS_AHEAD = 7  # Inside the booking horizon, and never in the past.
 LOCK_WAIT_SECONDS = 10
 
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
-
 
 @pytest.fixture(autouse=True)
 def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Argon2's production settings make every hash take a noticeable moment, by design. The
-    suite signs up hundreds of users, so it hashes with the cheapest settings instead."""
+    """Hash passwords with the cheapest Argon2 settings: the suite registers hundreds of users."""
     cheapest = PasswordHasher.from_parameters(profiles.CHEAPEST)
     monkeypatch.setattr(security, "_password_hasher", cheapest)
 
 
 @pytest.fixture(autouse=True)
-def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
-    connection through Docker on a busy machine can take longer, which would fail a test for
-    the machine's sake, so the suite gives Redis a few seconds."""
+def generous_redis_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow Redis 5 seconds instead of 0.5.
+
+    A first connection through Docker on a busy machine can exceed the production timeout, and
+    logins would then be refused.
+    """
     monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
 
 
 @pytest.fixture(scope="session")
 def superuser_url() -> Iterator[str]:
-    """The test database, with the two roles deploy/postgres gives a service, migrated to head by
-    its owner. Only what the suite does to the database itself connects as the superuser."""
+    """Start PostgreSQL with the deploy/postgres roles, migrate it and yield its superuser's URL.
+
+    Only the suite's own set-up and clean-up, and wait_for_blocked_queries, connect as the
+    superuser.
+    """
     container = (
         PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
         .with_volume_mapping(POSTGRES_ROLES, "/docker-entrypoint-initdb.d/roles.sql")
@@ -90,19 +107,18 @@ def superuser_url() -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def owner_url(superuser_url: str) -> str:
-    """The database as its migrations connect to it: as the role that owns it."""
+    """URL for the owner role, which runs the migrations."""
     return _as_role("owner", superuser_url)
 
 
 @pytest.fixture(scope="session")
 def database_url(superuser_url: str) -> str:
-    """The database as the API and the worker connect to it: as the role that may only read and
-    write rows."""
+    """URL for the app role, which the API and worker use and which can only read and write rows."""
     return _as_role("app", superuser_url)
 
 
 def _as_role(role: str, superuser_url: str) -> str:
-    """The database's URL for its owner or its app role, whose password is its name."""
+    """Return the database URL for a role, "owner" or "app", whose password is the same word."""
     url = make_url(superuser_url)
     role_url = url.set(username=f"{url.database}_{role}", password=role)
     return role_url.render_as_string(hide_password=False)
@@ -116,17 +132,19 @@ def redis_url() -> Iterator[str]:
 
 @pytest.fixture
 async def alembic_config(superuser_url: str) -> AsyncIterator[Config]:
-    """Runs migrations against the test database. Alembic's env.py starts an event loop of its
-    own, so async tests call its commands through asyncio.to_thread. A test that fails while
-    the database is at another revision would break every test after it, so the schema is
-    rebuilt from scratch afterwards."""
+    """Alembic's configuration for the test database, whose schema is rebuilt afterwards.
+
+    Alembic's env.py starts its own event loop, so async tests run its commands through
+    asyncio.to_thread.
+    """
     config = _alembic_config(superuser_url)
     yield config
+    # A failed test can leave the database at an older revision, which would break the later tests.
     engine = create_async_engine(superuser_url)
     try:
         async with engine.begin() as connection:
             await connection.execute(text("DROP SCHEMA public CASCADE"))
-            # As Postgres makes it in a new database.
+            # Restores the default owner and privileges of a new database.
             await connection.execute(text("CREATE SCHEMA public AUTHORIZATION pg_database_owner"))
             await connection.execute(text("GRANT USAGE ON SCHEMA public TO PUBLIC"))
     finally:
@@ -141,7 +159,7 @@ def _alembic_config(superuser_url: str) -> Config:
 
 
 def _client(app: FastAPI, headers: dict[str, str] | None = None) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=headers)
+    return AsyncClient(transport=ASGITransport(app=app), base_url=PUBLIC_URL, headers=headers)
 
 
 @pytest.fixture
@@ -158,16 +176,17 @@ async def app(database_url: str, redis_url: str) -> AsyncIterator[FastAPI]:
         yield app
         async with app.state.engine.begin() as connection:
             await connection.run_sync(_empty_all_tables)
-    # So that the requests of one test count against no limit in the next.
+    # The requests of one test must not count against the limits of the next.
     async with Redis.from_url(redis_url) as redis:
         await redis.flushdb()
 
 
 def _empty_all_tables(connection: Connection) -> None:
-    """Delete the rows of every table the records describe that exists, those that refer to
-    another table's first, since the API's role may not truncate one. A migration test can leave
-    the schema at an older revision, without the newer tables, until its own cleanup rebuilds
-    the schema."""
+    """Delete all rows of the tables that exist.
+
+    The app role may not truncate, and a migration test can leave the schema without some of
+    the tables until its clean-up rebuilds it.
+    """
     existing = set(inspect(connection).get_table_names())
     for table in reversed(Base.metadata.sorted_tables):
         if table.name in existing:
@@ -175,8 +194,8 @@ def _empty_all_tables(connection: Connection) -> None:
 
 
 @pytest.fixture
-def stored_jobs(app: FastAPI) -> Callable[[], Awaitable[list[JobRecord]]]:
-    """Every job in the table, dead ones included, the earliest due first."""
+def stored_jobs(app: FastAPI) -> StoredJobs:
+    """A function that returns every stored job, dead ones included, in order of due time."""
 
     async def stored_jobs() -> list[JobRecord]:
         async with app.state.sessions() as session:
@@ -186,10 +205,11 @@ def stored_jobs(app: FastAPI) -> Callable[[], Awaitable[list[JobRecord]]]:
 
 
 @pytest.fixture
-def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
-    """The messages about bookings waiting in the outbox, events and commands alike, the oldest
-    first, each as its type and data. The verification emails that registering sends are left
-    out: every user the suite registers sends one."""
+def published(app: FastAPI) -> Published:
+    """A function that returns the type and data of each message in the outbox, oldest first.
+
+    Verification emails are left out, because every user that the suite registers causes one.
+    """
 
     async def published() -> list[tuple[str, Json]]:
         async with app.state.sessions() as session:
@@ -204,9 +224,11 @@ def published(app: FastAPI) -> Callable[[], Awaitable[list[tuple[str, Json]]]]:
 
 
 @pytest.fixture
-def receive(app: FastAPI) -> Callable[[str, Json, datetime], Awaitable[None]]:
-    """Store a message, sent by the service its type names, as the worker's consumer does when one
-    arrives, each time as a new message, so that the inbox lets every copy through."""
+def receive(app: FastAPI) -> Receive:
+    """A function that stores a message as the worker's consumer does on delivery.
+
+    Each call uses a new message id, so the inbox does not drop it as a duplicate.
+    """
 
     async def receive(message_type: str, data: Json, now: datetime) -> None:
         envelope = Envelope(id=uuid4(), type=message_type, time=now, data=data)
@@ -218,13 +240,13 @@ def receive(app: FastAPI) -> Callable[[str, Json, datetime], Awaitable[None]]:
 
 
 @pytest.fixture
-def settle(
-    app: FastAPI, receive: Callable[[str, Json, datetime], Awaitable[None]]
-) -> Callable[..., Awaitable[bool]]:
-    """Have the payments service's outcome for a booking arrive, such as charge_succeeded, then run
-    every job due by `now`, the most overdue first, as the worker would. The outcome arrives at
-    `received_at`, so an outcome that arrived before a hold ran out runs before its expiry. `now`
-    is the present moment unless given, and `received_at` is `now`. Returns whether a job ran."""
+def settle(app: FastAPI, receive: Receive) -> Settle:
+    """A function that delivers a payment outcome and runs every job due by `now`.
+
+    Jobs run in order of due time, so an outcome received before a hold expires runs before the
+    expiry. `now` defaults to the current time and `received_at` to `now`. The function returns
+    whether a job ran.
+    """
 
     async def settle(
         outcome: str,
@@ -244,17 +266,16 @@ def settle(
 
 
 @pytest.fixture
-async def until_a_query_waits_for_a_lock(
-    superuser_url: str,
-) -> AsyncIterator[Callable[..., Awaitable[None]]]:
-    """Wait until a query is blocked on a lock, such as one that the test's open transaction
-    holds, so the test knows a concurrent request has reached that point. Given a number, wait
-    until at least that many queries are blocked. It watches on a connection of its own, so
-    requests that hold every pooled connection while they wait cannot keep it waiting too, and as
-    the superuser, who sees what every role's queries wait for, a migration's among them."""
+async def wait_for_blocked_queries(superuser_url: str) -> AsyncIterator[WaitForBlockedQueries]:
+    """A function that waits until at least the given number of queries are blocked on a lock.
+
+    When it returns, the test's concurrent requests have reached the lock. The function has a
+    separate connection, because blocked requests can occupy the whole pool, and connects as
+    the superuser, who can see the queries of every role.
+    """
     engine = create_async_engine(superuser_url)
 
-    async def until_a_query_waits_for_a_lock(at_least: int = 1) -> None:
+    async def wait_for_blocked_queries(at_least: int = 1) -> None:
         async with engine.connect() as connection, asyncio.timeout(LOCK_WAIT_SECONDS):
             while True:
                 waiting = await connection.scalar(
@@ -265,10 +286,10 @@ async def until_a_query_waits_for_a_lock(
                 )
                 if waiting is not None and waiting >= at_least:
                     return
-                await connection.rollback()  # the next count takes a fresh snapshot
+                await connection.rollback()  # The next count takes a fresh snapshot.
                 await asyncio.sleep(0.05)
 
-    yield until_a_query_waits_for_a_lock
+    yield wait_for_blocked_queries
     await engine.dispose()
 
 
@@ -280,7 +301,7 @@ async def anonymous_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 
 @pytest.fixture
 async def client_without_database() -> AsyncIterator[AsyncClient]:
-    # Nothing listens on port 1, so every connection attempt fails.
+    # Nothing listens on port 1, so every connection is refused.
     app = create_app(
         ApiSettings(
             database_url="postgresql+asyncpg://holdfast:holdfast@127.0.0.1:1/holdfast",
@@ -294,9 +315,8 @@ async def client_without_database() -> AsyncIterator[AsyncClient]:
 
 
 @pytest.fixture
-def verification_link(app: FastAPI) -> Callable[[str], Awaitable[str]]:
-    """The latest link the API sent an address to verify it, read from the message in the outbox
-    that carries it to the notifications service."""
+def verification_link(app: FastAPI) -> VerificationLink:
+    """A function that returns the latest verification link sent to an address, from the outbox."""
 
     async def verification_link(email: str) -> str:
         async with app.state.sessions() as session:
@@ -316,11 +336,11 @@ def verification_link(app: FastAPI) -> Callable[[str], Awaitable[str]]:
 
 
 @pytest.fixture
-def create_user(
-    anonymous_client: AsyncClient, verification_link: Callable[[str], Awaitable[str]]
-) -> Factory:
-    """Register and log in a user, who opens the link emailed to them unless told not to. The
-    result carries their tokens and an Authorization header."""
+def create_user(anonymous_client: AsyncClient, verification_link: VerificationLink) -> Factory:
+    """A function that registers and logs in a user, with a verified email address by default.
+
+    The result also holds the user's Authorization header and refresh token.
+    """
 
     async def create_user(email: str = "ada@example.com", verified: bool = True) -> Json:
         credentials = {"email": email, "password": PASSWORD}
@@ -341,7 +361,7 @@ def create_user(
 
 @pytest.fixture
 async def user(create_user: Factory) -> Json:
-    """The user most tests act as. They create, and so own, the default organisation."""
+    """The user that most tests act as, and the owner of the default organisation."""
     return await create_user()
 
 
@@ -353,8 +373,8 @@ async def client(app: FastAPI, user: Json) -> AsyncIterator[AsyncClient]:
 
 
 @pytest.fixture
-def create(client: AsyncClient) -> Callable[[str, Json], Awaitable[Json]]:
-    """POST a body as `user` and return the created entity, failing unless it was created."""
+def create(client: AsyncClient) -> Create:
+    """A function that creates an entity as `user` with a POST request, and returns it."""
 
     async def create(path: str, body: Json) -> Json:
         response = await client.post(path, json=body)
@@ -367,7 +387,7 @@ def create(client: AsyncClient) -> Callable[[str, Json], Awaitable[Json]]:
 
 @pytest.fixture
 def location_request() -> Json:
-    """A location open 08:00 to 18:00 every day, so tests can book on any day."""
+    """A location that is open from 08:00 to 18:00 every day, so that tests can book any day."""
     return {
         "name": "Central",
         "address": "Damrak 1, Amsterdam",
@@ -382,7 +402,7 @@ def resource_request() -> Json:
 
 
 @pytest.fixture
-def create_organisation(create: Callable[[str, Json], Awaitable[Json]]) -> Factory:
+def create_organisation(create: Create) -> Factory:
     async def create_organisation(**fields: Any) -> Json:
         body = {"name": "Acme Cowork", "slug": "acme", "currency": "EUR"} | fields
         return await create("/organisations", body)
@@ -391,9 +411,7 @@ def create_organisation(create: Callable[[str, Json], Awaitable[Json]]) -> Facto
 
 
 @pytest.fixture
-def create_location(
-    create: Callable[[str, Json], Awaitable[Json]], location_request: Json
-) -> Factory:
+def create_location(create: Create, location_request: Json) -> Factory:
     async def create_location(organisation_id: str, **fields: Any) -> Json:
         path = f"/organisations/{organisation_id}/locations"
         return await create(path, location_request | fields)
@@ -402,9 +420,7 @@ def create_location(
 
 
 @pytest.fixture
-def create_resource(
-    create: Callable[[str, Json], Awaitable[Json]], resource_request: Json
-) -> Factory:
+def create_resource(create: Create, resource_request: Json) -> Factory:
     async def create_resource(organisation_id: str, location_id: str, **fields: Any) -> Json:
         path = f"/organisations/{organisation_id}/locations/{location_id}/resources"
         return await create(path, resource_request | fields)
@@ -413,8 +429,8 @@ def create_resource(
 
 
 @pytest.fixture
-def add_member(create: Callable[[str, Json], Awaitable[Json]], create_user: Factory) -> Factory:
-    """Sign up a new user and have `user` add them to an organisation with the given role."""
+def add_member(create: Create, create_user: Factory) -> Factory:
+    """A function that registers a user and adds them to an organisation with the given role."""
     numbers = count(1)
 
     async def add_member(organisation_id: str, role: str) -> Json:
@@ -439,13 +455,13 @@ async def location(create_location: Factory, organisation: Json) -> Json:
 
 @pytest.fixture
 async def resource(create_resource: Factory, organisation: Json, location: Json) -> Json:
-    """A meeting room that costs something, so its bookings are held until confirmed."""
+    """A meeting room with a price, so its bookings are held until they are paid for."""
     return await create_resource(organisation["id"], location["id"])
 
 
 @pytest.fixture
 async def free_resource(create_resource: Factory, organisation: Json, location: Json) -> Json:
-    """A desk that costs nothing, so its bookings are confirmed at once."""
+    """A free desk, so its bookings are confirmed immediately."""
     return await create_resource(
         organisation["id"], location["id"], name="Desk 1", kind="desk", capacity=1, hourly_price=0
     )
@@ -461,8 +477,8 @@ def booking_day() -> date:
 
 
 @pytest.fixture
-def at() -> Callable[..., str]:
-    """ISO timestamp of a wall-clock time at the location, on the booking day by default."""
+def at() -> At:
+    """A function that returns the ISO timestamp of a local time, on the booking day by default."""
 
     def at(clock_time: str, days_ahead: int = BOOKING_DAYS_AHEAD) -> str:
         day = _days_from_today(days_ahead)
@@ -472,28 +488,28 @@ def at() -> Callable[..., str]:
 
 
 @pytest.fixture
-def pay(client: AsyncClient) -> Callable[..., Awaitable[Response]]:
-    """Pay for a booking with a card, as `user` or as whoever the headers sign in. Only the
-    outcome that comes back decides what happens, whatever the card."""
+def pay(client: AsyncClient) -> Pay:
+    """A function that pays for a booking, as `user` unless the headers sign in another user.
+
+    The card does not decide the outcome: tests deliver that with `settle`.
+    """
 
     async def pay(
         booking: Json, card: str = "pm_card_ok", headers: dict[str, str] | None = None
     ) -> Response:
         return await client.post(
-            f"/organisations/{booking['organisation_id']}/bookings/{booking['id']}/pay",
-            json={"payment_method": card},
-            headers=headers,
+            f"{booking_path(booking)}/pay", json={"payment_method": card}, headers=headers
         )
 
     return pay
 
 
 @pytest.fixture
-def book(
-    client: AsyncClient, organisation: Json, resource: Json, at: Callable[..., str]
-) -> Callable[..., Awaitable[Response]]:
-    """Book the default resource, or the one given, as `user` or as whoever the headers sign in.
-    Other headers, such as an Idempotency-Key, are sent along."""
+def book(client: AsyncClient, organisation: Json, resource: Json, at: At) -> Book:
+    """A function that books a resource, `resource` by default.
+
+    It books as `user` unless the headers sign in another user.
+    """
 
     async def book(
         start: str,

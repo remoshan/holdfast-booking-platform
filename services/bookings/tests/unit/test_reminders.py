@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
@@ -7,8 +6,7 @@ import pytest
 from holdfast.bookings.domain.bookings import Booking, BookingStatus
 from holdfast.bookings.domain.periods import Period
 from holdfast.bookings.domain.reminders import needs_reminder, reminder_time
-
-type LocalPeriod = Callable[[date, str, str], Period]
+from tests.support import LocalPeriod
 
 TUESDAY = date(2026, 11, 3)
 

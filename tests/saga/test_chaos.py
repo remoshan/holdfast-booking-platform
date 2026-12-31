@@ -1,7 +1,7 @@
-"""Many payments at once: racing requests to pay for one booking, and for another as its booker
-cancels it; and many bookings paid for, declined and cancelled while two workers of every service
-share the work, workers die and come back, the broker drops out and the provider misbehaves, each
-run following a fixed seed. Whatever the interleaving, the services agree at the end."""
+"""Tests of many simultaneous payments, with racing requests and random faults.
+
+Each random run follows a fixed seed. The services must agree at the end in every interleaving.
+"""
 
 import asyncio
 import random
@@ -13,7 +13,6 @@ import pytest
 
 from faults import Fault, LostAnswer, MessageTap, ProviderFaults, Unavailable
 from holdfast.bookings.domain import bookings
-from holdfast.payments import handlers
 from invariants import assert_consistent
 from system import Booker, Service, System
 
@@ -24,20 +23,20 @@ SEEDS = (1, 2, 3)
 BOOKINGS = 16
 DISTURBANCES = 6
 CARDS = ("pm_card_ok", "pm_card_ok", "pm_card_declined", "pm_card_slow")
+# Long enough to confirm an undisturbed booking, short enough for a delayed charge to arrive
+# after the hold has expired.
 HOLD = timedelta(seconds=3)
-"""Long enough for a charge that meets no trouble to confirm its booking, short enough for one held
-up by the trouble to land after the hold ran out."""
+# Seconds after booking at which the last payments are made. It exceeds HOLD slightly, so that
+# some payments race the expiry and some come too late.
 LAST_PAYMENT = 3.3
-"""How many seconds after booking the last payments are made: some of them after the hold ran out,
-and some just before, racing the expiry."""
-IMPATIENCE = timedelta(seconds=0.5)
-"""How long the payments service waits for the provider, so that slow cards time out quickly."""
 
 
 @dataclass(frozen=True, slots=True)
 class Plan:
-    """What happens to one booking: its card, or none if it is never paid for, when it is paid for
-    and cancelled, and the faults its charge and its refund meet."""
+    """What happens to one booking, with times in seconds.
+
+    `card` is None if the booking is never paid for. `cancel_after` counts from the payment.
+    """
 
     card: str | None
     pay_after: float
@@ -48,14 +47,18 @@ class Plan:
 
 @dataclass(frozen=True, slots=True)
 class Disturbance:
-    """A pause, then the broker cut, or every worker of a service killed, for a while."""
+    """A pause of `after` seconds, then a fault that lasts `lasting` seconds.
+
+    The fault kills every worker of the `target` service, or cuts the broker link if `target`
+    is None.
+    """
 
     after: float
-    victim: Service | None
+    target: Service | None
     lasting: float
 
 
-async def test_racing_payments_ask_for_one_charge_whatever_a_racing_cancellation_does(
+async def test_racing_payments_request_at_most_one_charge_despite_a_racing_cancellation(
     system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tap = MessageTap(monkeypatch)
@@ -68,8 +71,8 @@ async def test_racing_payments_ask_for_one_charge_whatever_a_racing_cancellation
     )
     await system.settle()
 
-    # Every payment after the first is a repeat, answered with the booking as it is now; one that
-    # comes after the booking was cancelled unpaid is refused.
+    # A repeated payment gets 202 and the booking's current state. A payment that arrives after
+    # the unpaid booking was cancelled gets 409.
     cancelled_unpaid = cancellation.json()["payment_status"] is None
     assert cancellation.status_code == 200
     assert {payment.status_code for payment in payments} == {202}
@@ -87,8 +90,9 @@ async def test_racing_payments_ask_for_one_charge_whatever_a_racing_cancellation
     await assert_consistent(system)
 
 
+@pytest.mark.usefixtures("short_provider_timeout")
 @pytest.mark.parametrize("seed", SEEDS)
-async def test_the_services_agree_whatever_happens(
+async def test_the_services_agree_after_random_faults(
     seed: int,
     system: System,
     booker: Booker,
@@ -96,12 +100,11 @@ async def test_the_services_agree_whatever_happens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(bookings, "HOLD_DURATION", HOLD)
-    monkeypatch.setattr(handlers, "PROVIDER_TIMEOUT", IMPATIENCE)
-    chance = random.Random(seed)  # noqa: S311 - a repeatable run, not a secret
-    plans = [_plan(chance) for _ in range(BOOKINGS)]
-    disturbances = [_disturbance(chance) for _ in range(DISTURBANCES)]
+    rng = random.Random(seed)  # noqa: S311 - a repeatable run, not a secret
+    plans = [_plan(rng) for _ in range(BOOKINGS)]
+    disturbances = [_disturbance(rng) for _ in range(DISTURBANCES)]
     for service in Service:
-        system.start(service)  # a second worker of every service
+        system.start(service)  # A second worker of every service.
 
     async def follow(plan: Plan) -> None:
         booking = await booker.book()
@@ -117,15 +120,15 @@ async def test_the_services_agree_whatever_happens(
     async def disturb() -> None:
         for disturbance in disturbances:
             await asyncio.sleep(disturbance.after)
-            if disturbance.victim is None:
+            if disturbance.target is None:
                 system.broker.cut()
                 await asyncio.sleep(disturbance.lasting)
                 system.broker.restore()
             else:
-                killed = await system.crash(disturbance.victim)
+                killed = await system.crash(disturbance.target)
                 await asyncio.sleep(disturbance.lasting)
                 for _ in range(killed):
-                    system.start(disturbance.victim)
+                    system.start(disturbance.target)
 
     async with asyncio.TaskGroup() as group:
         for plan in plans:
@@ -136,20 +139,20 @@ async def test_the_services_agree_whatever_happens(
     await assert_consistent(system)
 
 
-def _plan(chance: random.Random) -> Plan:
+def _plan(rng: random.Random) -> Plan:
     faults: tuple[type[Unavailable | LostAnswer], ...] = (Unavailable, LostAnswer)
     return Plan(
-        card=chance.choice((None, *CARDS)),
-        pay_after=chance.uniform(0, LAST_PAYMENT),
-        cancel_after=chance.uniform(0, 1.5) if chance.random() < 0.4 else None,
-        charge_faults=tuple(chance.choice(faults)() for _ in range(chance.randint(0, 2))),
-        refund_faults=tuple(Unavailable() for _ in range(chance.randint(0, 1))),
+        card=rng.choice((None, *CARDS)),
+        pay_after=rng.uniform(0, LAST_PAYMENT),
+        cancel_after=rng.uniform(0, 1.5) if rng.random() < 0.4 else None,
+        charge_faults=tuple(rng.choice(faults)() for _ in range(rng.randint(0, 2))),
+        refund_faults=tuple(Unavailable() for _ in range(rng.randint(0, 1))),
     )
 
 
-def _disturbance(chance: random.Random) -> Disturbance:
+def _disturbance(rng: random.Random) -> Disturbance:
     return Disturbance(
-        after=chance.uniform(0.1, 0.5),
-        victim=chance.choice((None, *Service)),
-        lasting=chance.uniform(0.1, 0.6),
+        after=rng.uniform(0.1, 0.5),
+        target=rng.choice((None, *Service)),
+        lasting=rng.uniform(0.1, 0.6),
     )

@@ -35,12 +35,12 @@ async def get_by_email(session: AsyncSession, email: str) -> User:
 
 
 async def find_credentials(session: AsyncSession, email: str) -> tuple[User, str] | None:
-    """The user with this email and their password hash, or None if no account uses it."""
+    """Return the user with this email and their password hash, or None if there is none."""
     record = await session.scalar(select(UserRecord).where(UserRecord.email == email))
     return None if record is None else (_to_user(record), record.password_hash)
 
 
-async def password_hash_of(session: AsyncSession, user_id: UUID) -> str:
+async def get_password_hash(session: AsyncSession, user_id: UUID) -> str:
     password_hash: str | None = await session.scalar(
         select(UserRecord.password_hash).where(UserRecord.id == user_id)
     )
@@ -50,9 +50,11 @@ async def password_hash_of(session: AsyncSession, user_id: UUID) -> str:
 
 
 async def lock_password_hash(session: AsyncSession, user_id: UUID) -> str | None:
-    """The user's password hash, locked until the transaction ends, so that another login or
-    password change of theirs waits. Adding a row that only refers to the user, such as a booking,
-    does not."""
+    """Lock the user's row until the transaction ends and return the password hash.
+
+    Another login or password change of the user waits for the lock. Inserting a row that
+    refers to the user, such as a booking, does not. Returns None if the user does not exist.
+    """
     password_hash: str | None = await session.scalar(
         select(UserRecord.password_hash)
         .where(UserRecord.id == user_id)
@@ -67,27 +69,30 @@ async def update_password_hash(session: AsyncSession, user_id: UUID, password_ha
     )
 
 
-async def send_verification(
+async def replace_verification_token(
     session: AsyncSession, user_id: UUID, token_hash: str, expires_at: datetime
 ) -> bool:
-    """Record a new link to verify the user's email address, in place of any earlier one, so
-    that only the latest works. Return False, recording nothing, if the address is verified
-    already."""
-    sent = await session.scalar(
+    """Store the token of a new verification link, which invalidates any earlier link.
+
+    Returns False and stores nothing if the address is already verified.
+    """
+    updated_id = await session.scalar(
         update(UserRecord)
         .where(UserRecord.id == user_id, UserRecord.email_verified_at.is_(None))
         .values(verification_token_hash=token_hash, verification_token_expires_at=expires_at)
         .returning(UserRecord.id)
     )
-    return sent is not None
+    return updated_id is not None
 
 
 async def verify_email(
     session: AsyncSession, token_hash: str, now: datetime
 ) -> tuple[UUID, datetime] | None:
-    """Mark the email address the link was sent to as verified, and return its user and when the
-    address was verified, or None if the link is unknown, replaced by a later one, or expired
-    before it was opened. Opening it again changes nothing, even once it has expired."""
+    """Verify the address that a link was sent to. Return the user's id and the verification time.
+
+    Returns None if the link is unknown, replaced by a later one, or expired before it was first
+    opened. Opening a link again returns the original time, even after the link has expired.
+    """
     verified = (
         await session.execute(
             update(UserRecord)

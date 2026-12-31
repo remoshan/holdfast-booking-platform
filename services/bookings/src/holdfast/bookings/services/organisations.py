@@ -14,7 +14,7 @@ from holdfast.bookings.services.permissions import require_membership
 async def create_organisation(
     session: AsyncSession, actor_id: UUID, details: OrganisationDetails, currency: str
 ) -> Organisation:
-    """Create an organisation owned by the user who creates it."""
+    """Create an organisation with the caller as its first owner."""
     async with session.begin():
         creator = await users.get(session, actor_id)
         organisation = await organisations.add(session, details, currency)

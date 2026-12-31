@@ -1,10 +1,8 @@
 name: Weekly audit
 
-# Audits the lock, and scans the images last published from main, every Monday, so that a
-# vulnerability disclosed since the last build fails too.
-# GitHub disables a workflow with a schedule once a public repository has gone 60 days without
-# activity, until someone enables it again: CI has none, so that pull requests and pushes are
-# always checked.
+# Audits the lock file and scans the published images every Monday, so that newly disclosed
+# vulnerabilities are found without a new build. This is a separate workflow because GitHub disables
+# scheduled ones after 60 days without activity in the repository, and CI must always run.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -13,7 +11,7 @@ on:
 permissions:
   contents: read
 
-# The same Python and uv as CI, bumped with them.
+# The same Python and uv versions as in ci.yml. Bump them together.
 env:
   UV_PYTHON: "3.14.10"
 
@@ -32,6 +30,8 @@ jobs:
           enable-cache: true
       - run: make audit
 
+  # The checkout is only for .grype.yaml, which lists the accepted vulnerabilities, if there are
+  # any.
   scan:
     name: Scan the ${{ matrix.service }} image
     runs-on: ubuntu-latest

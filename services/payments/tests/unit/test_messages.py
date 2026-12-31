@@ -1,5 +1,4 @@
-"""What a charge command must carry. A command that breaks these rules fails its job before the
-provider is asked."""
+"""Unit tests of the validation of charge commands."""
 
 from typing import Any
 from uuid import uuid4

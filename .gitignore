@@ -4,6 +4,7 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
-# Written by deploy/staging/start.sh, with every password staging uses.
+
+# Written by deploy/staging/start.sh, with staging's passwords.
 .env
 deploy/rabbitmq/definitions.staging.json

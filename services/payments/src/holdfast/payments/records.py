@@ -1,5 +1,4 @@
-"""The payments service's tables: the ledger of charges, the simulated provider's own books, and the
-messaging library's job queue, inbox and outbox."""
+"""The payments service's tables: the ledger, the provider's charges and the messaging tables."""
 
 from datetime import datetime
 from enum import StrEnum, auto
@@ -29,24 +28,29 @@ class ChargeStatus(StrEnum):
 
 
 class ChargeRecord(Base):
-    """The ledger: the outcome of each booking's charge, kept for good. A row is written only once
-    the provider has answered, in the transaction that sends the reply, so no row waits for an
-    answer; a refund later changes its status."""
+    """A ledger entry: the outcome of a booking's charge, kept permanently.
+
+    It is written after the provider has answered, in the transaction that sends the reply, so
+    there is no pending status. A refund changes the status later.
+    """
 
     __tablename__ = "charges"
     __table_args__ = (CheckConstraint("amount > 0", name="amount_positive"),)
 
     booking_id: Mapped[UUID] = mapped_column(primary_key=True)
+    # In minor units of the currency.
     amount: Mapped[int]
-    """In minor units of the currency."""
     currency: Mapped[str] = mapped_column(String(3))
     status: Mapped[ChargeStatus] = mapped_column(string_enum(ChargeStatus, "charge_status"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ProviderChargeRecord(Base):
-    """The simulated provider's own books, which only the provider writes, in transactions of its
-    own, as an outside system would keep them."""
+    """A charge in the simulated provider's records.
+
+    Only the provider writes to this table, in separate transactions, as an external system
+    would.
+    """
 
     __tablename__ = "provider_charges"
     __table_args__ = (
@@ -56,11 +60,12 @@ class ProviderChargeRecord(Base):
     idempotency_key: Mapped[UUID] = mapped_column(primary_key=True)
     amount: Mapped[int]
     currency: Mapped[str] = mapped_column(String(3))
+    # False for a declined charge, which is stored so that a retry gets the same answer.
     succeeded: Mapped[bool]
-    """False for a decline, which is kept too, so that a retry gets the same answer."""
     refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
-# Copied in, so the migrations, the schema test and the tests' cleanup see the whole database.
+# Registers the messaging library's tables, so that the migrations, the schema test and the
+# tests' clean-up cover the whole database.
 add_tables_to(Base.metadata, JobRecord, ReceivedMessageRecord, OutboxRecord)

@@ -1,11 +1,10 @@
-"""Where a service process sends its traces: to the OTLP endpoint its environment names, as the
-service its environment names, or nowhere if it names none.
+"""Configures where a service process sends its traces.
 
-The standard OpenTelemetry variables say so: OTEL_EXPORTER_OTLP_ENDPOINT, such as
-http://jaeger:4318, and OTEL_SERVICE_NAME, such as bookings-api. Without an endpoint, a process
-keeps OpenTelemetry's default tracer, which records nothing, so tests and local runs need no
-tracing backend. A process that takes requests from outside can also refuse to continue the
-traces they name, with NoPropagation."""
+The standard OpenTelemetry variables decide: OTEL_EXPORTER_OTLP_ENDPOINT, such as
+http://jaeger:4318, and OTEL_SERVICE_NAME, such as bookings-api. Without an endpoint, the
+process keeps OpenTelemetry's default tracer, which records nothing, so tests and local runs
+need no tracing backend.
+"""
 
 import os
 
@@ -20,37 +19,39 @@ from opentelemetry.propagators.textmap import (
     default_getter,
     default_setter,
 )
+from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_ENDPOINT
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
-
 
 def configure_tracing() -> TracerProvider | None:
-    """Send this process's spans to the OTLP endpoint the environment names, if it names one, and
-    return the provider that sends them, or None. They go in batches, in the background, and the
-    provider sends the last as the process exits normally."""
-    provider = tracer_provider()
+    """Send this process's spans to the configured OTLP endpoint, if there is one.
+
+    Spans are sent in batches in the background. The returned provider sends the last ones when
+    the process exits normally. Returns None without an endpoint.
+    """
+    provider = create_tracer_provider()
     if provider is not None:
         trace.set_tracer_provider(provider)
     return provider
 
 
-def tracer_provider() -> TracerProvider | None:
-    """A tracer provider that sends spans to the OTLP endpoint the environment names, or None if
-    it names none."""
-    if not os.environ.get(ENDPOINT):
+def create_tracer_provider() -> TracerProvider | None:
+    """Return a provider that sends spans to the OTLP endpoint, or None if none is configured."""
+    if not os.environ.get(OTEL_EXPORTER_OTLP_ENDPOINT):
         return None
     provider = TracerProvider(resource=Resource.create())
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     return provider
 
 
-class NoPropagation(TextMapPropagator):
-    """Reads no trace from what arrives and writes none into what leaves, so that every request
-    starts a trace of its own. OpenTelemetry's own way to set no propagators, an empty composite,
-    extracts no context at all, which breaks every span that follows."""
+class NoOpPropagator(TextMapPropagator):
+    """A propagator that reads and writes no trace context, so every request starts a new trace.
+
+    OpenTelemetry's empty composite propagator is no substitute: its extract() returns None
+    instead of a context, which makes starting the next span fail.
+    """
 
     def extract(
         self,

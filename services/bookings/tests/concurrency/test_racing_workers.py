@@ -1,16 +1,15 @@
-"""Workers racing for jobs, and for the payments service's outcomes. A worker killed in the middle
-of a job is tested with the notifications and payments services, whose jobs reach outside
-systems."""
+"""Several workers racing for the same jobs and payment outcomes.
+
+Killing a worker in the middle of a job is tested in the notifications and payments services,
+whose jobs call external systems.
+"""
 
 import asyncio
 from collections import Counter
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
-from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from httpx import Response
 from sqlalchemy import select
 
 from holdfast.bookings.domain.bookings import BookingStatus, PaymentStatus
@@ -18,12 +17,9 @@ from holdfast.bookings.domain.reminders import REMINDER_LEAD
 from holdfast.bookings.repositories.records import BookingRecord
 from holdfast.bookings.services import jobs, payments
 from holdfast.messaging.jobs import run_next_job
+from tests.support import Book, Json, Pay, Published, Receive
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Book = Callable[..., Awaitable[Response]]
-type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
 
 RACING_WORKERS = 4
 
@@ -35,11 +31,10 @@ async def test_racing_workers_run_each_job_exactly_once(
     slots: list[tuple[str, str]],
     published: Published,
 ) -> None:
-    """Forty bookings, and so forty reminders to send."""
     booked = [
         (await book(start, end, resource_id=free_resource["id"])).json() for start, end in slots
     ]
-    # By then every reminder is due, and no booking has started.
+    # Every reminder is due at this time, and no booking has started.
     now = datetime.fromisoformat(booked[-1]["start"]) - REMINDER_LEAD
 
     async def work() -> int:
@@ -51,7 +46,9 @@ async def test_racing_workers_run_each_job_exactly_once(
     jobs_run = await asyncio.gather(*(work() for _ in range(RACING_WORKERS)))
 
     reminded = [
-        data["booking_id"] for event, data in await published() if event == "bookings.reminder_due"
+        data["booking_id"]
+        for message_type, data in await published()
+        if message_type == "bookings.reminder_due"
     ]
     assert sum(jobs_run) == len(booked)
     assert Counter(reminded) == Counter(booking["id"] for booking in booked)
@@ -61,14 +58,16 @@ async def test_racing_workers_settle_each_payment_once_as_its_hold_runs_out(
     app: FastAPI,
     book: Book,
     slots: list[tuple[str, str]],
-    pay: Callable[..., Awaitable[Response]],
-    receive: Callable[[str, Json, datetime], Awaitable[None]],
+    pay: Pay,
+    receive: Receive,
     published: Published,
 ) -> None:
-    """Forty paid holds whose charges all succeed, while the workers run at the moment half of
-    the holds run out. Each outcome falls due with its own booking's expiry, one just before and
-    the next together, so that the two race on different workers. Each booking ends confirmed if
-    its hold lasted, or else expired and refunded exactly once."""
+    """The workers run when about half of the holds have expired; every charge succeeds.
+
+    The outcomes for expired holds become due with the expiry jobs, alternately a microsecond
+    earlier and at the same time, so that the two race on different workers. A booking ends
+    confirmed if its hold lasted, and otherwise expired with exactly one refund requested.
+    """
     booked = [(await book(start, end)).json() for start, end in slots]
     for booking in booked:
         await pay(booking)
@@ -92,8 +91,8 @@ async def test_racing_workers_settle_each_payment_once_as_its_hold_runs_out(
         states = {str(booking_id): (state, payment) for booking_id, state, payment in rows.all()}
     refunds = Counter(
         data["booking_id"]
-        for event, data in await published()
-        if event == "bookings.refund_booking"
+        for message_type, data in await published()
+        if message_type == "bookings.refund_booking"
     )
     outcomes: Counter[bool] = Counter()
     for booking in booked:
@@ -105,6 +104,6 @@ async def test_racing_workers_settle_each_payment_once_as_its_hold_runs_out(
         )
         assert (*states[booking["id"]], refunds[booking["id"]]) == expected
         outcomes[lasted] += 1
-    # Half the holds lasted and half ran out, so both endings were raced.
+    # Some holds lasted and some expired, so both endings were tested.
     assert outcomes[True] > 0
     assert outcomes[False] > 0

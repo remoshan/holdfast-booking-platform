@@ -7,31 +7,31 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class DatabaseSettings(BaseSettings):
-    """What every process needs, migrations included."""
+    """Settings that every process needs, including the migrations."""
 
-    # A value the settings refuse never reaches the error, and so the log: some are secrets.
+    # Keeps rejected values out of the error message, and so out of the log: some are secrets.
     model_config = SettingsConfigDict(frozen=True, hide_input_in_errors=True)
 
+    # Must use the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db.
     database_url: PostgresDsn
-    """SQLAlchemy URL using the asyncpg driver, e.g. postgresql+asyncpg://user:pass@host/db."""
 
 
 class WorkerSettings(DatabaseSettings):
+    # Must log in as the service's own user, e.g. amqp://notifications:pass@host:5672/. No
+    # other service's user may read its queue.
     rabbitmq_url: AmqpDsn
-    """The broker the worker receives the booking service's events from, logged in to as the
-    service's own user, notifications."""
     smtp_host: str = Field(min_length=1)
-    """Mail server that relays the emails, such as a local Mailpit."""
     smtp_port: int = Field(ge=1, le=65535)
+    # The sender of every email, e.g. Holdfast <bookings@example.com>.
     mail_from: NameEmail
-    """Sender of every email, e.g. Holdfast <bookings@example.com>."""
 
     @property
     def sender(self) -> str:
-        """MAIL_FROM as a From header. str() of a NameEmail drops the quotes that some display
-        names need: a comma would split the header into two addresses, and a colon would make
-        the text before it a group name. The address goes in as its two parts: formataddr refuses
-        any non-ASCII address, and Address(addr_spec=...) parses it again and rejects a non-ASCII
-        local part, both of which NameEmail accepts."""
+        """MAIL_FROM as a From header, with the display name quoted where needed.
+
+        str(NameEmail) drops those quotes, and an unquoted comma would split the header into
+        two addresses. formataddr rejects non-ASCII addresses, and Address(addr_spec=...)
+        rejects a non-ASCII local part.
+        """
         username, _, domain = self.mail_from.email.rpartition("@")
         return str(Address(self.mail_from.name, username, domain))

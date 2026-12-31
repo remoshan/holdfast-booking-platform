@@ -17,8 +17,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Users so far came from a temporary endpoint and have no password. No environment holds
-    # any, so the column is added without a default.
+    # Before this revision, only a temporary endpoint created users, without a password. No
+    # environment holds such users, so the column needs no default.
     op.add_column("users", sa.Column("password_hash", sa.String(), nullable=False))
 
     op.create_table(

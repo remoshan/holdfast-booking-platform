@@ -1,5 +1,4 @@
-"""What the booking service's worker runs. Running it for real is tested with the integration
-suite, which has a database."""
+"""Tests of what the worker runs, without a database. The integration suite uses a real one."""
 
 import asyncio
 from typing import Any

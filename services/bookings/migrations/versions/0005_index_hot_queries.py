@@ -17,10 +17,9 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # A plain CREATE INDEX blocks writes to its table until the index is built, which takes
-    # seconds on a million bookings. CONCURRENTLY lets bookings continue meanwhile, but cannot
-    # run inside a transaction, so a failed build leaves an invalid index behind. Each build
-    # first drops what a failed run may have left, so running the migration again recovers.
+    # A plain CREATE INDEX blocks writes while it builds, for seconds on a million bookings.
+    # CONCURRENTLY does not, but it cannot run in a transaction, so a failed build leaves an invalid
+    # index behind. _build drops such an index first, so the migration can be run again.
     with op.get_context().autocommit_block():
         _build("ix_bookings_resource_id_id", "bookings", ["resource_id", "id"])
         _build(

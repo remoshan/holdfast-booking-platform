@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Starts staging, or moves it, on this checkout's configuration and the images named:
+# Starts or updates staging with this checkout's configuration and the given images:
 #
 #   bash deploy/staging/start.sh <bookings image> <notifications image> <payments image>
 #
-# .env, at the root of the checkout, holds what compose.staging.yaml takes, so that plain
-# `docker compose` commands work there too. HOST, the name clients reach staging by, must already
-# be in it. Each secret but Grafana Cloud's token gets a random value the first time and keeps it.
+# Settings and secrets are kept in .env at the root of the checkout, so that plain `docker compose`
+# commands work there too. HOST, the public host name, must already be set. The secrets are
+# generated on the first run and kept, except for Grafana Cloud's token, which is added by hand.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -24,8 +24,8 @@ NOTIFICATIONS_IMAGE=$2
 PAYMENTS_IMAGE=$3
 EOF
 
-# The committed definitions, with each user's password replaced. RabbitMQ reads the file as a user
-# of its own, so only the folders above it can keep it from the server's other users.
+# Copy the committed definitions with the real passwords. RabbitMQ runs as another user and must be
+# able to read the copy, so only the permissions of its parent folders protect it.
 set -o allexport
 source .env
 jq '.users[] |= (.password = (env["RABBITMQ_\(.name | ascii_upcase)_PASSWORD"] // error("no password for \(.name)")))' \

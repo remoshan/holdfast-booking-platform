@@ -33,10 +33,9 @@ def upgrade() -> None:
         "bookings",
         "status <> 'held' OR hold_expires_at IS NOT NULL",
     )
-    # An expired hold frees its slot, as a cancelled booking does. Postgres can neither change an
-    # exclusion constraint's condition nor build one without blocking its table, so bookings are
-    # locked, reads included, while the new index builds: 138 to 274 seconds for a million
-    # bookings on a development machine. Run it at a quiet time.
+    # An expired hold frees its slot. Postgres can neither alter an exclusion constraint's condition
+    # nor build one concurrently, so this blocks reads and writes of bookings: for 138 to 274 s with
+    # a million rows on a development machine. Run this migration at a quiet time.
     op.drop_constraint("ex_bookings_no_overlap", "bookings")
     op.create_exclude_constraint(
         "ex_bookings_no_overlap",
@@ -71,7 +70,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("jobs")
-    # The old schema knows neither status: an unpaid hold is cancelled, like an expired one.
+    # The old schema has neither status. Cancel these bookings before rebuilding the
+    # constraint, whose old condition would treat them as active.
     op.execute("UPDATE bookings SET status = 'cancelled' WHERE status IN ('held', 'expired')")
     op.drop_constraint("ex_bookings_no_overlap", "bookings")
     op.create_exclude_constraint(

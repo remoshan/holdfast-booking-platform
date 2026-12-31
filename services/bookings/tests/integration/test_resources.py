@@ -1,15 +1,12 @@
-from collections.abc import Awaitable, Callable
-from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi import status
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
+
+from tests.support import Book, Factory, Json
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
 
 
 async def test_create_resource(
@@ -140,7 +137,7 @@ async def test_delete_booked_resource_is_rejected(
     client: AsyncClient,
     organisation: Json,
     resource: Json,
-    book: Callable[..., Awaitable[Response]],
+    book: Book,
 ) -> None:
     await book("09:00", "10:00")
 

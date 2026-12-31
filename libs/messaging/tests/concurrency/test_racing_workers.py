@@ -1,5 +1,4 @@
-"""Several instances of a service's worker side by side: they share its outbox, its queue and its
-job table, and still publish each message once, and receive and handle each one exactly once."""
+"""Tests of several workers of one service that share its outbox, queue and job table."""
 
 from collections import Counter
 from datetime import datetime
@@ -12,16 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from holdfast.messaging.envelope import Envelope
 from holdfast.messaging.jobs import Payload
-from holdfast.messaging.outbox import envelope_of, get_exchange, publish
+from holdfast.messaging.outbox import get_exchange, publish, to_envelope
 from holdfast.messaging.records import OutboxRecord
-from holdfast.messaging.worker import Messaging
+from holdfast.messaging.worker import MessagingConfig
 from tests.support import (
     SENDER,
-    Count,
     Ping,
     Sessions,
     StoredJobs,
+    count_waiting,
     eventually,
+    has_items,
     has_no_jobs,
     make_worker,
     messages_ready,
@@ -34,16 +34,14 @@ WORKERS = 3
 MESSAGES = 200
 
 
-async def test_workers_side_by_side_send_receive_and_handle_each_message_exactly_once(
+async def test_racing_workers_handle_each_message_exactly_once(
     database_url: str,
     rabbitmq_url: str,
     queue: str,
     sessions: Sessions,
     stored_jobs: StoredJobs,
-    outbox_rows: Count,
 ) -> None:
-    """Every message also arrives a second time, sent by hand with the same id, as a relay that
-    lost its commit would send it."""
+    """The test publishes a duplicate of every message, as a relay would after a failed commit."""
     handled: Counter[str] = Counter()
 
     async def handle(session: AsyncSession, payload: Payload, now: datetime) -> None:
@@ -59,40 +57,38 @@ async def test_workers_side_by_side_send_receive_and_handle_each_message_exactly
         for copy in copies:
             message = Message(copy.model_dump_json().encode(), user_id=SENDER)
             await exchange.publish(message, routing_key=copy.type)
-    messaging = Messaging(rabbitmq_url, queue, {"test.ping": handle}, publishes=True)
+    messaging = MessagingConfig(rabbitmq_url, queue, {"test.ping": handle}, publishes=True)
 
     async with running(*(make_worker(database_url, messaging=messaging) for _ in range(WORKERS))):
-        await eventually(lambda: _all_handled(handled))
+        await eventually(lambda: has_items(handled, MESSAGES))
         await eventually(lambda: has_no_jobs(stored_jobs))
 
     assert handled == Counter({str(copy.id): 1 for copy in copies})
-    assert await outbox_rows() == 0
+    assert await count_waiting(sessions) == 0
 
 
-async def test_relays_side_by_side_publish_each_message_exactly_once(
-    database_url: str, rabbitmq_url: str, queue: str, sessions: Sessions, outbox_rows: Count
+async def test_racing_relays_publish_each_message_exactly_once(
+    database_url: str, rabbitmq_url: str, queue: str, sessions: Sessions
 ) -> None:
-    """Counted at the queue, before any receiver could drop a copy: SKIP LOCKED gives each page of
-    the outbox to one relay."""
+    """The messages are counted in the queue, because an inbox would drop duplicates.
+
+    SKIP LOCKED gives each page of the outbox to one relay.
+    """
     async with sessions() as session, session.begin():
         for number in range(MESSAGES):
             await publish(session, "test.ping", Ping(number=number))
-    relay_only = Messaging(rabbitmq_url, queue, {}, publishes=True)
+    relay_only = MessagingConfig(rabbitmq_url, queue, {}, publishes=True)
 
     async with running(*(make_worker(database_url, messaging=relay_only) for _ in range(WORKERS))):
-        await eventually(lambda: _outbox_is_empty(outbox_rows))
+        await eventually(lambda: _outbox_is_empty(sessions))
 
     assert await messages_ready(rabbitmq_url, queue) == MESSAGES
 
 
 async def _envelopes_in_the_outbox(sessions: Sessions) -> list[Envelope]:
     async with sessions() as session:
-        return [envelope_of(row) for row in await session.scalars(select(OutboxRecord))]
+        return [to_envelope(row) for row in await session.scalars(select(OutboxRecord))]
 
 
-async def _outbox_is_empty(outbox_rows: Count) -> bool:
-    return await outbox_rows() == 0
-
-
-async def _all_handled(handled: Counter[str]) -> bool:
-    return len(handled) == MESSAGES
+async def _outbox_is_empty(sessions: Sessions) -> bool:
+    return await count_waiting(sessions) == 0

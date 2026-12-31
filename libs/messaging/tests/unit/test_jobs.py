@@ -33,8 +33,10 @@ def test_a_failed_job_is_retried_after_a_delay_that_doubles_each_time() -> None:
 
 
 def test_a_job_that_fails_for_the_last_time_is_dead_from_then_on() -> None:
-    """Its retention counts from its death, not from when it was due, which may be long before if
-    no worker was running."""
+    """The retention period counts from the last attempt, not from the due time.
+
+    The two can be far apart if no worker was running.
+    """
     died_at = NOW + timedelta(days=40)
 
     job = _job(attempts=MAX_ATTEMPTS - 1).fail("NotFoundError: gone", died_at)

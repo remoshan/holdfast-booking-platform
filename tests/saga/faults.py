@@ -1,6 +1,8 @@
-"""The faults the suite injects into the running system: a broker link that can be cut, a payment
-provider that fails as each test plans, points at which a worker dies, messages delivered more
-than once, and messages published by a user other than the service their type names."""
+"""The faults that the suite injects into the running system.
+
+A test can cut the broker link, fail calls to the payment provider, stop a worker at a chosen
+point, duplicate messages and publish a message as the wrong user.
+"""
 
 import asyncio
 from collections import defaultdict, deque
@@ -21,9 +23,11 @@ from holdfast.payments.provider import Provider, ProviderUnavailableError
 
 
 class FaultyLink:
-    """A TCP proxy in front of RabbitMQ, through which every worker connects. Cutting it drops every
-    connection and refuses new ones, as when the broker goes down, until it is restored. Copied from
-    the messaging library's tests, since test suites do not import each other."""
+    """A TCP proxy in front of RabbitMQ through which every worker connects.
+
+    cut() acts like a broker that goes down. The class is a reduced copy of the one in
+    libs/messaging/tests/support.py, because test suites do not import each other.
+    """
 
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
@@ -45,7 +49,7 @@ class FaultyLink:
         return port
 
     def cut(self) -> None:
-        """Drop every connection, and refuse new ones until restored."""
+        """Drop every connection, and close new ones immediately, until restore() is called."""
         self._cut = True
         for writer in self._writers:
             writer.close()
@@ -62,7 +66,8 @@ class FaultyLink:
                 return
             server_reader, server = await asyncio.open_connection(*self._target)
             writers.append(server)
-            if self._cut:  # cut while this connection was being made, so never in its reach
+            # The link was cut while this connection was being opened, so cut() did not close it.
+            if self._cut:
                 return
             self._writers.update(writers)
             await asyncio.gather(
@@ -85,18 +90,19 @@ class FaultyLink:
         except OSError:
             pass
         finally:
-            writer.close()  # So the transfer in the other direction ends too.
+            # Ends the transfer in the other direction as well.
+            writer.close()
 
 
 class Unavailable:
-    """The provider refuses the call before it does anything, as one that is down would."""
+    """The provider refuses the call before it does anything."""
 
     async def __call__[T](self, call: Callable[[], Awaitable[T]]) -> T:
         raise ProviderUnavailableError("The payment provider is unavailable.")
 
 
 class LostAnswer:
-    """The provider acts, but its answer never reaches the job that asked."""
+    """The provider acts, but its answer never reaches the job."""
 
     async def __call__[T](self, call: Callable[[], Awaitable[T]]) -> T:
         await call()
@@ -104,7 +110,7 @@ class LostAnswer:
 
 
 class Gate:
-    """The call waits until the test opens the gate, so the test decides what happens meanwhile."""
+    """The call stays in flight until the test opens the gate, then reaches the provider."""
 
     def __init__(self) -> None:
         self.reached = asyncio.Event()
@@ -123,8 +129,10 @@ type Fault = Unavailable | LostAnswer | Gate
 
 
 class ProviderFaults:
-    """Faults the simulated provider suffers, planned booking by booking: each call takes the next
-    fault planned for its booking and operation, and a call with none left goes through."""
+    """Injects faults into the simulated provider's calls, planned per booking and operation.
+
+    Each call consumes the next planned fault. A call without one runs as usual.
+    """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._planned: defaultdict[tuple[str, UUID], deque[Fault]] = defaultdict(deque)
@@ -133,12 +141,12 @@ class ProviderFaults:
         async def faulty_charge(
             provider: Provider, key: UUID, amount: int, currency: str, payment_method: str
         ) -> bool:
-            return await self._suffer(
+            return await self._call_with_fault(
                 "charge", key, lambda: charge(provider, key, amount, currency, payment_method)
             )
 
         async def faulty_refund(provider: Provider, key: UUID) -> None:
-            await self._suffer("refund", key, lambda: refund(provider, key))
+            await self._call_with_fault("refund", key, lambda: refund(provider, key))
 
         monkeypatch.setattr(Provider, "charge", faulty_charge)
         monkeypatch.setattr(Provider, "refund", faulty_refund)
@@ -149,17 +157,22 @@ class ProviderFaults:
     def plan_refund(self, booking_id: str, *faults: Fault) -> None:
         self._planned["refund", UUID(booking_id)].extend(faults)
 
-    async def _suffer[T](self, operation: str, key: UUID, call: Callable[[], Awaitable[T]]) -> T:
+    async def _call_with_fault[T](
+        self, operation: str, key: UUID, call: Callable[[], Awaitable[T]]
+    ) -> T:
         planned = self._planned[operation, key]
         if not planned:
             return await call()
         return await planned.popleft()(call)
 
 
-class DeathPoint:
-    """Where a worker dies in a test: the first matching call to the function runs to its end, then
-    never returns, so the test can kill the worker right there, as if its process had died at that
-    moment. Every other call goes through."""
+class CrashPoint:
+    """Stops a worker at a chosen point, so that a test can kill it there.
+
+    The first matching call to the function runs to its end but never returns. System.crash()
+    then cancels the worker as if its process had been killed at that moment. All other calls
+    run as usual.
+    """
 
     def __init__(
         self,
@@ -171,19 +184,21 @@ class DeathPoint:
         self.reached = asyncio.Event()
         original = getattr(owner, name)
 
-        async def dying(*args: Any) -> Any:
+        async def stopping_after_match(*args: Any) -> Any:
             result = await original(*args)
             if not self.reached.is_set() and matches(*args):
                 self.reached.set()
-                await asyncio.Event().wait()  # the worker is killed while it waits here
+                await asyncio.Event().wait()  # The test kills the worker here.
             return result
 
-        monkeypatch.setattr(owner, name, dying)
+        monkeypatch.setattr(owner, name, stopping_after_match)
 
 
 def publish_twice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make every relay publish each message twice under its one id, as a relay does that dies
-    after RabbitMQ took a message and before it deleted it from its outbox."""
+    """Make every relay publish each message twice under the same id.
+
+    This happens when a relay stops after RabbitMQ accepts a message and before it deletes the row.
+    """
     publish = outbox._publish
 
     async def twice(
@@ -196,7 +211,7 @@ def publish_twice(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class MessageTap:
-    """Keeps a copy of every message the relays publish, for the test to deliver again later."""
+    """Keeps a copy of every published message, so that a test can deliver it again."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.published: list[Envelope] = []
@@ -206,15 +221,17 @@ class MessageTap:
             exchange: aio_pika.abc.AbstractExchange, record: OutboxRecord, sender: str | None
         ) -> None:
             await publish(exchange, record, sender)
-            self.published.append(outbox.envelope_of(record))
+            self.published.append(outbox.to_envelope(record))
 
         monkeypatch.setattr(outbox, "_publish", tapped)
 
 
 async def publish_as(rabbitmq_url: Callable[[str], str], sender: str, message: Envelope) -> None:
-    """Publish a message straight to the exchange as `sender`, logged in as that user: RabbitMQ
-    lets a message name no other as its sender. `rabbitmq_url` gives the broker's URL for a
-    user."""
+    """Publish a message directly to the exchange, logged in as `sender`.
+
+    RabbitMQ rejects a message that names any other user as its sender. `rabbitmq_url` returns
+    the broker's URL for a user.
+    """
     async with await aio_pika.connect(rabbitmq_url(sender)) as connection:
         exchange = await outbox.get_exchange(await connection.channel())
         await exchange.publish(
@@ -231,8 +248,10 @@ async def publish_as(rabbitmq_url: Callable[[str], str], sender: str, message: E
 
 
 async def deliver_again(rabbitmq_url: Callable[[str], str], messages: Iterable[Envelope]) -> None:
-    """Deliver each message again under a new id, as its sender would that sent it again long
-    after the first, once the receiver's inbox had forgotten it."""
+    """Deliver each message again under a new id, which the inbox does not recognise.
+
+    This simulates a duplicate that arrives after the inbox has deleted the first copy's id.
+    """
     for message in messages:
         copy = message.model_copy(update={"id": uuid4(), "time": datetime.now(UTC)})
         await publish_as(rabbitmq_url, sender_of(copy.type), copy)

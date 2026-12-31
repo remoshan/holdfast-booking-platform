@@ -1,17 +1,14 @@
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import Any
+from uuid import UUID
 
 import pytest
-from fastapi import status
-from httpx import AsyncClient, Response
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from fastapi import FastAPI, status
+from httpx import AsyncClient
+
+from holdfast.bookings.repositories import organisations
+from tests.support import Book, Factory, Json, WaitForBlockedQueries
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
 
 
 async def test_add_member(client: AsyncClient, organisation: Json, create_user: Factory) -> None:
@@ -146,13 +143,12 @@ async def test_a_member_of_any_role_can_leave_and_then_loses_access(
     assert afterwards.status_code == status.HTTP_404_NOT_FOUND
 
 
-async def test_a_member_who_leaves_leaves_their_bookings_behind(
+async def test_bookings_remain_after_their_member_leaves(
     client: AsyncClient,
     organisation: Json,
     add_member: Factory,
-    book: Callable[..., Awaitable[Response]],
+    book: Book,
 ) -> None:
-    """As a removed member's stay: the organisation still sees them."""
     leaver = await add_member(organisation["id"], "member")
     booking = (await book("09:00", "10:00", headers=leaver["headers"])).json()
 
@@ -164,7 +160,7 @@ async def test_a_member_who_leaves_leaves_their_bookings_behind(
     assert kept.status_code == status.HTTP_200_OK
 
 
-async def test_leaving_twice_finds_nothing_to_leave(
+async def test_leaving_twice_returns_404(
     client: AsyncClient, organisation: Json, add_member: Factory
 ) -> None:
     leaver = await add_member(organisation["id"], "member")
@@ -192,30 +188,27 @@ async def test_an_owner_can_leave_while_another_remains(
     assert response.status_code == status.HTTP_204_NO_CONTENT
 
 
-async def test_two_owners_leaving_at_once_leave_one_behind(
+async def test_one_of_two_owners_leaving_simultaneously_has_to_stay(
+    app: FastAPI,
     client: AsyncClient,
     organisation: Json,
     add_member: Factory,
-    database_url: str,
-    until_a_query_waits_for_a_lock: Callable[..., Awaitable[None]],
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The organisation's lock lets them leave one at a time, so the second finds itself the last
-    owner. The test holds the lock until both wait for it, so that they truly race."""
+    """The organisation's lock serialises the two, so the second finds that it is the last owner.
+
+    The test holds the lock until both wait for it, so that they overlap.
+    """
     other_owner = await add_member(organisation["id"], "owner")
     path = f"/organisations/{organisation['id']}/members/me"
-    engine = create_async_engine(database_url)
 
-    async with engine.connect() as connection:
-        await connection.execute(
-            text("SELECT FROM organisations WHERE id = :id FOR UPDATE"), {"id": organisation["id"]}
-        )
+    async with app.state.sessions() as session, session.begin():
+        await organisations.lock(session, UUID(organisation["id"]))
         leaving = [
             asyncio.create_task(client.delete(path)),
             asyncio.create_task(client.delete(path, headers=other_owner["headers"])),
         ]
-        await until_a_query_waits_for_a_lock(at_least=2)
-        await connection.rollback()
+        await wait_for_blocked_queries(at_least=2)
     responses = await asyncio.gather(*leaving)
-    await engine.dispose()
 
     assert sorted(response.status_code for response in responses) == [204, 409]

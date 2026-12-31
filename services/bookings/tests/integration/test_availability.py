@@ -1,17 +1,13 @@
-from collections.abc import Awaitable, Callable
 from datetime import date, datetime
-from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi import status
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
+
+from tests.support import At, Book, Factory, Json
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
-type Book = Callable[..., Awaitable[Response]]
 
 
 def _free_periods(availability: Json) -> list[tuple[datetime, datetime]]:
@@ -27,7 +23,7 @@ async def test_availability_leaves_out_booked_periods(
     resource: Json,
     book: Book,
     booking_day: date,
-    at: Callable[..., str],
+    at: At,
 ) -> None:
     await book("09:00", "10:00")
     await book("12:00", "13:30")
@@ -53,7 +49,7 @@ async def test_availability_ignores_cancelled_bookings(
     resource: Json,
     book: Book,
     booking_day: date,
-    at: Callable[..., str],
+    at: At,
 ) -> None:
     booking = (await book("09:00", "10:00")).json()
     await client.post(f"/organisations/{organisation['id']}/bookings/{booking['id']}/cancel")

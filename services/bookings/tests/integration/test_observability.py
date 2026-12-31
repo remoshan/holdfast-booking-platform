@@ -1,28 +1,25 @@
-"""The API's logs and traces: a request that books, pays for or cancels a booking names it in its
-log, and the API sends the last of its spans before its process ends."""
+"""Tests of the API's logs and traces."""
 
 import logging
-from collections.abc import Awaitable, Callable
-from typing import Any
 
 import pytest
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 
 from holdfast.bookings import main
 from holdfast.bookings.core.config import ApiSettings
+from tests.support import Book, Json, Pay
 
 pytestmark = pytest.mark.anyio
 
 
 async def test_each_request_that_books_pays_or_cancels_names_the_booking_in_its_log(
     client: AsyncClient,
-    organisation: dict[str, Any],
-    book: Callable[..., Awaitable[Response]],
-    pay: Callable[..., Awaitable[Response]],
+    organisation: Json,
+    book: Book,
+    pay: Pay,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Through the trace id each line carries, every line its request set off, in every service,
-    can then be found from the booking's id alone."""
+    """Each log line carries a trace id, so the booking's id leads to the logs of every service."""
     caplog.set_level(logging.INFO, logger="holdfast.bookings.api.bookings")
 
     booking = (await book("09:00", "10:00")).json()
@@ -39,8 +36,7 @@ async def test_each_request_that_books_pays_or_cancels_names_the_booking_in_its_
 async def test_the_api_sends_its_last_spans_as_it_shuts_down(
     database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Before uvicorn ends the process, which can be too soon for the tracer provider's own
-    flush at exit."""
+    """The process can end before the tracer provider's atexit flush, so the app flushes first."""
     flushes: list[bool] = []
 
     class Provider:

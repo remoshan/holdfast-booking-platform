@@ -1,4 +1,4 @@
-"""Settings refuse a value they cannot use without printing it, since some are secrets."""
+"""Tests that a rejected setting is not printed, because some settings are secrets."""
 
 import pytest
 from pydantic import ValidationError

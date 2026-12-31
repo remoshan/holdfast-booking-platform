@@ -26,7 +26,7 @@ class Weekday(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class OpeningHours:
-    """When a location opens and closes on one weekday, as local wall-clock times."""
+    """A location's opening and closing times on one weekday, in local wall-clock time."""
 
     opens_at: time
     closes_at: time
@@ -47,8 +47,8 @@ class LocationDetails:
     name: str
     address: str
     timezone: ZoneInfo
+    # The location is closed on a weekday that is missing.
     opening_hours: Mapping[Weekday, OpeningHours]
-    """Weekdays missing from the mapping are closed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +62,11 @@ class Location:
     created_at: datetime
 
     def opening_period(self, day: date) -> Period | None:
-        """When the location is open on a local calendar day, or None if it is closed: on a weekday
-        without hours, when a daylight-saving jump leaves its hours no time, so that in UTC they
-        would open at or after they close, or on a day so near either end of the calendar that its
-        hours cannot be placed in UTC."""
+        """Return when the location is open on a local calendar day, or None if it is closed.
+
+        The day also counts as closed if a daylight-saving change leaves no time between opening and
+        closing, or if the hours are too close to the limits of datetime to convert to UTC.
+        """
         hours = self.opening_hours.get(Weekday.of(day))
         if hours is None:
             return None

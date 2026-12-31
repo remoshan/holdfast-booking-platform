@@ -17,10 +17,9 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # A nullable column with no default changes only the catalogue, and checks added NOT VALID
-    # hold for every write from now on without scanning the bookings already there. So the lock
-    # on bookings lasts an instant, about 20 milliseconds over make seed's million bookings;
-    # migration 0012 validates the checks while writes go on.
+    # Adding a nullable column without a default changes only the catalog, and checks added as NOT
+    # VALID apply to new writes without scanning existing rows. The lock is therefore brief: about
+    # 20 ms with a million bookings. Migration 0012 validates the checks without blocking writes.
     op.add_column("bookings", sa.Column("payment_status", sa.String(length=32), nullable=True))
     op.create_check_constraint(
         op.f("ck_bookings_payment_status"),
@@ -34,8 +33,8 @@ def upgrade() -> None:
         "payment_status IS NULL OR (status = 'confirmed') = (payment_status = 'paid')",
         postgresql_not_valid=True,
     )
-    # The messaging library's table of received message ids, written out in full so this
-    # migration never changes when the library does.
+    # Written out in full, so that later changes to the messaging library do not alter this
+    # migration.
     op.create_table(
         "received_messages",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -47,17 +46,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Dropping the column would lose track of money still moving, so wait for it to settle.
-    # Afterwards a paid booking looks like one confirmed before payments existed, and cancelling
-    # it refunds nothing. The table is locked first, as dropping the column would lock it anyway,
-    # so that no charge or refund can start between the count and the drop.
+    # Refuse while a charge or a refund is in flight, because its outcome could not be settled
+    # without the column. The lock, which dropping the column needs anyway, keeps new ones from
+    # starting after the count. Once this has run, cancelling a paid booking refunds nothing.
     op.execute("LOCK TABLE bookings IN ACCESS EXCLUSIVE MODE")
     in_flight = op.get_bind().scalar(
         sa.text("SELECT count(*) FROM bookings WHERE payment_status IN ('charging', 'refunding')")
     )
     if in_flight:
-        # The migrations after this one are undone by now, and the code still serving may need
-        # them, as from 0013 it needs the trace columns, to settle that money.
+        # The later migrations are already undone, but the running code needs them to settle
+        # these payments: for example, the trace columns of 0013.
         raise RuntimeError(
             f"Bookings with a charge or a refund in flight: {in_flight}. Run `alembic upgrade"
             " head` to apply the later migrations again, so that the services can settle them,"

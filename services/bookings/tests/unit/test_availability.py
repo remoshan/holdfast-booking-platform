@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -8,9 +7,7 @@ import pytest
 from holdfast.bookings.domain.availability import bookable_periods, free_periods
 from holdfast.bookings.domain.locations import Location, OpeningHours, Weekday
 from holdfast.bookings.domain.periods import Period
-
-type LocalTime = Callable[[date, str], datetime]
-type LocalPeriod = Callable[[date, str, str], Period]
+from tests.support import LocalPeriod, LocalTime
 
 MONDAY = date(2026, 11, 2)
 SUNDAY = date(2026, 11, 8)
@@ -101,11 +98,13 @@ def test_a_day_whose_hours_fall_off_the_utc_calendar_is_closed(
     assert location.opening_period(day) is None
 
 
-def test_a_day_whose_hours_daylight_saving_leaves_no_time_is_closed(
+def test_a_day_is_closed_if_a_clock_change_removes_its_opening_hours(
     amsterdam_location: Location,
 ) -> None:
-    """On 8 March 2026, New York's clocks jump from 02:00 to 03:00, so hours of 02:30 to 03:00
-    would open after they close."""
+    """On 8 March 2026, New York's clocks jump from 02:00 to 03:00.
+
+    Opening hours of 02:30 to 03:00 would therefore end before they start.
+    """
     location = replace(
         amsterdam_location,
         timezone=ZoneInfo("America/New_York"),

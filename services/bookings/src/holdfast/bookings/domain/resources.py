@@ -18,8 +18,8 @@ class ResourceDetails:
     name: str
     kind: ResourceKind
     capacity: int
+    # In minor units of the organisation's currency, such as cents. 0 means free.
     hourly_price: int
-    """In minor units of the organisation's currency, such as cents; 0 means free."""
 
 
 @dataclass(frozen=True, slots=True)

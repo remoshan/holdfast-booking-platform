@@ -30,10 +30,10 @@ from holdfast.messaging.records import (
     string_enum,
 )
 
+# SQL condition for the bookings that occupy their slot, built from INACTIVE_STATUSES.
 ACTIVE_BOOKING = "status NOT IN ({})".format(
     ", ".join(f"'{status}'" for status in sorted(INACTIVE_STATUSES))
 )
-"""The rows of bookings that still hold their time, written from INACTIVE_STATUSES."""
 
 
 class Base(DeclarativeBase):
@@ -41,7 +41,7 @@ class Base(DeclarativeBase):
 
 
 class EntityRecord(Base):
-    """Columns every entity table shares: a UUIDv7 key and a creation timestamp."""
+    """Columns shared by every entity table: a UUIDv7 key and a creation timestamp."""
 
     __abstract__ = True
 
@@ -52,7 +52,7 @@ class EntityRecord(Base):
 class UserRecord(EntityRecord):
     __tablename__ = "users"
     __table_args__ = (
-        # Finds the account a verification link was sent for.
+        # Finds the account that a verification link belongs to.
         Index(
             "uq_users_verification_token_hash",
             "verification_token_hash",
@@ -64,7 +64,7 @@ class UserRecord(EntityRecord):
     email: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # The latest link sent to verify the email address. Only its hash is stored.
+    # The token of the latest verification link, stored only as a hash.
     verification_token_hash: Mapped[str | None]
     verification_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -73,7 +73,7 @@ class RefreshTokenRecord(EntityRecord):
     __tablename__ = "refresh_tokens"
 
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
-    # A replayed token or a logout revokes the whole family at once.
+    # Indexed because a reused token or a logout revokes the whole family.
     family_id: Mapped[UUID] = mapped_column(index=True)
     token_hash: Mapped[str] = mapped_column(unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -95,11 +95,11 @@ class MembershipRecord(Base):
     organisation_id: Mapped[UUID] = mapped_column(
         ForeignKey("organisations.id", ondelete="CASCADE"), primary_key=True
     )
-    # The primary key leads with organisation_id; finding a user's organisations needs this.
+    # The primary key starts with organisation_id, so looking up by user needs its own index.
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True, index=True)
     role: Mapped[Role] = mapped_column(string_enum(Role, "membership_role"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    # Joined into every query, so a membership always arrives with its member's email.
+    # Loaded with a join, so that every membership includes its member's email.
     user: Mapped[UserRecord] = relationship(lazy="joined", innerjoin=True)
 
 
@@ -112,7 +112,7 @@ class LocationRecord(EntityRecord):
     name: Mapped[str]
     address: Mapped[str]
     timezone: Mapped[str]
-    # A small value object that is always read and replaced as a whole, so it lives in one column.
+    # Always read and replaced as a whole, so it is stored in one column.
     opening_hours: Mapped[dict[str, dict[str, str]]] = mapped_column(JSONB)
 
 
@@ -147,15 +147,15 @@ class BookingRecord(EntityRecord):
             f"status <> '{BookingStatus.HELD}' OR hold_expires_at IS NOT NULL",
             name="hold_has_expiry",
         ),
-        # Whatever the code path, a booking with a payment is confirmed exactly when it is paid:
-        # never confirmed before its charge succeeds, nor cancelled without its refund.
+        # A booking with a payment is confirmed exactly when it is paid. It cannot be confirmed
+        # before its charge succeeds, nor cancelled while its payment is still marked as paid.
         CheckConstraint(
             f"payment_status IS NULL OR (status = '{BookingStatus.CONFIRMED}')"
             f" = (payment_status = '{PaymentStatus.PAID}')",
             name="paid_exactly_when_confirmed",
         ),
-        # Postgres rejects an active booking that overlaps another on the same resource, so
-        # concurrent requests can never both win. Its index also serves availability.
+        # Postgres rejects overlapping active bookings of a resource, which also decides races
+        # between concurrent requests. Availability queries use the same index.
         ExcludeConstraint(
             ("resource_id", "="),
             ("period", "&&"),
@@ -166,15 +166,15 @@ class BookingRecord(EntityRecord):
         # A resource's bookings in key order, for keyset pages and for the foreign-key check
         # when a resource is deleted.
         Index("ix_bookings_resource_id_id", "resource_id", "id"),
-        # A user's active bookings in order of end time, so the ones that have not ended form
-        # one short range at the end of the user's entries, however long their history.
+        # A user's active bookings by end time. Those that have not ended are the last entries,
+        # so queries on upcoming bookings stay fast, however long the history is.
         Index(
             "ix_bookings_active_user_id_end",
             "user_id",
             text("upper(period)"),
             postgresql_where=text(ACTIVE_BOOKING),
         ),
-        # Finds the booking that a retried request already made. Each user has their own keys.
+        # Finds the booking that an earlier request with the same key made. Keys are per user.
         Index(
             "uq_bookings_user_id_idempotency_key",
             "user_id",
@@ -197,6 +197,6 @@ class BookingRecord(EntityRecord):
     )
 
 
-# The job queue's, the inbox's and the outbox's tables belong to the messaging library. They live
-# in this database, so the migrations, the schema test and the tests' cleanup must see them.
+# Registers the messaging library's tables, so that the migrations, the schema test and the
+# tests' clean-up cover the whole database.
 add_tables_to(Base.metadata, JobRecord, ReceivedMessageRecord, OutboxRecord)

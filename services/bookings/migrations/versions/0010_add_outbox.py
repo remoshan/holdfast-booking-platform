@@ -18,8 +18,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # The messaging library's outbox, written out in full so this migration never changes when
-    # the library does. A new, empty table: nothing waits on it.
+    # Written out in full, so that later changes to the messaging library do not alter this
+    # migration.
     op.create_table(
         "outbox",
         sa.Column("id", sa.Uuid(), server_default=sa.func.uuidv7(), nullable=False),

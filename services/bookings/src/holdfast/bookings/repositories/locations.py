@@ -53,8 +53,10 @@ async def update(
 
 
 async def remove(session: AsyncSession, organisation_id: UUID, location_id: UUID) -> None:
-    still_used = ConflictError(f"Location {location_id} still has resources.")
-    with violation_raises(FOREIGN_KEY_VIOLATION, still_used):
+    has_resources_error = ConflictError(
+        f"Location {location_id} has resources and cannot be deleted."
+    )
+    with violation_raises(FOREIGN_KEY_VIOLATION, has_resources_error):
         deleted_id = await session.scalar(
             delete(LocationRecord)
             .where(
@@ -93,7 +95,7 @@ def _opening_hours_to_json(
 
 
 def _to_location(record: LocationRecord) -> Location:
-    # Iterate weekdays in calendar order: JSONB does not preserve the order keys were written in.
+    # JSONB does not preserve the order of keys, so list the weekdays in calendar order.
     opening_hours = {
         day: OpeningHours(
             opens_at=time.fromisoformat(record.opening_hours[day.value]["opens_at"]),

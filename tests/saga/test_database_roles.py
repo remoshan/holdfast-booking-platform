@@ -1,7 +1,9 @@
-"""The database roles deploy/postgres gives each service. The whole suite runs the API and the
-workers as their service's app role, which proves that reading and writing rows is all they need;
-these tests prove what the role is refused. An injection, were one ever introduced, could then
-neither change the schema, nor reach the server's files, nor run a program."""
+"""Tests of the database roles that deploy/postgres gives each service.
+
+The rest of the suite runs the API and the workers as the app role, which shows that it
+suffices. These tests show what the role is refused. An SQL injection could therefore not
+change the schema, reach the server's files or run a program.
+"""
 
 import pytest
 from sqlalchemy import text
@@ -12,6 +14,7 @@ from system import Infrastructure, Service
 
 pytestmark = pytest.mark.anyio
 
+# Statements that the app role must not be able to run, with part of Postgres's error message.
 REFUSED = {
     "create a table": ("CREATE TABLE extra (id int)", "denied for schema public"),
     "create a temporary table": (
@@ -42,8 +45,8 @@ REFUSED = {
     "write a file": ("COPY jobs TO '/tmp/extra'", "denied to COPY to a file"),
     "run a program": ("COPY (SELECT 1) TO PROGRAM 'true'", "external program"),
 }
-"""What the role must not do: a statement that tries it, and why Postgres refuses it."""
 INSUFFICIENT_PRIVILEGE = "42501"
+# Queries about the rights of a service's roles, with the expected answers.
 RIGHTS = {
     "the role the service connects as": ("SELECT current_user::text", ["{service}_app"]),
     "its rights to tables": (
@@ -69,7 +72,6 @@ RIGHTS = {
         ["{service}_app", "{service}_owner"],
     ),
 }
-"""What each service's roles are and may do: a query that asks Postgres, and its answer."""
 
 
 @pytest.mark.parametrize("service", list(Service))
@@ -113,7 +115,10 @@ async def test_a_services_roles_have_the_rights_meant_for_them_and_no_more(
 
 
 async def _refusal_of(connection: AsyncConnection, statement: str) -> tuple[str | None, str]:
-    """The SQLSTATE and message Postgres refuses a statement with, undoing one it allows."""
+    """Return the SQLSTATE and the message with which Postgres refuses a statement.
+
+    The SQLSTATE is None if Postgres allowed the statement, which is then rolled back.
+    """
     try:
         await connection.execute(text(statement))
     except DBAPIError as error:

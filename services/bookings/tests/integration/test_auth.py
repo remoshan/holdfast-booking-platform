@@ -1,8 +1,6 @@
 import json
-from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID
 
 import pytest
@@ -16,14 +14,9 @@ from holdfast.bookings.core.security import SIGN_IN_LIFETIME, hash_random_token,
 from holdfast.bookings.repositories import users
 from holdfast.bookings.repositories.records import RefreshTokenRecord
 from holdfast.bookings.services import auth
+from tests.support import NEW_PASSWORD, PASSWORD, WRONG_PASSWORD, Factory, Json
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Factory = Callable[..., Awaitable[Json]]
-
-PASSWORD = "correct horse battery staple"
-NEW_PASSWORD = "a brand new passphrase"
 
 
 async def test_register(anonymous_client: AsyncClient) -> None:
@@ -56,6 +49,7 @@ async def test_register_rejects_an_email_already_in_use(
         ({"email": "ada@example.com", "password": "eleven-char"}, "#/password"),
         ({"email": "ada@example.com", "password": "x" * 129}, "#/password"),
     ],
+    ids=["an invalid email", "a password too short", "a password too long"],
 )
 async def test_register_validates_fields(
     anonymous_client: AsyncClient, body: Json, pointer: str
@@ -83,8 +77,10 @@ async def test_log_in(anonymous_client: AsyncClient, user: Json) -> None:
 async def test_logging_in_rehashes_a_password_hashed_with_other_settings(
     app: FastAPI, anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As the first login after Argon2's settings change does. The new hash lets its user in
-    too."""
+    """The first login after a change of Argon2's settings replaces the stored hash.
+
+    The second login proves that the new hash accepts the same password.
+    """
     changed = PasswordHasher.from_parameters(replace(profiles.CHEAPEST, time_cost=2))
     monkeypatch.setattr(security, "_password_hasher", changed)
     credentials = {"email": user["email"], "password": PASSWORD}
@@ -92,7 +88,7 @@ async def test_logging_in_rehashes_a_password_hashed_with_other_settings(
     logins = [await anonymous_client.post("/auth/login", json=credentials) for _ in range(2)]
 
     async with app.state.sessions() as session:
-        stored = await users.password_hash_of(session, UUID(user["id"]))
+        stored = await users.get_password_hash(session, UUID(user["id"]))
     assert [login.status_code for login in logins] == [200, 200]
     assert not changed.check_needs_rehash(stored)
 
@@ -103,6 +99,7 @@ async def test_logging_in_rehashes_a_password_hashed_with_other_settings(
         {"email": "ada@example.com", "password": "not the right password"},
         {"email": "nobody@example.com", "password": PASSWORD},
     ],
+    ids=["a wrong password", "an unknown email"],
 )
 async def test_log_in_rejects_wrong_credentials_without_saying_which_part(
     anonymous_client: AsyncClient, user: Json, credentials: Json
@@ -157,14 +154,13 @@ async def test_unknown_refresh_token_is_rejected(anonymous_client: AsyncClient) 
     ["made-up", "A" * 42 + chr(0), chr(0xD800) * 43],
     ids=["too short", "NUL", "lone surrogate"],
 )
-async def test_a_refresh_token_no_sign_in_could_have_is_invalid_input(
+async def test_a_malformed_refresh_token_is_invalid_input(
     anonymous_client: AsyncClient, refresh_token: str
 ) -> None:
-    """Refused for its shape, so that nothing tries to hash a lone surrogate, which cannot be
-    encoded, and fail with a 500."""
+    """The format is checked first, because hashing a lone surrogate would fail with a 500."""
     response = await anonymous_client.post(
         "/auth/refresh",
-        # json.dumps escapes a lone surrogate, which httpx's own encoding cannot carry.
+        # json.dumps escapes a lone surrogate, which httpx's own JSON encoding rejects.
         content=json.dumps({"refresh_token": refresh_token}),
         headers={"Content-Type": "application/json"},
     )
@@ -200,7 +196,7 @@ async def test_logging_out_one_sign_in_keeps_the_others(
     assert refreshed.status_code == status.HTTP_200_OK
 
 
-async def test_the_purge_deletes_ended_sign_ins_and_keeps_live_ones_whole(
+async def test_the_purge_deletes_ended_sign_ins_and_keeps_active_ones_whole(
     app: FastAPI, anonymous_client: AsyncClient, user: Json
 ) -> None:
     credentials = {"email": user["email"], "password": PASSWORD}
@@ -218,7 +214,7 @@ async def test_the_purge_deletes_ended_sign_ins_and_keeps_live_ones_whole(
         hash_random_token(used),
         hash_random_token(newest["refresh_token"]),
     }
-    # The used token still finds its sign-in, so sending it again still ends that sign-in.
+    # The purge kept the used token, so sending it again ends the sign-in.
     replayed = await anonymous_client.post("/auth/refresh", json={"refresh_token": used})
     after_replay = await anonymous_client.post(
         "/auth/refresh", json={"refresh_token": newest["refresh_token"]}
@@ -243,8 +239,7 @@ async def _stored_token_hashes(app: FastAPI) -> set[str]:
 async def test_changing_the_password_ends_every_sign_in(
     anonymous_client: AsyncClient, user: Json
 ) -> None:
-    """Whoever else knew the old password is signed out too. Access tokens already issued last
-    out their 15 minutes (ADR-0008)."""
+    """Access tokens that were already issued stay valid until they expire, up to 15 minutes."""
     credentials = {"email": user["email"], "password": PASSWORD}
     other_sign_in = (await anonymous_client.post("/auth/login", json=credentials)).json()
 
@@ -274,7 +269,7 @@ async def test_a_wrong_current_password_changes_nothing(
 ) -> None:
     refused = await anonymous_client.post(
         "/auth/password",
-        json={"current_password": "not the password at all", "new_password": NEW_PASSWORD},
+        json={"current_password": WRONG_PASSWORD, "new_password": NEW_PASSWORD},
         headers=user["headers"],
     )
     refreshed = await anonymous_client.post(
@@ -301,7 +296,7 @@ async def test_a_new_password_must_meet_the_policy(
     assert [error["pointer"] for error in response.json()["errors"]] == ["#/new_password"]
 
 
-async def test_logging_out_everywhere_ends_every_sign_in_but_no_one_elses(
+async def test_logging_out_everywhere_ends_only_the_callers_sign_ins(
     anonymous_client: AsyncClient, user: Json, create_user: Factory
 ) -> None:
     other_sign_in = (
@@ -309,7 +304,7 @@ async def test_logging_out_everywhere_ends_every_sign_in_but_no_one_elses(
             "/auth/login", json={"email": user["email"], "password": PASSWORD}
         )
     ).json()
-    someone_else = await create_user("bea@example.com")
+    other_user = await create_user("bea@example.com")
 
     response = await anonymous_client.post("/auth/logout-all", headers=user["headers"])
     refreshed = [
@@ -317,7 +312,7 @@ async def test_logging_out_everywhere_ends_every_sign_in_but_no_one_elses(
         for token in (
             user["refresh_token"],
             other_sign_in["refresh_token"],
-            someone_else["refresh_token"],
+            other_user["refresh_token"],
         )
     ]
 
@@ -326,23 +321,14 @@ async def test_logging_out_everywhere_ends_every_sign_in_but_no_one_elses(
 
 
 async def test_a_sign_in_ends_30_days_after_logging_in_however_often_it_is_refreshed(
-    app: FastAPI, anonymous_client: AsyncClient
+    app: FastAPI, anonymous_client: AsyncClient, create_user: Factory
 ) -> None:
-    """Every refresh token of a sign-in expires when its first did: refreshing never prolongs it,
-    so a sign-in ends, and its used tokens stop piling up."""
-    await anonymous_client.post(
-        "/auth/register", json={"email": "ada@example.com", "password": PASSWORD}
-    )
+    """Every refresh token of a sign-in keeps the expiry time of the first one."""
     before = datetime.now(UTC)
-    first = (
-        await anonymous_client.post(
-            "/auth/login", json={"email": "ada@example.com", "password": PASSWORD}
-        )
-    ).json()["refresh_token"]
+    first = (await create_user())["refresh_token"]
     after = datetime.now(UTC)
-    second = (await anonymous_client.post("/auth/refresh", json={"refresh_token": first})).json()[
-        "refresh_token"
-    ]
+    refreshed = await anonymous_client.post("/auth/refresh", json={"refresh_token": first})
+    second = refreshed.json()["refresh_token"]
 
     async with app.state.sessions() as session:
         expiries = {
@@ -359,14 +345,16 @@ async def test_a_sign_in_ends_30_days_after_logging_in_however_often_it_is_refre
     assert expiries[second] == expiries[first]
 
 
-async def test_a_token_minted_while_its_sign_in_was_being_ended_is_refused(
+async def test_a_token_issued_while_its_sign_in_is_revoked_is_refused(
     app: FastAPI, anonymous_client: AsyncClient, user: Json
 ) -> None:
-    """A refresh that commits while a revocation runs inserts a token that the revoking UPDATE
-    cannot see, though it revokes the token the refresh replaced. That left behind, the new token
-    is refused all the same, since its sign-in has a revoked token."""
+    """A refresh that commits during a revocation inserts a token the revoking UPDATE cannot see.
+
+    The test sets up that result: the replaced token is revoked and the new one is not. The new
+    one must be refused, because its family contains a revoked token.
+    """
     replaced = user["refresh_token"]
-    minted = (
+    issued = (
         await anonymous_client.post("/auth/refresh", json={"refresh_token": replaced})
     ).json()["refresh_token"]
     async with app.state.sessions() as session, session.begin():
@@ -376,20 +364,22 @@ async def test_a_token_minted_while_its_sign_in_was_being_ended_is_refused(
             .values(revoked_at=datetime.now(UTC))
         )
 
-    response = await anonymous_client.post("/auth/refresh", json={"refresh_token": minted})
+    response = await anonymous_client.post("/auth/refresh", json={"refresh_token": issued})
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
 
-async def test_a_login_checked_against_a_password_changed_meanwhile_fails(
+async def test_a_login_fails_if_the_password_changes_while_it_is_checked(
     app: FastAPI,
     anonymous_client: AsyncClient,
     user: Json,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Checking takes a while, outside any transaction, and the password may change meanwhile:
-    then the login fails, rather than start a sign-in that the change did not end."""
+    """The password is checked outside a transaction, so it can change before the login commits.
+
+    The login must then fail, or it would start a sign-in that the change did not end.
+    """
 
     async def verify_while_the_password_changes(password_hash: str | None, password: str) -> bool:
         verified = await verify_password(password_hash, password)
@@ -410,15 +400,14 @@ async def test_a_login_checked_against_a_password_changed_meanwhile_fails(
     )
 
 
-async def test_a_change_checked_against_a_password_changed_meanwhile_fails(
+async def test_a_password_change_fails_if_another_one_commits_first(
     app: FastAPI,
     anonymous_client: AsyncClient,
     user: Json,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The change that committed first stands, rather than be overwritten by one that checked the
-    password it replaced."""
+    """The change that commits first wins, because the other one checked an outdated password."""
 
     async def verify_while_the_password_changes(password_hash: str | None, password: str) -> bool:
         verified = await verify_password(password_hash, password)
@@ -434,7 +423,7 @@ async def test_a_change_checked_against_a_password_changed_meanwhile_fails(
         headers=user["headers"],
     )
     async with app.state.sessions() as session:
-        stored = await users.password_hash_of(session, UUID(user["id"]))
+        stored = await users.get_password_hash(session, UUID(user["id"]))
 
     assert response.status_code == status.HTTP_403_FORBIDDEN
     assert stored == "the first change's hash"

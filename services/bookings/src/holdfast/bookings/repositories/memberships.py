@@ -17,8 +17,8 @@ from holdfast.bookings.repositories.records import MembershipRecord
 async def add(session: AsyncSession, organisation_id: UUID, user: User, role: Role) -> Membership:
     record = MembershipRecord(organisation_id=organisation_id, user_id=user.id, role=role)
     session.add(record)
-    already_member = ConflictError(f"{user.email} is already a member of this organisation.")
-    with violation_raises(UNIQUE_VIOLATION, already_member):
+    already_member_error = ConflictError(f"{user.email} is already a member of this organisation.")
+    with violation_raises(UNIQUE_VIOLATION, already_member_error):
         await session.flush()
     return Membership(
         organisation_id=organisation_id,

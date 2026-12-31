@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID
 
 import jwt
@@ -8,10 +7,9 @@ from fastapi import FastAPI, status
 from httpx import AsyncClient
 
 from holdfast.bookings.core.security import issue_access_token
+from tests.support import Json
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
 
 
 async def test_get_current_user(client: AsyncClient, user: Json) -> None:

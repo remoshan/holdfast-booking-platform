@@ -1,11 +1,9 @@
-"""What the notifications service does with each message it receives: compose the email and send
-it. Each handler runs as a job, so a send that fails is retried, and one that keeps failing ends up
-dead, waiting to be replayed.
+"""Handles each event by sending an email.
 
-A message that arrives twice is received once, so a copy sends no second email. But anything that
-stops the job committing after the mail server accepted the email, such as the worker dying, its
-database connection dropping or the server's reply arriving too late, makes the next attempt send
-it again, with the same Message-ID.
+Each handler runs as a job, so a failed send is retried. A duplicate event is dropped on
+receipt and sends no second email. The email can be sent more than once if the job fails after
+the mail server has accepted it: the worker or its database connection was lost, or the
+server's reply came too late. All copies have the same Message-ID.
 """
 
 from collections.abc import Callable
@@ -31,11 +29,11 @@ from holdfast.notifications.events import (
     ReminderDue,
     VerificationRequested,
 )
-from holdfast.notifications.mail import Mailer
+from holdfast.notifications.mailer import Mailer
 
 
-def handlers(mailer: Mailer) -> dict[str, Handler]:
-    """What the worker runs for each type of message the service receives."""
+def build_handlers(mailer: Mailer) -> dict[str, Handler]:
+    """Return the handler of each message type that the service receives."""
     return {
         BOOKING_CONFIRMED: partial(_send, mailer, BookingConfirmed, emails.booking_confirmed),
         BOOKING_CANCELLED: partial(_send, mailer, BookingCancelled, emails.booking_cancelled),
@@ -62,7 +60,7 @@ async def _send_reminder(
     mailer: Mailer, session: AsyncSession, payload: Payload, now: datetime
 ) -> None:
     event = ReminderDue.model_validate(payload["data"])
-    # One that arrives after the booking started, held up by an outage, is of no use any more.
+    # Skip a reminder for a booking that has already started, as after an outage.
     if now < event.start:
         email = emails.reminder(event)
         await mailer.send(email.recipient, email.subject, email.body, email.message_id)
@@ -72,7 +70,7 @@ async def _send_verification(
     mailer: Mailer, session: AsyncSession, payload: Payload, now: datetime
 ) -> None:
     event = VerificationRequested.model_validate(payload["data"])
-    # One held up past its link's expiry, by an outage, could only disappoint.
+    # Skip a link that has already expired, as after an outage.
     if now < event.expires_at:
         email = emails.email_verification(event, payload["id"])
         await mailer.send(email.recipient, email.subject, email.body, email.message_id)

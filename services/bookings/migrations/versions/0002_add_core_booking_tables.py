@@ -29,7 +29,8 @@ def _created_at() -> sa.Column[Any]:
 
 
 def upgrade() -> None:
-    # No endpoint could create organisations before this revision, so the table is empty.
+    # No endpoint could create organisations before this revision, so the table is empty and
+    # the column needs no default.
     op.add_column("organisations", sa.Column("currency", sa.String(length=3), nullable=False))
 
     op.create_table(

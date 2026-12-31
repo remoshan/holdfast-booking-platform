@@ -1,6 +1,8 @@
-"""RabbitMQ going down in the middle of the saga: the API still takes payments, holds still run out
-on time, messages wait in their outboxes, and once the broker is back the saga ends as it would
-have, the hold deciding between a confirmation and a refund."""
+"""Tests of payments during a RabbitMQ outage: messages wait and holds expire on time.
+
+Once the broker is back, a successful charge confirms the booking if its hold has not expired,
+and is refunded if it has.
+"""
 
 import pytest
 
@@ -19,7 +21,7 @@ async def test_a_payment_made_while_the_broker_is_down_is_refunded_after_the_hol
     system.broker.cut()
 
     await booker.pay(booking)
-    await system.until(booking, "expired", "charging")
+    await system.wait_for_state(booking, "expired", "charging")
     assert await system.outbox(Service.BOOKINGS) == ["bookings.charge_booking"]
     system.broker.restore()
     await system.settle()
@@ -43,11 +45,11 @@ async def test_an_outcome_held_up_by_an_outage_within_the_hold_confirms_the_book
 
 
 @pytest.mark.usefixtures("short_holds")
-async def test_an_outcome_held_up_by_an_outage_past_the_hold_is_refunded(
+async def test_a_charge_whose_outcome_is_delayed_past_the_hold_is_refunded(
     system: System, booker: Booker, provider_faults: ProviderFaults
 ) -> None:
     booking = await _charged_while_the_broker_is_down(system, booker, provider_faults)
-    await system.until(booking, "expired", "charging")
+    await system.wait_for_state(booking, "expired", "charging")
 
     system.broker.restore()
     await system.settle()
@@ -60,8 +62,10 @@ async def test_an_outcome_held_up_by_an_outage_past_the_hold_is_refunded(
 async def _charged_while_the_broker_is_down(
     system: System, booker: Booker, provider_faults: ProviderFaults
 ) -> Json:
-    """A booking whose charge succeeds after the broker went down, so that its outcome waits in
-    the payments service's outbox."""
+    """Return a booking whose charge succeeded while the broker was down.
+
+    The outcome waits in the outbox of the payments service.
+    """
     booking = await booker.book()
     in_flight = Gate()
     provider_faults.plan_charge(booking["id"], in_flight)

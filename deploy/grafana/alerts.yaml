@@ -1,19 +1,21 @@
-# Staging's alerts, on the lines Alloy sends (deploy/alloy), in the format of Loki's own rules. Each
-# deploy hands them to Grafana Cloud, which evaluates them every minute and emails when one fires.
-# CI breaks a rehearsed staging in the ways they are for (deploy/staging/alert-drill.sh).
+# Alert rules for staging, in the format of Loki's ruler. They match the log lines that Alloy sends
+# (deploy/alloy). Every deployment uploads them to Grafana Cloud, which evaluates them once a minute
+# and sends an email when one fires. CI tests them with deploy/staging/test-alerts.sh.
 #
-# What a client sends cannot pass for the start of a line's own field: within a JSON string, a
-# quotation mark has a backslash before it. Lines can arrive minutes late, and one that arrives
-# after its window has passed raises nothing, hence 10 minutes: when all are later than that,
-# StagingSilent has fired. Grafana Cloud tells the alerts apart by their order, so a new one goes
-# last.
+# When editing the rules:
+# - Add new alerts at the end, because Grafana Cloud identifies them by position.
+# - Give an alert on a single event a window of at least 10 minutes. Lines can arrive minutes late,
+#   and one that arrives after its window raises nothing. If all lines are later than that,
+#   StagingDown has already fired.
+# - Match a field from its opening quotation mark, as in `"level":`. Client input cannot forge one,
+#   because quotation marks inside a JSON string are escaped.
 groups:
   - name: holdfast
     rules:
-      # Whatever is neither INFO nor WARNING: a dead job, an unreadable message, or a crash, whose
-      # lines are plain text. Caddy writes levels its own way, and Alloy sends none of its errors
-      # about a single request or handshake. OpenTelemetry's do not count: they are about traces
-      # lost when Jaeger stops first. For the last two filters, see WorkerCutOff.
+      # Lines of any level but INFO and WARNING: dead jobs, unreadable messages and crashes, whose
+      # output is plain text. Caddy writes its levels in lower case. OpenTelemetry's errors are
+      # ignored: they only mean that traces were lost while Jaeger was down. The last two filters
+      # leave lost connections to WorkerDisconnected.
       - alert: ErrorLogged
         expr: |
           sum by (service_name) (count_over_time(
@@ -24,26 +26,25 @@ groups:
               != `again shortly"` != `"logger": "aiormq.connection"` [10m]
           )) > 0
         annotations:
-          summary: "{{ $labels.service_name }} logged an error, or crashed."
+          summary: "{{ $labels.service_name }} logged an error or crashed."
 
-      # A worker that loses its database or RabbitMQ logs an error every few seconds until it is
-      # back, and so does aiormq, its client. Each restart of the server causes that, since all
-      # containers start at once, and so does a deploy that replaces them, so it counts once it has
-      # gone on for 5 minutes, to which the window adds 2. If a worker's daily chores fail for that
-      # reason, ErrorLogged does fire, since they wait until tomorrow.
-      - alert: WorkerCutOff
+      # A worker that loses its database or RabbitMQ logs an error every few seconds until it
+      # reconnects, and so does aiormq, its RabbitMQ client. Reboots and deployments cause that
+      # briefly, so the alert waits for 5 minutes, plus the 2 of the window. A daily task that fails
+      # for this reason still raises ErrorLogged, because it is not retried until the next day.
+      - alert: WorkerDisconnected
         expr: |
           sum by (service_name) (count_over_time(
             {service_name=~".+-worker"} |= `again shortly"` [2m]
           )) > 0
         for: 7m
         annotations:
-          summary: "{{ $labels.service_name }} has been without its database or RabbitMQ for 5 minutes."
+          summary: "{{ $labels.service_name }} has had no connection to its database or RabbitMQ for 5 minutes."
 
-      # A job is tried again for about four hours before it is dead, but none of these should fail
-      # at all. The tries get further apart, and a shorter window would send an email for more of
-      # them.
-      - alert: MoneyJobFailed
+      # Jobs are retried for about four hours before they are dead, but a payment job should never
+      # fail in the first place. The retries get further apart, and a shorter window would send a
+      # separate email for more of them.
+      - alert: PaymentJobFailed
         expr: |
           sum by (service_name) (count_over_time(
             {job="holdfast"} |~ `"message": "Job \S+ \((bookings\.(charge|refund)_booking|payments\.charge_\w+)\) failed` [1h]
@@ -51,42 +52,43 @@ groups:
         annotations:
           summary: "A job that charges, refunds or settles a payment failed in {{ $labels.service_name }}."
 
-      # One login just as the server restarts is enough.
-      - alert: RedisCannotCount
+      # Also fires if a user logs in while the server is restarting and Redis is not up yet.
+      - alert: RateLimiterUnavailable
         expr: |
           sum by (service_name) (count_over_time(
             {service_name="bookings-api"} |= `"message": "Redis could not count a hit` [10m]
           )) > 0
         annotations:
-          summary: "Redis cannot count for the rate limits, so logging in and registering are refused."
+          summary: "The rate limiter cannot use Redis, so logins and registrations are refused."
 
-      # One client may log in 30 times a minute, and to one account 10 times in 15 minutes, so this
-      # takes more than someone who mistypes a password.
+      # The rate limits allow 30 logins a minute per client and 10 in 15 minutes per account, so a
+      # user who mistypes a password stays below this threshold.
       - alert: AuthRefusals
         expr: |
           sum by (service_name) (count_over_time(
             {service_name="bookings-api"} |~ ` /auth/\S* HTTP/1\.1\\" (401|429|503)"` [5m]
           )) > 20
         annotations:
-          summary: "The API refused {{ $value }} requests on /auth in 5 minutes. Someone may be guessing passwords."
+          summary: "The API refused {{ $value }} requests to /auth in 5 minutes. Someone may be guessing passwords."
 
-      - alert: UsedRefreshToken
+      - alert: RefreshTokenReused
         expr: |
           sum by (service_name) (count_over_time(
             {service_name="bookings-api"} |= `"message": "A used refresh token was sent again` [10m]
           )) > 0
         annotations:
-          summary: "A used refresh token was sent again, so someone may have stolen it. Its sign-in is ended."
+          summary: "A used refresh token was sent again, which can mean it was stolen. Its sign-in has been ended."
 
-      # Every 30 seconds, the proxy asks for /health as a client would (compose.staging.yaml).
-      - alert: StagingSilent
+      # Caddy's health check requests /health through the proxy every 30 seconds
+      # (compose.staging.yaml).
+      - alert: StagingDown
         expr: |
           absent_over_time({service_name="bookings-api"} |= `"GET /health HTTP/1.1\" 200"` [5m])
         annotations:
-          summary: "No good answer from /health for 5 minutes: staging is down, or its lines no longer arrive."
+          summary: "No successful /health request for 5 minutes: staging is down, or its logs are not arriving."
 
-      # A deploy starts each once. Docker restarts one that dies, and one that ran out of memory
-      # leaves no line of its own.
+      # A deployment starts each container once. Docker restarts containers that exit, and one that
+      # is killed for running out of memory logs nothing about it.
       - alert: ContainerRestarting
         expr: |
           sum by (service_name) (count_over_time(

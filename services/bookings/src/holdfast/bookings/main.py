@@ -1,5 +1,4 @@
-"""Application factory: builds the FastAPI app, traces its requests and owns the lifetime of its
-database engine and its rate limiter."""
+"""Builds the FastAPI application and manages its tracing, database engine and rate limiter."""
 
 import asyncio
 from collections.abc import AsyncIterator, MutableMapping
@@ -23,35 +22,45 @@ from holdfast.bookings.api import (
     resources,
     users,
 )
-from holdfast.bookings.api.body_limit import BodyLimit
-from holdfast.bookings.api.client_in_logs import ClientInLogs
+from holdfast.bookings.api.body_limit import BodyLimitMiddleware
 from holdfast.bookings.api.errors import PROBLEM_HANDLERS, PROBLEM_RESPONSES
-from holdfast.bookings.api.security_headers import SecurityHeaders
+from holdfast.bookings.api.log_context import LogContextMiddleware
+from holdfast.bookings.api.security_headers import SecurityHeadersMiddleware
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.rate_limits import RateLimiter
-from holdfast.observability.tracing import NoPropagation, configure_tracing
+from holdfast.observability.tracing import NoOpPropagator, configure_tracing
+
+# In bytes. The largest legitimate body, a location with a week of opening hours, is about a
+# kilobyte. Without a limit, a client could make the API buffer gigabytes before validation.
+MAX_BODY_SIZE = 16 * 1024
+# How long a request waits to connect to the database, or for a free connection from the pool.
+DATABASE_WAIT = timedelta(seconds=5)
+# Upper bound on each SQL statement, including the time it waits for locks.
+STATEMENT_TIMEOUT = timedelta(seconds=10)
 
 
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
     settings = settings or ApiSettings()
     tracer_provider = configure_tracing()
-    # Requests come from anywhere, so each starts a trace of its own. Continuing a trace its
-    # client named would let the client switch tracing off for all the request sets off, or send
-    # state of its own, in a tracestate header, along with it into every service.
-    propagate.set_global_textmap(NoPropagation())
+    # Ignore incoming trace headers: an untrusted client could use them to disable sampling or to
+    # inject tracestate that would propagate to every service.
+    propagate.set_global_textmap(NoOpPropagator())
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_async_engine(
             str(settings.database_url),
-            # A statement's error never carries the values bound to it, such as password hashes.
+            # Keeps SQLAlchemy from listing the bound values, such as password hashes, in its
+            # errors, which reach the log. A logged traceback can still quote some of them: the
+            # DETAIL line of a constraint violation contains values of the row.
             hide_parameters=True,
-            # While the database is away, stuck or slow, a request fails within seconds as a 503
-            # its client can retry, instead of waiting minutes for a 500.
+            # While the database is unavailable or slow, these limits make a request fail within
+            # seconds with a 503 that the client can retry.
             pool_timeout=DATABASE_WAIT.total_seconds(),
             connect_args={
                 "timeout": DATABASE_WAIT.total_seconds(),
-                # For a server fallen silent: a little longer than it would take to cancel.
+                # For a server that stops responding. Longer than STATEMENT_TIMEOUT, so that
+                # Postgres normally cancels a slow statement first.
                 "command_timeout": (STATEMENT_TIMEOUT + DATABASE_WAIT).total_seconds(),
                 "server_settings": {
                     "statement_timeout": f"{STATEMENT_TIMEOUT // timedelta(milliseconds=1)}ms"
@@ -66,31 +75,30 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         await rate_limiter.close()
         await engine.dispose()
         if tracer_provider is not None:
-            # Now, while uvicorn shuts down: unless it runs as PID 1, the signal it raises again
-            # once it has stopped ends the process before the provider's own flush at exit.
+            # uvicorn re-raises the shutdown signal after stopping, which can end the process before
+            # the provider's atexit flush, so flush here.
             await asyncio.to_thread(tracer_provider.force_flush)
 
     app = FastAPI(
         title="Holdfast",
-        summary="Multi-tenant booking for shared spaces that never double-books.",
+        summary="A multi-tenant booking platform for shared workspaces.",
         version=metadata.version("holdfast-bookings"),
         lifespan=lifespan,
         exception_handlers=PROBLEM_HANDLERS,
         responses=PROBLEM_RESPONSES,
-        # FastAPI's own tracing gives each request a span, which everything the request queues or
-        # sends continues. Its spans for each step inside a request, such as resolving
-        # dependencies, would only crowd the trace.
-        telemetry={"operation_spans": False, "exclude": _is_a_health_check},
-        # FastAPI's own pages are off: the documentation router serves Swagger UI under a content
-        # security policy of its own, and ReDoc would load more code from elsewhere.
+        # Each request gets one span, whose trace its jobs and messages continue. FastAPI's extra
+        # spans, such as those for resolving dependencies, would only clutter the trace.
+        telemetry={"operation_spans": False, "exclude": _is_health_check},
+        # The documentation router serves /docs with its own content security policy. Redoc is off,
+        # because it would load more third-party code.
         docs_url=None,
         redoc_url=None,
     )
-    app.add_middleware(BodyLimit, max_size=MAX_BODY_SIZE)
-    # Outside the body limit, so that it adds its headers to the body limit's 413s too.
-    app.add_middleware(SecurityHeaders)
-    # Added last, so it is outermost and every line of every request names its client.
-    app.add_middleware(ClientInLogs)
+    app.add_middleware(BodyLimitMiddleware, max_size=MAX_BODY_SIZE)
+    # Added after the body limit, and so outside it, to cover the limit's 413 responses too.
+    app.add_middleware(SecurityHeadersMiddleware)
+    # Added last, so it is the outermost: every log line of a request names the client.
+    app.add_middleware(LogContextMiddleware)
     app.state.settings = settings
     for router in (
         health.router,
@@ -107,16 +115,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     return app
 
 
-MAX_BODY_SIZE = 16 * 1024
-"""The largest request body the API reads, in bytes. The largest real one, a location with a week
-of opening hours, is about a kilobyte; without a limit, a client could make the API buffer
-gigabytes before anything checks them."""
-DATABASE_WAIT = timedelta(seconds=5)
-"""How long a request waits to connect to the database, or for one of the pool's connections."""
-STATEMENT_TIMEOUT = timedelta(seconds=10)
-"""How long Postgres lets one of the API's statements run, waiting for locks included."""
+def _is_health_check(scope: MutableMapping[str, Any]) -> bool:
+    """Return whether the request is a health check.
 
-
-def _is_a_health_check(scope: MutableMapping[str, Any]) -> bool:
-    """Health checks never stop, and their traces would only bury the rest."""
+    Health checks are not traced, because their number would make the other traces hard to find.
+    """
     return bool(scope.get("path") == "/health")

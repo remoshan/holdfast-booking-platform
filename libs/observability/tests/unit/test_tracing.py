@@ -1,12 +1,15 @@
-"""Where a service process sends its traces, as its environment says or nowhere, and a propagator
-that continues no trace from outside."""
+"""Unit tests of the tracer configuration and the propagator that ignores incoming traces."""
 
 import pytest
 from opentelemetry import baggage
 from opentelemetry.context import Context
+from opentelemetry.sdk.environment_variables import (
+    OTEL_EXPORTER_OTLP_ENDPOINT,
+    OTEL_SERVICE_NAME,
+)
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from holdfast.observability.tracing import ENDPOINT, NoPropagation, tracer_provider
+from holdfast.observability.tracing import NoOpPropagator, create_tracer_provider
 
 A_TRACE = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
@@ -14,18 +17,18 @@ A_TRACE = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 def test_a_process_whose_environment_names_no_endpoint_traces_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(ENDPOINT, raising=False)
+    monkeypatch.delenv(OTEL_EXPORTER_OTLP_ENDPOINT, raising=False)
 
-    assert tracer_provider() is None
+    assert create_tracer_provider() is None
 
 
 def test_a_process_sends_its_spans_as_the_service_its_environment_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(ENDPOINT, "http://jaeger:4318")
-    monkeypatch.setenv("OTEL_SERVICE_NAME", "bookings-api")
+    monkeypatch.setenv(OTEL_EXPORTER_OTLP_ENDPOINT, "http://jaeger:4318")
+    monkeypatch.setenv(OTEL_SERVICE_NAME, "bookings-api")
 
-    provider = tracer_provider()
+    provider = create_tracer_provider()
 
     assert provider is not None
     try:
@@ -34,14 +37,14 @@ def test_a_process_sends_its_spans_as_the_service_its_environment_names(
         provider.shutdown()
 
 
-def test_no_propagation_reads_no_trace_and_writes_none() -> None:
-    """The context it reads is empty but usable: the spans after it start traces of their own."""
-    read = NoPropagation().extract({"traceparent": A_TRACE, "baggage": "added.by=anyone"})
-    in_hand = baggage.set_baggage(
+def test_the_no_op_propagator_reads_no_trace_and_writes_none() -> None:
+    """The extracted context is empty but not None, so spans started with it begin new traces."""
+    read = NoOpPropagator().extract({"traceparent": A_TRACE, "baggage": "added.by=anyone"})
+    current = baggage.set_baggage(
         "added.by", "anyone", TraceContextTextMapPropagator().extract({"traceparent": A_TRACE})
     )
     written: dict[str, str] = {}
-    NoPropagation().inject(written, in_hand)
+    NoOpPropagator().inject(written, current)
 
     assert read == Context()
     assert written == {}

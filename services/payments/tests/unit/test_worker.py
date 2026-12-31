@@ -1,5 +1,4 @@
-"""What the payments service's worker runs. Running it for real is tested with the integration
-suite, which has a broker and a database."""
+"""Unit test of the arguments that the payments worker passes to the messaging library."""
 
 import asyncio
 from datetime import timedelta
@@ -16,7 +15,7 @@ from holdfast.payments.handlers import PROVIDER_TIMEOUT
 from holdfast.payments.messages import CHARGE_BOOKING, REFUND_BOOKING
 
 
-def test_the_worker_takes_both_commands_and_waits_on_the_provider_as_configured(
+def test_the_worker_handles_both_commands_with_the_configured_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     passed: dict[str, Any] = {}
@@ -44,6 +43,6 @@ def test_the_worker_takes_both_commands_and_waits_on_the_provider_as_configured(
         True,
     )
     assert (provider.delay, provider.failure_rate) == (timedelta(seconds=2), 0.25)
-    # Postgres must not end a session whose job is still waiting on the provider.
-    assert passed["longest_job"] == PROVIDER_TIMEOUT
-    assert idle_in_transaction_limit(passed["longest_job"]) > PROVIDER_TIMEOUT
+    # Postgres must not end a session while its job waits for the provider.
+    assert passed["longest_external_wait"] == PROVIDER_TIMEOUT
+    assert idle_in_transaction_limit(passed["longest_external_wait"]) > PROVIDER_TIMEOUT

@@ -31,10 +31,9 @@ async def fetch_sorted_page[RecordT, EntityT](
     limit: int,
     to_entity: Callable[[RecordT], EntityT],
 ) -> Page[EntityT]:
-    """Return the first `limit` rows of a sorted query; the next page continues after the key
-    of the last one.
+    """Return the first `limit` rows of a sorted query. The next page starts after the last key.
 
-    One extra row is fetched to learn whether another page exists without a COUNT query.
+    Fetching one extra row shows whether there is another page and avoids a COUNT query.
     """
     records = (await session.scalars(sorted_query.limit(limit + 1))).all()
     page = records[:limit]

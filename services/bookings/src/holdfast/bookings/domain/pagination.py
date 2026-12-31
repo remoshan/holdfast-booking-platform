@@ -8,5 +8,5 @@ from uuid import UUID
 @dataclass(frozen=True, slots=True)
 class Page[T]:
     items: Sequence[T]
+    # The key after which the next page continues, or None on the last page.
     next_after: UUID | None
-    """The key the next page continues after, or None on the last page."""

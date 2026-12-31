@@ -1,4 +1,4 @@
-"""Create the ledger, the simulated provider's books, and the job queue, inbox and outbox.
+"""Create the ledger, the provider's charges, and the job queue, inbox and outbox.
 
 Revision ID: 0001
 Revises:
@@ -18,8 +18,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # The messaging library's tables, written out in full so this migration never changes when
-    # the library does.
+    # Written out in full, so that later changes to the messaging library do not alter this
+    # migration.
     op.create_table(
         "jobs",
         sa.Column("id", sa.Uuid(), server_default=sa.func.uuidv7(), nullable=False),
@@ -90,8 +90,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # The ledger and the provider's books go with their tables: never undo this on a database
-    # that holds charges.
+    # Deletes the ledger and the provider's charges. Never run this on a database that contains
+    # charges.
     op.drop_table("provider_charges")
     op.drop_table("charges")
     op.drop_table("outbox")

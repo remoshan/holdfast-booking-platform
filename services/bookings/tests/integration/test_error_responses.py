@@ -4,29 +4,25 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, InterfaceError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from holdfast.bookings import main
 from holdfast.bookings.api.security_headers import SECURITY_HEADERS
 from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.security import issue_access_token
-from holdfast.bookings.main import create_app
+from holdfast.bookings.repositories import organisations
+from tests.support import JWT_SECRET, Json
 
 pytestmark = pytest.mark.anyio
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 JSON_BODY = {"Content-Type": "application/json"}
-
-type Json = dict[str, Any]
 
 
 async def test_unknown_route_returns_a_problem(client: AsyncClient) -> None:
@@ -68,7 +64,7 @@ async def test_validation_problems_point_at_each_invalid_input(client: AsyncClie
 async def test_a_body_that_is_not_json_is_pointed_at_as_a_whole(
     anonymous_client: AsyncClient,
 ) -> None:
-    """How far the parser read is no place in the body that a JSON pointer could name."""
+    """The parser reports an offset into the body, which a JSON pointer cannot express."""
     response = await anonymous_client.post("/auth/login", content=b'{"email": }', headers=JSON_BODY)
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -103,9 +99,10 @@ async def test_an_unexpected_error_is_logged_and_hidden_behind_a_500_with_the_se
 async def test_validation_problems_repeat_no_value_from_the_body(
     anonymous_client: AsyncClient, client: AsyncClient, organisation: Json, location_request: Json
 ) -> None:
-    """ADR-0004: a validation problem points at each invalid input and repeats no value from the
-    body, since it could be a secret typed into the wrong field. Pydantic's own messages would
-    repeat a time zone, or a part of an email address."""
+    """A value could be a secret typed into the wrong field, so the response must not repeat it.
+
+    Pydantic's own messages would repeat a time zone or a part of an email address.
+    """
     registration = await anonymous_client.post(
         "/auth/register",
         json={"email": "ada@hunter2" + chr(0xA9) + "secret.com", "password": "a long passphrase"},
@@ -130,8 +127,10 @@ async def test_validation_problems_repeat_no_value_from_the_body(
 async def test_a_body_over_16_kib_is_refused_as_soon_as_it_is_too_long(
     anonymous_client: AsyncClient,
 ) -> None:
-    """Refused before any route runs when the request announces its length, and once 16 KiB have
-    arrived when it streams in, without reading the rest. Either way, as a problem."""
+    """A declared length is checked before any route runs, and a streamed body as it arrives.
+
+    The rest of a streamed body is not read once it exceeds the limit.
+    """
     sent: list[bytes] = []
 
     async def stream() -> AsyncIterator[bytes]:
@@ -158,7 +157,7 @@ async def test_a_body_over_16_kib_is_refused_as_soon_as_it_is_too_long(
 async def test_a_route_that_reads_no_body_does_not_run_for_one_over_16_kib(
     client: AsyncClient, organisation: Json, location: Json
 ) -> None:
-    """A DELETE reads no body, so only refusing the request before it is routed stops it."""
+    """The route ignores the body, so only a check before routing can stop the request."""
     path = f"/organisations/{organisation['id']}/locations/{location['id']}"
 
     response = await client.request(
@@ -169,7 +168,7 @@ async def test_a_route_that_reads_no_body_does_not_run_for_one_over_16_kib(
     assert (await client.get(path)).status_code == status.HTTP_200_OK
 
 
-async def test_requests_fail_fast_with_503_while_the_database_is_away(
+async def test_requests_fail_fast_with_503_while_the_database_is_unreachable(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Nothing listens on port 1, so every connection is refused.
@@ -183,13 +182,15 @@ async def test_requests_fail_fast_with_503_while_the_database_is_away(
     assert _logged_problems(caplog) == ["WARNING"]
 
 
-async def test_a_database_that_never_answers_fails_requests_within_the_wait(
+async def test_requests_fail_within_the_timeout_if_the_database_never_responds(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A server that takes the connection and never answers, as behind a route that drops its
-    packets: without a wait of its own, a request would hang for a minute."""
+    """The connection opens, but the server never answers, as when a network drops packets.
+
+    Without DATABASE_WAIT, the request would block for a minute, asyncpg's default timeout.
+    """
     monkeypatch.setattr(main, "DATABASE_WAIT", timedelta(milliseconds=500))
-    # It listens, so a connection is made, but it never accepts one, so nothing ever answers.
+    # The kernel completes the connection, but the socket never accepts it, so nothing answers.
     with socket.create_server(("127.0.0.1", 0)) as silent:
         port = silent.getsockname()[1]
         app = _app_with_database_at(f"postgresql+asyncpg://holdfast:holdfast@127.0.0.1:{port}/x")
@@ -206,39 +207,34 @@ async def test_a_database_that_never_answers_fails_requests_within_the_wait(
 
 
 @pytest.fixture
-def short_statements(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Postgres cancels the API's statements after half a second."""
+def short_statement_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make Postgres cancel the API's statements after half a second."""
     monkeypatch.setattr(main, "STATEMENT_TIMEOUT", timedelta(milliseconds=500))
 
 
-# Before the app fixture, which reads the timeout as the app starts.
-@pytest.mark.usefixtures("short_statements")
-async def test_a_statement_kept_waiting_is_cancelled_and_answered_with_503(
-    client: AsyncClient, organisation: Json, database_url: str, caplog: pytest.LogCaptureFixture
+# Runs before the app fixture, which reads the timeout when the app starts.
+@pytest.mark.usefixtures("short_statement_timeout")
+async def test_a_blocked_statement_is_cancelled_and_returns_503(
+    app: FastAPI, client: AsyncClient, organisation: Json, caplog: pytest.LogCaptureFixture
 ) -> None:
-    engine = create_async_engine(database_url)
-    async with engine.connect() as connection:
-        await connection.execute(
-            text("SELECT FROM organisations WHERE id = :id FOR UPDATE"), {"id": organisation["id"]}
-        )
+    async with app.state.sessions() as session, session.begin():
+        await organisations.lock(session, UUID(organisation["id"]))
         response = await client.put(
             f"/organisations/{organisation['id']}",
             json={"name": "Renamed while locked", "slug": organisation["slug"]},
         )
-        await connection.rollback()
-    await engine.dispose()
 
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
     assert response.headers["Retry-After"] == "5"
     assert _logged_problems(caplog) == ["WARNING"]
-    # Postgres cancelled it, rather than the client giving up some seconds later.
+    # Postgres cancelled the statement; the client did not time out.
     assert "statement timeout" in caplog.text
-    # The statement's values stay out of the error, and so out of the log.
+    # The statement's parameters must not reach the log.
     assert "Renamed while locked" not in caplog.text
 
 
 class _PostgresError(Exception):
-    """What asyncpg raises for an error Postgres reports, with its SQLSTATE."""
+    """An error with a SQLSTATE, as asyncpg raises for an error that Postgres reports."""
 
     def __init__(self, sqlstate: str) -> None:
         super().__init__(f"SQLSTATE {sqlstate}")
@@ -250,7 +246,7 @@ class _PostgresError(Exception):
     [
         PoolTimeoutError(),
         TimeoutError(),
-        DBAPIError("SELECT 1", None, Exception("gone"), connection_invalidated=True),
+        DBAPIError("SELECT 1", None, Exception("connection lost"), connection_invalidated=True),
         DBAPIError("SELECT 1", None, _PostgresError("08006")),
         DBAPIError("SELECT 1", None, _PostgresError("53300")),
         DBAPIError("SELECT 1", None, _PostgresError("57014")),
@@ -258,13 +254,13 @@ class _PostgresError(Exception):
     ids=[
         "no pooled connection in time",
         "no connection in time",
-        "connection gone",
+        "connection lost",
         "connection failure",
         "too many connections",
         "statement cancelled",
     ],
 )
-async def test_a_database_that_cannot_serve_makes_a_503(
+async def test_an_unavailable_database_returns_503(
     error: Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
     async with _client_of(_app_failing_with(error), raise_app_exceptions=False) as client:
@@ -281,13 +277,15 @@ async def test_a_database_that_cannot_serve_makes_a_503(
         DBAPIError("SELECT 1", None, _PostgresError("42P01")),
         InterfaceError("SELECT 1", None, Exception("unsupported authentication method")),
     ],
-    ids=["a constraint no repository maps", "a table that is missing", "a client misconfigured"],
+    ids=["a constraint no repository maps", "a missing table", "a misconfigured client"],
 )
-async def test_any_other_database_error_is_a_bug_that_reaches_the_server(
+async def test_any_other_database_error_is_logged_and_raised_again(
     error: Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """It ends as a 500 with its traceback in the log, and goes on to the server, which reports
-    it again and marks the request's span with its type."""
+    """The error is logged with its traceback and raised again after the 500 response.
+
+    The server then reports it as well, and the request's span records its type.
+    """
     async with _client_of(_app_failing_with(error)) as client:
         with pytest.raises(type(error)):
             await client.get("/fail")
@@ -310,14 +308,11 @@ def _client_of(app: FastAPI, *, raise_app_exceptions: bool = True) -> AsyncClien
     return AsyncClient(transport=transport, base_url="http://test")
 
 
-SECRET = "a-secret-used-only-by-the-test-suite"
-
-
 def _app_with_database_at(database_url: str) -> FastAPI:
-    return create_app(
+    return main.create_app(
         ApiSettings(
             database_url=database_url,
-            jwt_secret=SECRET,
+            jwt_secret=JWT_SECRET,
             redis_url="redis://127.0.0.1:1/0",
             public_url="http://test",
         )
@@ -326,16 +321,10 @@ def _app_with_database_at(database_url: str) -> FastAPI:
 
 @asynccontextmanager
 async def _signed_in(app: FastAPI) -> AsyncIterator[AsyncClient]:
-    """A client of the running app, signed in as someone it never needs to look up."""
-    token = issue_access_token(uuid4(), SECRET, datetime.now(UTC))
-    async with (
-        app.router.lifespan_context(app),
-        AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {token}"},
-        ) as client,
-    ):
+    """Yield a client of the running app, signed in as a user that does not exist."""
+    token = issue_access_token(uuid4(), JWT_SECRET, datetime.now(UTC))
+    async with app.router.lifespan_context(app), _client_of(app) as client:
+        client.headers["Authorization"] = f"Bearer {token}"
         yield client
 
 

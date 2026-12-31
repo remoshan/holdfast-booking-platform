@@ -1,7 +1,4 @@
-"""The outbox and its relay against real Postgres and RabbitMQ: a message exists only if its
-transaction commits, it leaves in its envelope, as sent by the relay's user, once RabbitMQ has it, a
-relay that loses its commit publishes it again, a message no queue takes waits without holding back
-the rest, and a broker that stops answering cannot hold a page."""
+"""Tests of the outbox and its relay against real Postgres and RabbitMQ."""
 
 import asyncio
 import logging
@@ -21,12 +18,12 @@ from holdfast.messaging.records import OutboxRecord
 from tests.support import (
     SENDER,
     WAIT_SECONDS,
-    Count,
     FaultyLink,
     Ping,
     Sessions,
     StoredJobs,
     count_received,
+    count_waiting,
     declare_queue,
     relay_once,
     take_all,
@@ -36,7 +33,7 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_a_message_is_sent_only_if_its_transaction_commits(
-    sessions: Sessions, rabbitmq_url: str, queue: str, outbox_rows: Count
+    sessions: Sessions, rabbitmq_url: str, queue: str
 ) -> None:
     async with sessions() as session:
         await session.begin()
@@ -55,7 +52,7 @@ async def test_a_message_is_sent_only_if_its_transaction_commits(
     assert message.user_id == SENDER
     assert message.content_type == "application/json"
     assert message.delivery_mode == DeliveryMode.PERSISTENT
-    assert await outbox_rows() == 0
+    assert await count_waiting(sessions) == 0
 
 
 async def test_a_message_published_again_after_its_relay_lost_its_commit_is_received_once(
@@ -63,11 +60,12 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     rabbitmq_url: str,
     queue: str,
     stored_jobs: StoredJobs,
-    outbox_rows: Count,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RabbitMQ confirmed the message, but the relay died before deleting its row: the row stays,
-    the next pass publishes it again, and the receiver drops the copy."""
+    """The relay fails after RabbitMQ has confirmed the message and before it deletes the row.
+
+    The next pass publishes the message again, and the receiver drops the duplicate.
+    """
     real_publish = outbox._publish
     commit_lost = False
 
@@ -86,7 +84,7 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
 
     with pytest.raises(ConnectionError):
         await relay_once(sessions, rabbitmq_url)
-    rows_after_the_lost_commit = await outbox_rows()
+    rows_after_the_lost_commit = await count_waiting(sessions)
     await relay_once(sessions, rabbitmq_url)
     copies = await take_all(rabbitmq_url, queue)
     for copy in copies:
@@ -98,18 +96,18 @@ async def test_a_message_published_again_after_its_relay_lost_its_commit_is_rece
     assert len({copy.message_id for copy in copies}) == 1
     assert [job.payload["data"] for job in await stored_jobs()] == [{"number": 1}]
     assert await count_received(sessions) == 1
-    assert await outbox_rows() == 0
+    assert await count_waiting(sessions) == 0
 
 
-async def test_a_confirm_that_aiormq_gave_up_on_rolls_the_page_back_as_a_lost_connection(
+async def test_a_confirmation_cancelled_by_aiormq_rolls_the_page_back_as_a_lost_connection(
     sessions: Sessions,
     rabbitmq_url: str,
-    outbox_rows: Count,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """aiormq fails a publish waiting for its confirm with CancelledError when it gives up on the
-    connection. The relay reports that as the lost connection it is, so its caller connects
-    again."""
+    """When aiormq gives up on a connection, it fails the pending confirms with CancelledError.
+
+    The relay raises ConnectionError instead, so that its caller reconnects.
+    """
 
     async def give_up(exchange: AbstractExchange, row: OutboxRecord, sender: str | None) -> None:
         raise asyncio.CancelledError
@@ -121,18 +119,19 @@ async def test_a_confirm_that_aiormq_gave_up_on_rolls_the_page_back_as_a_lost_co
     with pytest.raises(ConnectionError):
         await relay_once(sessions, rabbitmq_url)
 
-    assert await outbox_rows() == 1
+    assert await count_waiting(sessions) == 1
 
 
-async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
+async def test_unroutable_messages_wait_without_holding_back_the_others(
     sessions: Sessions,
     rabbitmq_url: str,
     queue: str,
-    outbox_rows: Count,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Three messages of a type nothing is bound to fill more than a page ahead of one that is
-    routed. The relay pages past them, and they go out once a queue takes their type."""
+    """Three messages of an unbound type fill more than a page ahead of one that can be routed.
+
+    The relay pages past them, and publishes them once a queue is bound to their type.
+    """
     monkeypatch.setattr(outbox, "PAGE_SIZE", 2)
     async with sessions() as session, session.begin():
         for number in range(3):
@@ -141,7 +140,7 @@ async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
 
     first_pass = await relay_once(sessions, rabbitmq_url)
     routed_at_once = await take_all(rabbitmq_url, queue)
-    waiting = await outbox_rows()
+    waiting = await count_waiting(sessions)
     await declare_queue(rabbitmq_url, queue, "test.unbound")
     second_pass = await relay_once(sessions, rabbitmq_url)
     routed_later = await take_all(rabbitmq_url, queue)
@@ -149,7 +148,7 @@ async def test_messages_no_queue_takes_wait_without_holding_back_the_rest(
     assert (first_pass, waiting, second_pass) == (1, 3, 3)
     assert _numbers(routed_at_once) == [3]
     assert sorted(_numbers(routed_later)) == [0, 1, 2]
-    assert await outbox_rows() == 0
+    assert await count_waiting(sessions) == 0
 
 
 @pytest.mark.parametrize(
@@ -159,13 +158,14 @@ async def test_a_relay_logged_in_as_another_service_leaves_its_messages_waiting(
     sessions: Sessions,
     rabbitmq_url: str,
     queue: str,
-    outbox_rows: Count,
     caplog: pytest.LogCaptureFixture,
     sender: str | None,
     named: str,
 ) -> None:
-    """Every receiver would keep them as dead jobs, which no replay lets in, so they wait until the
-    relay logs in as the service that sends them."""
+    """Receivers would store the messages as dead jobs that fail on every replay.
+
+    The messages wait in the outbox until the relay logs in as the service that sends them.
+    """
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
 
@@ -174,7 +174,7 @@ async def test_a_relay_logged_in_as_another_service_leaves_its_messages_waiting(
         published = await relay(sessions, exchange, sender, asyncio.Event())
 
     assert published == 0
-    assert await outbox_rows() == 1
+    assert await count_waiting(sessions) == 1
     assert await take_all(rabbitmq_url, queue) == []
     assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
         (
@@ -185,28 +185,26 @@ async def test_a_relay_logged_in_as_another_service_leaves_its_messages_waiting(
     ]
 
 
-async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_its_timeout(
+async def test_a_page_sent_to_an_unresponsive_broker_rolls_back_within_its_timeout(
     sessions: Sessions,
     rabbitmq_url: str,
-    rabbitmq_url_through: str,
+    rabbitmq_link_url: str,
     rabbitmq_link: FaultyLink,
     queue: str,
-    outbox_rows: Count,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without a timeout, the page would wait for the confirms, and hold its rows' locks and an
-    open transaction, for as long as the broker stayed silent."""
+    """Without the timeout, a silent broker would keep the transaction open and its rows locked."""
     monkeypatch.setattr(outbox, "PUBLISH_TIMEOUT", timedelta(seconds=0.5))
     async with sessions() as session, session.begin():
         await publish(session, "test.ping", Ping(number=1))
 
-    async with await aio_pika.connect(rabbitmq_url_through) as connection:
+    async with await aio_pika.connect(rabbitmq_link_url) as connection:
         exchange = await get_exchange(await connection.channel(on_return_raises=True))
         rabbitmq_link.stall()
         async with asyncio.timeout(WAIT_SECONDS):
             with pytest.raises(TimeoutError):
                 await relay(sessions, exchange, SENDER, asyncio.Event())
-        rows_while_silent = await outbox_rows()
+        rows_while_silent = await count_waiting(sessions)
         open_transactions = await _idle_in_transaction(sessions)
         rabbitmq_link.restore()
     published_later = await relay_once(sessions, rabbitmq_url)
@@ -214,7 +212,7 @@ async def test_a_page_sent_to_a_broker_that_stopped_answering_rolls_back_within_
     assert (rows_while_silent, open_transactions) == (1, 0)
     assert published_later == 1
     assert _numbers(await take_all(rabbitmq_url, queue))[-1:] == [1]
-    assert await outbox_rows() == 0
+    assert await count_waiting(sessions) == 0
 
 
 def _numbers(messages: list[AbstractIncomingMessage]) -> list[int]:

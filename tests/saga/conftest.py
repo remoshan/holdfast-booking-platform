@@ -1,7 +1,9 @@
-"""Fixtures for the failure-injection suite: for the whole run, one Postgres holding a database for
-each service, with the service's roles and migrated by its own migrations, a RabbitMQ broker with
-Compose's users, a Mailpit mail catcher and a Redis for the API's rate limits; and for each test,
-the system itself, started fresh and emptied afterwards, with a booker to drive it."""
+"""Fixtures for the suite that runs the three services together and injects failures.
+
+One PostgreSQL server with a database per service, RabbitMQ, Redis and Mailpit run for the
+whole session. The `system` fixture starts the services anew for each test and deletes all
+their data afterwards.
+"""
 
 import asyncio
 import re
@@ -23,6 +25,7 @@ from faults import ProviderFaults
 from holdfast.bookings.core import rate_limits, security
 from holdfast.bookings.domain import bookings
 from holdfast.messaging import inbox, jobs, worker
+from holdfast.payments import handlers
 from system import (
     BROKER_DEFINITIONS,
     RABBITMQ_CONFIG,
@@ -35,7 +38,7 @@ from system import (
 
 SERVICES_FOLDER = Path(__file__).parents[2] / "services"
 POSTGRES_ROLES = Path(__file__).parents[2] / "deploy" / "postgres" / "roles.sql"
-# The images Compose runs, digests included, so that the suite tests exactly them.
+# The images that Compose runs, digests included, so that the suite tests the same versions.
 COMPOSE = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8")
 [POSTGRES_IMAGE] = set(re.findall(r"image: (postgres:\S+)", COMPOSE))
 [RABBITMQ_IMAGE] = set(re.findall(r"image: (rabbitmq:\S+)", COMPOSE))
@@ -44,37 +47,44 @@ COMPOSE = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8
 RABBITMQ_PORT, SMTP_PORT, MAIL_API_PORT = 5672, 1025, 8025
 QUICK = timedelta(seconds=0.05)
 SHORT_HOLD = timedelta(seconds=1)
+SHORT_PROVIDER_TIMEOUT = timedelta(seconds=0.5)
 
 
 @pytest.fixture(scope="module")
 def anyio_backend() -> tuple[str, dict[str, object]]:
-    """Every test runs on a selector event loop, the kind the services run on in their Linux
-    containers. On Windows, asyncio's default proactor loop raises from socket.shutdown when it
-    closes a connection whose other end has reset it, and so never tells the server that accepted
-    the connection it has closed: the link to the broker would wait for it for ever."""
+    """The selector event loop, which the services use in their Linux containers.
+
+    On Windows, asyncio's default proactor loop raises from socket.shutdown when it closes a
+    connection that the peer has reset, and never detaches the connection from its server.
+    FaultyLink's wait_closed() would then never return.
+    """
     return "asyncio", {"loop_factory": asyncio.SelectorEventLoop}
 
 
 @pytest.fixture(autouse=True)
 def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Argon2's production settings make each sign-up take a noticeable moment, by design."""
+    """Hash passwords with the cheapest Argon2 settings: the production ones are slow by design."""
     cheapest = PasswordHasher.from_parameters(profiles.CHEAPEST)
     monkeypatch.setattr(security, "_password_hasher", cheapest)
 
 
 @pytest.fixture(autouse=True)
-def patient_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production gives Redis half a second, and refuses a login it cannot count in time. A first
-    connection through Docker on a busy machine can take longer, which would fail a test for
-    the machine's sake, so the suite gives Redis a few seconds."""
+def generous_redis_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow Redis 5 seconds instead of 0.5.
+
+    A first connection through Docker on a busy machine can exceed the production timeout, and
+    logins would then be refused.
+    """
     monkeypatch.setattr(rate_limits, "REDIS_TIMEOUT", timedelta(seconds=5))
 
 
 @pytest.fixture(autouse=True)
 def quick_loops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The workers wait a second or more between polls and reconnections, and half a minute
-    before a first retry, for production's sake. The suite waits for what they do, so it shortens
-    the waits; each retry still waits twice as long as the one before."""
+    """Shorten the waits of the workers' loops and the delay before a first retry.
+
+    In production, the loops wait at least a second, and a first retry waits 30 seconds. The
+    retry delay doubles after every failure here as well.
+    """
     monkeypatch.setattr(worker, "POLL_INTERVAL", QUICK)
     monkeypatch.setattr(worker, "RECONNECT_DELAY", QUICK)
     monkeypatch.setattr(inbox, "STORE_RETRY_INTERVAL", QUICK)
@@ -83,15 +93,25 @@ def quick_loops(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def short_holds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Holds that run out a second after booking, for the tests that need one to run out. A test
-    that sets no hold of its own keeps the ten-minute one, longer than any test."""
+    """Make holds expire after one second, for the tests that need an expiry.
+
+    The default of ten minutes is longer than any test.
+    """
     monkeypatch.setattr(bookings, "HOLD_DURATION", SHORT_HOLD)
+
+
+@pytest.fixture
+def short_provider_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make calls to the provider time out after half a second, for the tests of the slow card."""
+    monkeypatch.setattr(handlers, "PROVIDER_TIMEOUT", SHORT_PROVIDER_TIMEOUT)
 
 
 @pytest.fixture(scope="session")
 def database_urls() -> Iterator[dict[Service, str]]:
-    """Each service's database, as its processes connect to it: as the role deploy/postgres gives
-    them, which may only read and write rows. The database's owner migrates it."""
+    """The URL of each service's database for its app role, which can only read and write rows.
+
+    One server holds the three databases. The owner role migrates each of them.
+    """
     container = (
         PostgresContainer(POSTGRES_IMAGE, driver="asyncpg")
         .with_volume_mapping(POSTGRES_ROLES, "/roles.sql")
@@ -109,13 +129,13 @@ def database_urls() -> Iterator[dict[Service, str]]:
 
 
 def _as_role(role: str, service: Service, server: URL) -> str:
-    """The URL of a service's database for its owner or its app role, whose password is its name."""
+    """Return the database URL for a role, "owner" or "app", whose password is the same word."""
     url = server.set(database=service, username=f"{service}_{role}", password=role)
     return url.render_as_string(hide_password=False)
 
 
 def _create_database(postgres: PostgresContainer, name: str) -> None:
-    """Create a database with its roles, as the image does for the one it is told to create."""
+    """Create a database and its roles, as the image's entrypoint does for its default database."""
     superuser = f"--username={postgres.username}"
     for client in (
         ["createdb", superuser, name],
@@ -127,8 +147,7 @@ def _create_database(postgres: PostgresContainer, name: str) -> None:
 
 @pytest.fixture(scope="session")
 def rabbitmq() -> Iterator[DockerContainer]:
-    """The broker, with Compose's users, the administrator and a user for each service allowed
-    only what the service does, and its caps on every client."""
+    """The broker with Compose's users, permissions and limits."""
     container = (
         DockerContainer(RABBITMQ_IMAGE)
         .with_volume_mapping(RABBITMQ_CONFIG / "definitions.json", BROKER_DEFINITIONS)

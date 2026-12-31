@@ -1,9 +1,15 @@
-"""What the library's tests share besides fixtures: a link that fails on demand, a worker to run and
-a way to wait for it, and what it takes to look into the broker's queues and the library's
-tables."""
+"""Helpers of the messaging library's tests: a faulty TCP proxy, workers, and queries."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+    Sized,
+)
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
 from typing import Any, Self
@@ -16,33 +22,32 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from holdfast.messaging.jobs import Handler, Payload
 from holdfast.messaging.outbox import get_exchange, relay
-from holdfast.messaging.records import JobRecord, ReceivedMessageRecord
-from holdfast.messaging.worker import DailyTask, Messaging, run_worker
+from holdfast.messaging.records import JobRecord, OutboxRecord, ReceivedMessageRecord
+from holdfast.messaging.worker import DailyTask, MessagingConfig, run_worker
 
+# The longest a test waits for a condition that should hold almost immediately.
 WAIT_SECONDS = 10
-"""How long a test waits for something that should happen almost at once."""
+# The RabbitMQ user that the tests log in as. It is the sender of the test.* message types.
 SENDER = "test"
-"""The RabbitMQ user the suites log in as, which sends the test.* messages they publish, as a
-service sends the types its name begins."""
-NO_MESSAGES = Messaging("", "", {}, publishes=False)
-"""Neither sends nor receives messages, so its worker needs no broker."""
+# Neither sends nor receives messages, so its worker needs no broker.
+NO_MESSAGES = MessagingConfig("", "", {}, publishes=False)
 
 type Sessions = async_sessionmaker[AsyncSession]
 type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
-type Count = Callable[[], Awaitable[int]]
 type Worker = Callable[[asyncio.Event], Coroutine[Any, Any, None]]
 
 
 class Ping(BaseModel):
-    """The data of the messages the suites publish."""
+    """The data of the messages the tests publish."""
 
     number: int
 
 
 class FaultyLink:
-    """A TCP proxy in front of a server. Code under test connects through it, and the test can then
-    cut every connection, as when the server goes down, or stall them, as when it stops answering,
-    and later restore the link."""
+    """A TCP proxy in front of a server, whose connections a test can cut or stall.
+
+    cut() acts like a server that goes down, stall() like one that stops answering.
+    """
 
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
@@ -50,8 +55,8 @@ class FaultyLink:
         self._flowing = asyncio.Event()
         self._flowing.set()
         self._writers: set[asyncio.StreamWriter] = set()
+        # Counts every accepted connection, including those closed because the link is cut.
         self.connections = 0
-        """How many connections the link has accepted, cut or not."""
 
     async def __aenter__(self) -> Self:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -60,7 +65,8 @@ class FaultyLink:
     async def __aexit__(self, *exc_info: object) -> None:
         self._server.close()
         self.cut()
-        self._flowing.set()  # Wakes stalled transfers, which then find their connection closed.
+        # Resumes the stalled transfers, which then find their connections closed.
+        self._flowing.set()
         await self._server.wait_closed()
 
     @property
@@ -69,13 +75,13 @@ class FaultyLink:
         return port
 
     def cut(self) -> None:
-        """Drop every connection, and refuse new ones until restored."""
+        """Drop every connection, and close new ones immediately, until restore() is called."""
         self._cut = True
         for writer in self._writers:
             writer.close()
 
     def stall(self) -> None:
-        """Keep every connection open, but carry nothing either way until restored."""
+        """Keep every connection open but transfer nothing until restore() is called."""
         self._flowing.clear()
 
     def restore(self) -> None:
@@ -92,7 +98,8 @@ class FaultyLink:
                 return
             server_reader, server = await asyncio.open_connection(*self._target)
             writers.append(server)
-            if self._cut:  # cut while this connection was being made, so never in its reach
+            # The link was cut while this connection was being opened, so cut() did not close it.
+            if self._cut:
                 return
             self._writers.update(writers)
             await asyncio.gather(
@@ -116,12 +123,15 @@ class FaultyLink:
         except OSError:
             pass
         finally:
-            writer.close()  # So the transfer in the other direction ends too.
+            # Ends the transfer in the other direction as well.
+            writer.close()
 
 
 async def declare_queue(rabbitmq_url: str, queue: str, *message_types: str) -> None:
-    """Declare a durable classic queue and bind it to the message types given, as the broker's
-    definitions do for each service's queue: the library never declares one."""
+    """Declare a durable classic queue and bind it to the message types.
+
+    The library never declares queues. In production, the broker does it from its definitions.
+    """
     async with await aio_pika.connect(rabbitmq_url) as connection:
         channel = await connection.channel()
         exchange = await get_exchange(channel)
@@ -133,8 +143,10 @@ async def declare_queue(rabbitmq_url: str, queue: str, *message_types: str) -> N
 
 
 async def messages_ready(rabbitmq_url: str, queue: str) -> int:
-    """How many messages the queue holds ready for a consumer. A delivery that a consumer holds,
-    unacknowledged, is not ready; one it gave back, or that a closed connection returned, is."""
+    """Return how many messages in the queue are ready for delivery.
+
+    Unacknowledged deliveries do not count until they are returned to the queue.
+    """
     async with await aio_pika.connect(rabbitmq_url) as connection:
         declared = await (await connection.channel()).declare_queue(queue, passive=True)
         result = declared.declaration_result
@@ -144,7 +156,7 @@ async def messages_ready(rabbitmq_url: str, queue: str) -> int:
 
 
 async def take_all(rabbitmq_url: str, queue: str) -> list[AbstractIncomingMessage]:
-    """Take every message out of the queue."""
+    """Remove and return every message in the queue."""
     messages = []
     async with await aio_pika.connect(rabbitmq_url) as connection:
         declared = await (await connection.channel()).get_queue(queue)
@@ -154,16 +166,26 @@ async def take_all(rabbitmq_url: str, queue: str) -> list[AbstractIncomingMessag
 
 
 async def relay_once(sessions: Sessions, rabbitmq_url: str) -> int:
-    """One pass of the relay, on a connection of its own."""
+    """Run one pass of the relay on a new connection and return how many messages it published."""
     async with await aio_pika.connect(rabbitmq_url) as connection:
         exchange = await get_exchange(await connection.channel(on_return_raises=True))
         return await relay(sessions, exchange, SENDER, asyncio.Event())
 
 
 async def count_received(sessions: Sessions) -> int:
-    """How many ids of received messages the inbox remembers."""
+    """Return how many message ids the inbox has recorded."""
     async with sessions() as session:
         return await session.scalar(select(func.count()).select_from(ReceivedMessageRecord)) or 0
+
+
+async def count_waiting(sessions: Sessions) -> int:
+    """Return how many messages wait in the outbox."""
+    async with sessions() as session:
+        return await session.scalar(select(func.count()).select_from(OutboxRecord)) or 0
+
+
+async def has_items(items: Sized, count: int = 1) -> bool:
+    return len(items) >= count
 
 
 async def has_jobs(stored_jobs: StoredJobs) -> bool:
@@ -175,7 +197,7 @@ async def has_no_jobs(stored_jobs: StoredJobs) -> bool:
 
 
 def envelope_recorder(handled: list[Payload]) -> Handler:
-    """A message handler that adds each envelope it is given to `handled`."""
+    """Return a message handler that appends each envelope to `handled`."""
 
     async def record(session: AsyncSession, payload: Payload, now: datetime) -> None:
         handled.append(payload)
@@ -187,15 +209,15 @@ def make_worker(
     database_url: str,
     jobs: Mapping[str, Handler] | None = None,
     *,
-    messaging: Messaging = NO_MESSAGES,
+    messaging: MessagingConfig = NO_MESSAGES,
     daily: Sequence[DailyTask] = (),
-    longest_job: timedelta = timedelta(0),
+    longest_external_wait: timedelta = timedelta(0),
 ) -> Worker:
     async def run(stopping: asyncio.Event) -> None:
         await run_worker(
             database_url=database_url,
             jobs=jobs or {},
-            longest_job=longest_job,
+            longest_external_wait=longest_external_wait,
             daily=daily,
             messaging=messaging,
             stopping=stopping,
@@ -205,7 +227,7 @@ def make_worker(
 
 
 async def eventually(condition: Callable[[], Awaitable[bool]]) -> None:
-    """Wait for a condition that the code under test should soon make true."""
+    """Wait until the condition holds, or raise TimeoutError after WAIT_SECONDS."""
     async with asyncio.timeout(WAIT_SECONDS):
         while True:
             if await condition():
@@ -215,8 +237,10 @@ async def eventually(condition: Callable[[], Awaitable[bool]]) -> None:
 
 @asynccontextmanager
 async def running(*workers: Worker) -> AsyncIterator[None]:
-    """Run workers for the length of the block, then stop them as a signal would and wait until
-    they have finished what they hold."""
+    """Run the workers during the block, then stop them as a signal would.
+
+    Raises TimeoutError if a worker does not finish its current work within WAIT_SECONDS.
+    """
     stopping = asyncio.Event()
     tasks = [asyncio.create_task(worker(stopping)) for worker in workers]
     try:

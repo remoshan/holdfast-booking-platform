@@ -1,12 +1,10 @@
-"""What the payments service does with each command: ask the provider, record its answer in the
-ledger, and send the outcome back, all in the job's one transaction. Each command runs as a job, so
-a call that fails or times out is retried, and one that keeps failing ends up dead, waiting to be
-replayed.
+"""Handles each command: calls the provider, records the outcome in the ledger and replies.
 
-The provider answers before the job commits. A job that fails after the provider acted, because the
-answer was lost, the call timed out or the worker died, leaves nothing in the ledger, and its retry
-asks again under the same key: the provider answers as it did the first time and moves no money. So
-each booking is charged at most once, and refunded at most once.
+The ledger entry and the reply commit together in the job's transaction. If an attempt fails
+after the provider has acted, because the call timed out or the worker stopped, neither is
+written, and the retry calls the provider with the same idempotency key. The provider repeats
+its first answer without moving money again, so each booking is charged at most once and
+refunded at most once.
 """
 
 import asyncio
@@ -31,18 +29,21 @@ from holdfast.payments.messages import (
 from holdfast.payments.provider import Provider
 from holdfast.payments.records import ChargeRecord, ChargeStatus
 
+# Upper bound on a call to the provider, after which the job fails and is retried. The worker's
+# idle-in-transaction limit is derived from this value.
 PROVIDER_TIMEOUT = timedelta(seconds=10)
-"""How long a call to the provider may take before its job gives up and fails. The limit on how long
-Postgres lets one of the worker's sessions sit idle in a transaction is derived from it."""
 
 
 class NothingToRefundError(Exception):
-    """A refund of a booking whose charge was declined or never made. The booking service never
-    asks for one, so its job fails, as an alarm, and moves no money."""
+    """The booking has no successful charge to refund.
+
+    The booking service requests a refund only after a successful charge, so this means a bug.
+    The job fails, and no money is moved.
+    """
 
 
-def handlers(provider: Provider) -> dict[str, Handler]:
-    """What the worker runs for each command the service takes."""
+def build_handlers(provider: Provider) -> dict[str, Handler]:
+    """Return the handler of each message type that the service receives."""
     return {
         CHARGE_BOOKING: partial(_charge, provider),
         REFUND_BOOKING: partial(_refund, provider),
@@ -54,7 +55,7 @@ async def _charge(
 ) -> None:
     command = ChargeBooking.model_validate(payload["data"])
     if await session.get(ChargeRecord, command.booking_id) is not None:
-        return  # a copy: the outcome is recorded, and its reply sent
+        return  # Duplicate command: the outcome is recorded and the reply sent.
     async with asyncio.timeout(PROVIDER_TIMEOUT.total_seconds()):
         charged = await provider.charge(
             command.booking_id, command.amount, command.currency, command.payment_method
@@ -70,7 +71,8 @@ async def _charge(
         .on_conflict_do_nothing()
         .returning(ChargeRecord.booking_id)
     )
-    # A copy that raced this one may have recorded the same answer first; only one replies.
+    # A duplicate command that ran concurrently may have recorded the outcome first. Only the
+    # job that recorded it replies.
     if recorded is not None:
         outcome = Outcome(organisation_id=command.organisation_id, booking_id=command.booking_id)
         await outbox.publish(session, CHARGE_SUCCEEDED if charged else CHARGE_DECLINED, outcome)
@@ -82,7 +84,7 @@ async def _refund(
     command = RefundBooking.model_validate(payload["data"])
     charge = await session.get(ChargeRecord, command.booking_id, with_for_update=True)
     if charge is not None and charge.status is ChargeStatus.REFUNDED:
-        return  # a copy
+        return  # Duplicate command: the refund is recorded and the reply sent.
     if charge is None or charge.status is not ChargeStatus.CHARGED:
         raise NothingToRefundError(f"Booking {command.booking_id} has no charge to refund.")
     async with asyncio.timeout(PROVIDER_TIMEOUT.total_seconds()):

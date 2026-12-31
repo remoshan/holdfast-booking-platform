@@ -1,21 +1,16 @@
-"""A payment provider that misbehaves: its answer lost or too slow to arrive, calls refused for a
-while, a refund refused at first, and a charge refused until its job dies and an operator replays
-it. The provider never moves money twice, and the services agree in the end."""
+"""Tests of payment provider failures: lost answers, late answers and refused calls.
 
-from datetime import timedelta
+The provider must never move money twice, and the services must agree at the end.
+"""
 
 import pytest
 
 from faults import Gate, LostAnswer, ProviderFaults, Unavailable
 from holdfast.messaging import jobs
-from holdfast.payments import handlers
 from invariants import assert_consistent
 from system import Booker, Service, System
 
 pytestmark = pytest.mark.anyio
-
-IMPATIENCE = timedelta(seconds=0.5)
-"""How long the payments service waits for the provider in the test of a slow answer."""
 
 
 async def test_a_charge_whose_answer_was_lost_is_found_by_its_retry(
@@ -32,10 +27,10 @@ async def test_a_charge_whose_answer_was_lost_is_found_by_its_retry(
     await assert_consistent(system)
 
 
-async def test_a_charge_too_slow_to_answer_is_found_by_its_retry(
-    system: System, booker: Booker, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.usefixtures("short_provider_timeout")
+async def test_a_charge_that_times_out_is_found_by_its_retry(
+    system: System, booker: Booker
 ) -> None:
-    monkeypatch.setattr(handlers, "PROVIDER_TIMEOUT", IMPATIENCE)
     booking = await booker.book()
 
     await booker.pay(booking, "pm_card_slow")
@@ -69,7 +64,7 @@ async def test_a_charge_refused_until_the_hold_ran_out_is_refunded(
     provider_faults.plan_charge(booking["id"], Unavailable(), Unavailable(), late)
     await booker.pay(booking)
     await system.wait_for(late.reached)
-    await system.until(booking, "expired", "charging")
+    await system.wait_for_state(booking, "expired", "charging")
 
     late.open()
     await system.settle()

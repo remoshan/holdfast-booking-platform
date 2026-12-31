@@ -1,5 +1,4 @@
-"""Persistence for bookings. Every query is scoped to one organisation, one resource or the
-bookings of one user."""
+"""Persistence for bookings. Every query is scoped to one organisation, resource or user."""
 
 from datetime import datetime
 from uuid import UUID
@@ -27,14 +26,11 @@ async def add(
     hold_expires_at: datetime | None = None,
     idempotency_key: str | None = None,
 ) -> Booking:
-    """Insert a booking, held until `hold_expires_at` if one is given and confirmed otherwise.
+    """Insert a booking: held until `hold_expires_at` if that is given, confirmed otherwise.
 
-    Raises BookingConflictError if the booking overlaps an active booking of the same resource,
-    or if the user already made a booking with the same idempotency key; the caller tells the
-    two apart. The exclusion constraint and the key's unique index decide, so concurrent
-    requests can never both win. ON CONFLICT DO NOTHING, naming no constraint so that it covers
-    both, turns a lost race into "no row inserted". A plain INSERT would make colliding
-    transactions wait for each other, and Postgres would abort some as deadlocks.
+    Raises BookingConflictError if it overlaps an active booking of the resource, or if the
+    user already used the idempotency key; the caller distinguishes the two. Database constraints
+    decide both, so at most one of several conflicting requests succeeds.
     """
     record = await session.scalar(
         insert(BookingRecord)
@@ -48,6 +44,9 @@ async def add(
             hold_expires_at=hold_expires_at,
             idempotency_key=idempotency_key,
         )
+        # A plain INSERT would make conflicting transactions wait for each other, and Postgres
+        # would abort some of them as deadlocks. No constraint is named, so that this covers
+        # both the exclusion constraint and the unique index on idempotency keys.
         .on_conflict_do_nothing()
         .returning(BookingRecord)
     )
@@ -59,9 +58,11 @@ async def add(
 async def get(
     session: AsyncSession, organisation_id: UUID, booking_id: UUID, *, for_update: bool = False
 ) -> Booking:
-    """The booking, locked until the transaction ends if `for_update` is set. A caller that
-    changes a booking's status locks it first, so that a concurrent change, such as a hold
-    expiring while it is confirmed, waits and then sees the new status."""
+    """Return the booking, or raise NotFoundError.
+
+    With `for_update`, the row is locked until the transaction ends. A caller that changes the
+    status must lock the row, so that a concurrent change waits and then sees the new status.
+    """
     query = select(BookingRecord).where(
         BookingRecord.organisation_id == organisation_id, BookingRecord.id == booking_id
     )
@@ -90,7 +91,7 @@ async def list_page(
     after: UUID | None,
     limit: int,
 ) -> Page[Booking]:
-    """A page of the resource's bookings, only those of `booked_by` unless it is None."""
+    """Return a page of the resource's bookings, only those of `booked_by` if it is given."""
     query = select(BookingRecord).where(
         BookingRecord.organisation_id == organisation_id,
         BookingRecord.resource_id == resource_id,
@@ -103,11 +104,10 @@ async def list_page(
 async def list_upcoming(
     session: AsyncSession, user_id: UUID, now: datetime, after: UUID | None, limit: int
 ) -> Page[Booking]:
-    """A page of the user's active bookings that have not ended by `now`, soonest first, in the
-    organisations they still belong to.
+    """Return a page of the user's active bookings that have not ended, sorted by start, then id.
 
-    The list is sorted by start, then id. Its cursor is the id of the previous page's last
-    booking, like every other list's, and that booking's start is looked up to continue after it.
+    Only organisations that the user belongs to are included. The cursor is the id of the
+    previous page's last booking, whose start is looked up to continue after it.
     """
     start = _start_of(BookingRecord.period)
     query = select(BookingRecord).where(
@@ -131,13 +131,12 @@ async def list_upcoming(
     return await fetch_sorted_page(session, sorted_query, BookingRecord.id, limit, _to_booking)
 
 
-async def lock_bookings_of(session: AsyncSession, organisation_id: UUID, user_id: UUID) -> None:
-    """Hold, until the transaction ends, a lock that the member's other bookings in the
-    organisation wait for, so that counting their upcoming bookings and adding one are one step.
+async def lock_member_bookings(session: AsyncSession, organisation_id: UUID, user_id: UUID) -> None:
+    """Serialise the member's bookings in the organisation until the transaction ends.
 
-    It is an advisory lock, which only booking takes, rather than a lock on the membership's row:
-    one strong enough to make the member's bookings take turns would also make changing their
-    role, removing them or their leaving wait for their bookings in flight.
+    The caller can then count the upcoming bookings and add one without a race. An advisory
+    lock is used, because a lock on the membership row would also block changing the member's
+    role or removing them while a booking is in progress.
     """
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:member, 0))"),
@@ -148,9 +147,8 @@ async def lock_bookings_of(session: AsyncSession, organisation_id: UUID, user_id
 async def count_upcoming(
     session: AsyncSession, organisation_id: UUID, user_id: UUID, now: datetime
 ) -> int:
-    """How many of the user's active bookings in the organisation have not ended by `now`. The
-    index on a user's active bookings by end time finds them without reading the rest."""
-    upcoming: int | None = await session.scalar(
+    """Count the user's active bookings in the organisation that have not ended by `now`."""
+    count = await session.execute(
         select(func.count()).where(
             BookingRecord.user_id == user_id,
             BookingRecord.organisation_id == organisation_id,
@@ -158,11 +156,13 @@ async def count_upcoming(
             _end_of(BookingRecord.period) > now,
         )
     )
-    return upcoming or 0
+    return count.scalar_one()
 
 
-async def active_periods(session: AsyncSession, resource_id: UUID, window: Period) -> list[Period]:
-    """The periods of the resource's active bookings that overlap the window."""
+async def list_active_periods(
+    session: AsyncSession, resource_id: UUID, window: Period
+) -> list[Period]:
+    """Return the periods of the resource's active bookings that overlap the window."""
     ranges = await session.scalars(
         select(BookingRecord.period).where(
             BookingRecord.resource_id == resource_id,
@@ -174,7 +174,7 @@ async def active_periods(session: AsyncSession, resource_id: UUID, window: Perio
 
 
 async def save(session: AsyncSession, booking: Booking) -> None:
-    """Write what a booking's transitions change: its status and its payment's."""
+    """Store the booking's status and payment status, the only fields its transitions change."""
     await session.execute(
         update(BookingRecord)
         .where(

@@ -1,9 +1,8 @@
-"""The booking service's background jobs: releasing a hold that has run out, and having a booker
-reminded of their booking a day before it starts.
+"""The booking service's background jobs: expiring holds and sending reminders.
 
-Each job is queued in the transaction of the change that needs it, and the worker runs it later on
-the messaging library's job queue, inside a transaction of its own. Its work, the event it
-publishes included, is therefore never lost and never done twice.
+A job is queued in the same transaction as the change that needs it. It runs in one transaction,
+which includes any event it publishes, so a worker that stops midway neither loses the job's
+work nor applies it twice.
 """
 
 from datetime import datetime
@@ -25,13 +24,12 @@ class JobKind(StrEnum):
 
 
 async def schedule_hold_expiry(session: AsyncSession, booking: Booking) -> None:
-    """Queue the job that releases a held booking when its hold runs out."""
     if booking.hold_expires_at is not None:
         await enqueue(session, JobKind.EXPIRE_HOLD, _payload(booking), booking.hold_expires_at)
 
 
 async def schedule_reminder(session: AsyncSession, booking: Booking, now: datetime) -> None:
-    """Queue the reminder for a booking that was just confirmed, if it starts late enough."""
+    """Queue the booker's reminder, unless the booking starts within REMINDER_LEAD."""
     remind_at = reminder_time(booking, now)
     if remind_at is not None:
         await enqueue(session, JobKind.SEND_REMINDER, _payload(booking), remind_at)
@@ -56,7 +54,6 @@ HANDLERS: dict[str, Handler] = {
     JobKind.EXPIRE_HOLD: _expire_hold,
     JobKind.SEND_REMINDER: _send_reminder,
 }
-"""What the worker runs for each kind of job."""
 
 
 def _payload(booking: Booking) -> Payload:

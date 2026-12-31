@@ -1,4 +1,4 @@
-"""The signed-in user's own account and bookings."""
+"""Routes for the signed-in user's own account and bookings."""
 
 from datetime import datetime
 from uuid import UUID
@@ -20,7 +20,7 @@ class UserResponse(ResponseSchema):
     email: str
     created_at: datetime
     email_verified_at: datetime | None = Field(
-        description="When the address was verified; until then, the user may not book."
+        description="When the address was verified; null until then. Unverified users cannot book."
     )
 
 
@@ -33,8 +33,10 @@ async def get_current_user(actor_id: CurrentUserId, session: DatabaseSession) ->
 async def list_upcoming_bookings(
     page_query: PageQuery, actor_id: CurrentUserId, session: DatabaseSession
 ) -> PageResponse[BookingResponse]:
-    """List your held and confirmed bookings that have not ended yet, soonest first, in every
-    organisation you belong to."""
+    """List your upcoming bookings in every organisation you belong to, soonest first.
+
+    These are the held and confirmed bookings that have not ended.
+    """
     page = await bookings.list_upcoming_bookings(
         session, actor_id, page_query.after, page_query.limit
     )

@@ -1,17 +1,13 @@
 """Fill an empty Holdfast database with a realistic volume of data for measuring queries.
 
-The defaults build 200 organisations and about a million bookings: a year of history plus the 30
-days ahead that the booking horizon allows. A few large tenants and many small ones make the data
-as skewed as real use. Organisations, locations and resources are written through the
-repositories, exactly as the API writes them. The high-volume tables are bulk loaded: users and
-memberships in multi-row inserts, bookings and refresh tokens through COPY, and the reminder jobs
-that the confirmed bookings ahead would have queued in one INSERT ... SELECT. Postgres checks every
-constraint, the exclusion constraint included, and the rules on a booking's period hold because
-every period is built with the domain's own code. The cap on a member's upcoming bookings does not:
-the seed predates it, and its busiest bookers hold more than 30 in a large organisation, so the
-API refuses them another there until enough of theirs have ended. Run it on an empty database
-migrated to the latest revision, such as a fresh `make up`. `make seed` runs it from the
-repository root; from this service's folder:
+The defaults build 200 organisations, a few of them large, and about a million bookings: a year of
+history plus the 30-day booking horizon. Organisations, locations and resources go through the
+repositories; the high-volume tables are bulk loaded. Postgres checks every constraint, but the seed
+ignores the limit of 30 upcoming bookings per member. The busiest members exceed it, and the API
+refuses their next bookings until they are below it.
+
+Needs an empty, fully migrated database, such as a fresh `make up`. Run it with `make seed` from
+the repository root, or from this service's folder:
 
     uv run python scripts/seed.py [--organisations 200] [--history-days 365] [--database-url URL]
 """
@@ -67,11 +63,11 @@ from holdfast.bookings.repositories.records import (
 from holdfast.bookings.services.jobs import JobKind
 from holdfast.messaging.records import JobRecord, JobStatus
 
+# The Compose database, at the port that compose.yaml publishes.
 LOCAL_DATABASE_URL = "postgresql+asyncpg://holdfast:holdfast@127.0.0.1:15432/holdfast"
-"""The Compose database, where compose.yaml publishes it on this machine."""
 PASSWORD = "holdfast-seed-password"  # noqa: S105 - the documented password of every seeded user
+# Fixed, so that every run generates data of the same shape.
 RANDOM_SEED = 2026
-"""Fixed, so that every run builds data of the same shape."""
 
 REGIONS = (
     ("Europe/Amsterdam", "EUR"),
@@ -90,16 +86,16 @@ EXTENDED_HOURS: dict[Weekday, OpeningHours] = {
 } | {Weekday.SATURDAY: OpeningHours(time(9), time(17))}
 
 SLOT = timedelta(minutes=GRID_MINUTES)
+# Meeting lengths in grid slots: 30 minutes to 3 hours, most often an hour.
 MEETING_SLOTS = (2, 2, 4, 4, 4, 6, 8, 12)
-"""Meeting lengths in grid slots: 30 minutes to 3 hours, most often an hour."""
 MEETING_ROOM_SHARE = 0.3
 CANCELLED_SHARE = 0.08
+# Mean time between making a booking and its start.
 MEAN_LEAD_HOURS = 72
-"""How long before its start a booking is typically made."""
+# Probability that a member is an existing user instead of a new one.
 SHARED_MEMBER_SHARE = 0.05
-"""How often a new member is someone who already belongs to another organisation."""
+# Zipf exponent for who books: a few members book far more often than the rest.
 BOOKER_SKEW = 0.7
-"""Zipf exponent for who books: a few members book far more often than the rest."""
 ACTIVE_USER_SHARE = 0.3
 SIGN_INS_PER_ACTIVE_USER = 5
 MEAN_REFRESHES = 20
@@ -132,22 +128,22 @@ class Tier:
     locations: int
     resources_per_location: int
     members: int
-    busyness: float
-    """For a desk, the chance that it is booked on an open day; for a meeting room, the share of
-    its opening hours that is booked."""
+    # For a desk, the probability that it is booked on an open day; for a meeting room, the share of
+    # its opening hours that is booked.
+    occupancy: float
 
 
-LARGE = Tier(locations=5, resources_per_location=40, members=1500, busyness=0.45)
-MEDIUM = Tier(locations=3, resources_per_location=15, members=200, busyness=0.35)
-SMALL = Tier(locations=1, resources_per_location=6, members=25, busyness=0.23)
+LARGE = Tier(locations=5, resources_per_location=40, members=1500, occupancy=0.45)
+MEDIUM = Tier(locations=3, resources_per_location=15, members=200, occupancy=0.35)
+SMALL = Tier(locations=1, resources_per_location=6, members=25, occupancy=0.23)
 
 
 @dataclass(frozen=True, slots=True)
 class Bookable:
-    """A resource, with what it takes to generate its bookings."""
+    """A resource and the parameters for generating its bookings."""
 
     resource: Resource
-    busyness: float
+    occupancy: float
     bookers: Sequence[UUID]
     cumulative_weights: Sequence[float]
 
@@ -162,7 +158,7 @@ class Site:
 
 
 class NotEmptyError(Exception):
-    """The database already holds data, which the seed must never mix with."""
+    """The database already holds data, so it must not be seeded."""
 
 
 async def seed(database_url: str, organisation_count: int, history_days: int) -> dict[str, int]:
@@ -187,7 +183,7 @@ async def seed(database_url: str, organisation_count: int, history_days: int) ->
             )
             await session.execute(_reminder_jobs(now))
         async with engine.connect() as connection:
-            # Set the visibility map and gather statistics now, as autovacuum would in time.
+            # Sets the visibility map and gathers statistics, as autovacuum would do later.
             autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
             await autocommit.execute(text("VACUUM ANALYZE"))
             return {
@@ -203,22 +199,23 @@ async def seed(database_url: str, organisation_count: int, history_days: int) ->
 async def _bulk_load(
     session: AsyncSession, table: Table, columns: Sequence[str], rows: Iterable[tuple[object, ...]]
 ) -> None:
-    """COPY rows into a table as Postgres's guide to populating a database advises: drop its
-    foreign keys, unique and exclusion constraints and indexes first, and add them back after.
-    Each index is then built in one pass and each foreign key checked by one query, instead of
-    both happening row by row. Adding them back still checks every row, and if anything fails,
-    the transaction rolls back the schema changes along with the data.
+    """Load the rows with COPY, then rebuild the table's indexes and constraints.
+
+    Foreign keys, unique and exclusion constraints and indexes are dropped before the COPY: building
+    an index in one pass, and checking a foreign key with one query, is faster than row by row.
+    Rebuilding them checks every row, and a failure rolls back the schema changes along with the
+    data.
     """
-    deferred = [
+    dropped_constraints = [
         constraint
         for constraint in table.constraints
         if isinstance(constraint, ForeignKeyConstraint | UniqueConstraint | ExcludeConstraint)
     ]
-    for constraint in deferred:
+    for constraint in dropped_constraints:
         await session.execute(DropConstraint(constraint))
     for index in table.indexes:
         await session.execute(DropIndex(index))
-    # COPY belongs to the asyncpg connection underneath the session, inside its transaction.
+    # COPY needs asyncpg's own connection, which is in the session's transaction.
     raw_connection = await (await session.connection()).get_raw_connection()
     driver = raw_connection.driver_connection
     if driver is None:
@@ -226,14 +223,16 @@ async def _bulk_load(
     await driver.copy_records_to_table(table.name, records=rows, columns=columns)
     for index in table.indexes:
         await session.execute(CreateIndex(index))
-    for constraint in deferred:
+    for constraint in dropped_constraints:
         await session.execute(AddConstraint(constraint))
 
 
 def _reminder_jobs(now: datetime) -> Insert:
-    """The reminders that confirming would have queued: one for each confirmed booking that starts
-    more than a day from now. Seeded bookings that cost something are confirmed without a payment,
-    like bookings confirmed before payments existed."""
+    """Return the statement that queues a reminder for every confirmed booking that needs one.
+
+    Confirming the bookings would have queued the same jobs: one for each that starts more than
+    REMINDER_LEAD from now.
+    """
     remind_at = func.lower(BookingRecord.period, type_=DateTime(timezone=True)) - REMINDER_LEAD
     payload = func.jsonb_build_object(
         "organisation_id", BookingRecord.organisation_id, "booking_id", BookingRecord.id
@@ -253,8 +252,10 @@ def _reminder_jobs(now: datetime) -> Insert:
 async def _add_organisations(
     session: AsyncSession, rng: random.Random, count: int, now: datetime
 ) -> tuple[list[UUID], list[Site]]:
-    """Add the organisations with their locations, resources and members. Return every user's
-    id, and the sites whose bookings are still to be generated."""
+    """Add the organisations with their locations, resources and members.
+
+    Returns the ids of all users, and the sites whose bookings are still to be generated.
+    """
     user_ids: list[UUID] = []
     memberships: list[dict[str, object]] = []
     sites: list[Site] = []
@@ -266,7 +267,7 @@ async def _add_organisations(
         members = _pick_members(rng, tier, user_ids)
         memberships += _memberships(organisation.id, tier, members)
         bookers = rng.sample(members, len(members))
-        weights = list(
+        cumulative_weights = list(
             itertools.accumulate(1 / rank**BOOKER_SKEW for rank in range(1, len(bookers) + 1))
         )
         for location_number in range(1, tier.locations + 1):
@@ -285,8 +286,8 @@ async def _add_organisations(
                 resource = await resources.add(
                     session, organisation.id, location.id, _resource_details(rng, resource_number)
                 )
-                busyness = min(0.9, tier.busyness * rng.uniform(0.5, 1.5))
-                site.bookables.append(Bookable(resource, busyness, bookers, weights))
+                occupancy = min(0.9, tier.occupancy * rng.uniform(0.5, 1.5))
+                site.bookables.append(Bookable(resource, occupancy, bookers, cumulative_weights))
             sites.append(site)
     password_hash = await hash_password(PASSWORD)
     users = [
@@ -294,7 +295,7 @@ async def _add_organisations(
             "id": user_id,
             "email": f"user-{number:05}@example.com",
             "password_hash": password_hash,
-            # Made-up addresses that no one could open a link in: they book at once.
+            # Already verified, because the addresses do not exist and no link could be opened.
             "email_verified_at": now,
         }
         for number, user_id in enumerate(user_ids, start=1)
@@ -305,7 +306,7 @@ async def _add_organisations(
 
 
 def _tier(index: int) -> Tier:
-    """Every 50th organisation is large and every 5th medium: a few big tenants, many small."""
+    """Return the organisation's tier: a few are large, some medium and most small."""
     if index % 50 == 0:
         return LARGE
     if index % 5 == 0:
@@ -314,8 +315,7 @@ def _tier(index: int) -> Tier:
 
 
 def _pick_members(rng: random.Random, tier: Tier, user_ids: list[UUID]) -> list[UUID]:
-    """The tier's number of members: mostly new users, appended to `user_ids`, and some who
-    belong to another organisation too."""
+    """Return the ids of an organisation's members, and append those of new users to `user_ids`."""
     members: dict[UUID, None] = {}
     while len(members) < tier.members:
         if user_ids and rng.random() < SHARED_MEMBER_SHARE:
@@ -330,20 +330,14 @@ def _pick_members(rng: random.Random, tier: Tier, user_ids: list[UUID]) -> list[
 def _memberships(
     organisation_id: UUID, tier: Tier, members: Sequence[UUID]
 ) -> list[dict[str, object]]:
-    """The first members own the organisation, the next few administer it."""
+    """Return the membership rows. The first members are owners and the next few are admins."""
     owners = 1 if tier is SMALL else 2
     admins = max(1, tier.members // 25)
+    roles = [Role.OWNER] * owners + [Role.ADMIN] * admins
+    roles += [Role.MEMBER] * (len(members) - len(roles))
     return [
-        {
-            "organisation_id": organisation_id,
-            "user_id": user_id,
-            "role": Role.OWNER
-            if rank < owners
-            else Role.ADMIN
-            if rank < owners + admins
-            else Role.MEMBER,
-        }
-        for rank, user_id in enumerate(members)
+        {"organisation_id": organisation_id, "user_id": user_id, "role": role}
+        for user_id, role in zip(members, roles, strict=True)
     ]
 
 
@@ -366,11 +360,13 @@ def _resource_details(rng: random.Random, number: int) -> ResourceDetails:
 def _bookings(
     rng: random.Random, sites: Sequence[Site], history_days: int, now: datetime
 ) -> Iterator[tuple[object, ...]]:
-    """Booking rows a day at a time, each day's in random order, so that every resource's
-    bookings end up spread through the table as they would after months of real traffic."""
+    """Yield the booking rows day by day, in random order within each day.
+
+    As with real traffic, the bookings of each resource end up spread throughout the table.
+    """
     for offset in range(-history_days, BOOKING_HORIZON_DAYS + 1):
         # The further ahead a day is, the fewer of its bookings have been made yet.
-        made_yet = 1 - max(offset, 0) / (BOOKING_HORIZON_DAYS + 1)
+        share_made = 1 - max(offset, 0) / (BOOKING_HORIZON_DAYS + 1)
         rows = []
         for site in sites:
             opening = site.location.opening_period(site.local_today + timedelta(days=offset))
@@ -378,7 +374,7 @@ def _bookings(
                 continue
             for bookable in site.bookables:
                 for period in _day_of_bookings(rng, bookable, opening):
-                    if rng.random() < made_yet:
+                    if rng.random() < share_made:
                         rows.append(_booking_row(rng, bookable, period, now))
         rng.shuffle(rows)
         yield from rows
@@ -386,13 +382,13 @@ def _bookings(
 
 def _day_of_bookings(rng: random.Random, bookable: Bookable, opening: Period) -> Iterable[Period]:
     if bookable.resource.kind is ResourceKind.DESK:
-        return _desk_day(rng, opening, bookable.busyness)
-    return _meetings(rng, opening, bookable.busyness)
+        return _desk_day(rng, opening, bookable.occupancy)
+    return _meetings(rng, opening, bookable.occupancy)
 
 
-def _desk_day(rng: random.Random, opening: Period, busyness: float) -> list[Period]:
-    """A desk is booked for the whole day, for one or both halves of it, or not at all."""
-    if rng.random() >= busyness:
+def _desk_day(rng: random.Random, opening: Period, occupancy: float) -> list[Period]:
+    """Return a desk's bookings for one day: the whole day, one or both halves of it, or none."""
+    if rng.random() >= occupancy:
         return []
     if rng.random() < 0.5:
         return [opening]
@@ -401,9 +397,9 @@ def _desk_day(rng: random.Random, opening: Period, busyness: float) -> list[Peri
     return [half for half in halves if rng.random() < 0.7]
 
 
-def _meetings(rng: random.Random, opening: Period, busyness: float) -> Iterator[Period]:
-    """Back-to-back meetings separated by random gaps, filling about `busyness` of the day."""
-    mean_gap = sum(MEETING_SLOTS) / len(MEETING_SLOTS) * (1 - busyness) / busyness
+def _meetings(rng: random.Random, opening: Period, occupancy: float) -> Iterator[Period]:
+    """Yield meetings that fill about `occupancy` of the opening hours, with random gaps between."""
+    mean_gap = sum(MEETING_SLOTS) / len(MEETING_SLOTS) * (1 - occupancy) / occupancy
     start = opening.start
     while True:
         start += SLOT * round(rng.expovariate(1 / mean_gap))
@@ -418,6 +414,8 @@ def _booking_row(
     rng: random.Random, bookable: Bookable, period: Period, now: datetime
 ) -> tuple[object, ...]:
     booked_by = rng.choices(bookable.bookers, cum_weights=bookable.cumulative_weights)[0]
+    # Priced bookings are confirmed without a payment: payment_status stays null, which the table's
+    # constraints allow.
     status = BookingStatus.CANCELLED if rng.random() < CANCELLED_SHARE else BookingStatus.CONFIRMED
     lead = timedelta(hours=rng.expovariate(1 / MEAN_LEAD_HOURS))
     return (
@@ -434,8 +432,11 @@ def _booking_row(
 def _refresh_tokens(
     rng: random.Random, user_ids: Sequence[UUID], now: datetime
 ) -> Iterator[tuple[object, ...]]:
-    """Token rows for sign-ins over the last 30 days. Each sign-in is a family with one token per
-    refresh, all used except the newest; a logout revokes the whole family."""
+    """Yield the refresh tokens of sign-ins from the last SIGN_IN_LIFETIME.
+
+    Each sign-in is a family with one token for the login and one for each refresh. All but the
+    newest are used, and a logout revokes the whole family.
+    """
     for user_id in user_ids:
         if rng.random() >= ACTIVE_USER_SHARE:
             continue
@@ -460,7 +461,9 @@ def _refresh_tokens(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fill an empty Holdfast database with volume.")
+    parser = argparse.ArgumentParser(
+        description="Fill an empty Holdfast database with a realistic volume of data."
+    )
     parser.add_argument("--database-url", default=LOCAL_DATABASE_URL)
     parser.add_argument("--organisations", type=int, default=200)
     parser.add_argument("--history-days", type=int, default=365)

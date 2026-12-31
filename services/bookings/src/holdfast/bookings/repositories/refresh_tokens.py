@@ -22,7 +22,7 @@ async def add(
     await session.flush()
 
 
-async def family_of(session: AsyncSession, token_hash: str) -> UUID | None:
+async def find_family_id(session: AsyncSession, token_hash: str) -> UUID | None:
     family_id: UUID | None = await session.scalar(
         select(RefreshTokenRecord.family_id).where(RefreshTokenRecord.token_hash == token_hash)
     )
@@ -32,11 +32,11 @@ async def family_of(session: AsyncSession, token_hash: str) -> UUID | None:
 async def consume(
     session: AsyncSession, token_hash: str, now: datetime
 ) -> RefreshTokenFamily | None:
-    """Mark a live token as used and return its family, or None if the token is unknown,
-    already used, revoked or expired, or its sign-in has been ended.
+    """Mark a valid token as used and return its family, or None if the token is not valid.
 
-    The check and the change are one UPDATE, so two requests that send the same token at once
-    cannot both succeed.
+    A valid token is known, unused, not revoked and not expired, and its sign-in has not been
+    ended. The check and the change are one UPDATE, so only one of two concurrent requests with
+    the same token succeeds.
     """
     revoked_in_family = aliased(RefreshTokenRecord)
     consumed = (
@@ -47,10 +47,9 @@ async def consume(
                 RefreshTokenRecord.used_at.is_(None),
                 RefreshTokenRecord.revoked_at.is_(None),
                 RefreshTokenRecord.expires_at > now,
-                # Every revocation ends whole sign-ins. A token minted by a refresh that
-                # committed while its sign-in was being revoked escapes that UPDATE, which
-                # cannot see rows inserted after it began; but the token it replaced was
-                # revoked, so its sign-in is refused here.
+                # A refresh that commits while its sign-in is being revoked inserts a token
+                # that the revoking UPDATE cannot see. The token it replaced was revoked,
+                # though, so a revoked token anywhere in the family rejects the new one.
                 ~exists().where(
                     revoked_in_family.family_id == RefreshTokenRecord.family_id,
                     revoked_in_family.revoked_at.is_not(None),
@@ -72,8 +71,8 @@ async def consume(
 async def purge_ended_families(session: AsyncSession, now: datetime) -> None:
     """Delete every family whose tokens have all expired or been revoked.
 
-    A family with a live token keeps its used and expired tokens too: when one of those is sent
-    again, it must still find its family so that the replay revokes the live token.
+    A family with a valid token keeps its used tokens as well, because the reuse of one must be
+    recognised and end the sign-in.
     """
     ended_families = (
         select(RefreshTokenRecord.family_id)
@@ -86,8 +85,8 @@ async def purge_ended_families(session: AsyncSession, now: datetime) -> None:
             )
         )
     )
-    # No token is loaded in this session, so SQLAlchemy need not fetch back the deleted ids to
-    # update it. With a large first purge, that fetch would cost more than the delete.
+    # The session has loaded no tokens, so there is nothing to synchronise. Fetching every
+    # deleted id would cost more than the delete when the purge is large.
     await session.execute(
         delete(RefreshTokenRecord)
         .where(RefreshTokenRecord.family_id.in_(ended_families))
@@ -95,8 +94,8 @@ async def purge_ended_families(session: AsyncSession, now: datetime) -> None:
     )
 
 
-async def revoke_all_of(session: AsyncSession, user_id: UUID, now: datetime) -> None:
-    """Revoke every token of every sign-in of the user, so that each sign-in ends at once."""
+async def revoke_all_for_user(session: AsyncSession, user_id: UUID, now: datetime) -> None:
+    """Revoke every token of the user, which ends all of their sign-ins."""
     await session.execute(
         update(RefreshTokenRecord)
         .where(RefreshTokenRecord.user_id == user_id, RefreshTokenRecord.revoked_at.is_(None))
@@ -104,11 +103,10 @@ async def revoke_all_of(session: AsyncSession, user_id: UUID, now: datetime) -> 
     )
 
 
-async def revoke_family_of(
+async def revoke_family(
     session: AsyncSession, token_hash: str, now: datetime
 ) -> StoredRefreshToken | None:
-    """Revoke every token in the given token's family, and return the token, or None if it is
-    unknown, which changes nothing."""
+    """Revoke the whole family of a token and return the token, or None if it is unknown."""
     token = (
         await session.execute(
             select(

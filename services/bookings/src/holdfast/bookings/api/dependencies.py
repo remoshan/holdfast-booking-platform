@@ -13,7 +13,8 @@ from holdfast.bookings.core.rate_limits import RateLimiter
 from holdfast.bookings.core.security import read_access_token
 from holdfast.bookings.domain.errors import AuthenticationError
 
-# auto_error=False lets a missing token become the API's own 401 problem, not FastAPI's error.
+# With auto_error=False, a missing token reaches _current_user_id, which raises the API's own 401
+# error.
 _bearer_token = HTTPBearer(auto_error=False, description="The access_token from POST /auth/login.")
 
 

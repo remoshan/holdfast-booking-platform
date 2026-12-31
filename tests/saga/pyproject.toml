@@ -1,7 +1,7 @@
 [project]
 name = "holdfast-saga-tests"
 version = "0.1.0"
-description = "Holdfast's failure-injection suite: the three services run together while every failure the payment saga must survive is injected, and the system must end consistent each time."
+description = "Holdfast's failure-injection suite: runs the three services together and checks that the payment saga ends consistent after every injected failure."
 license = "MIT"
 authors = [{ name = "Francis Remoshan" }]
 requires-python = ">=3.14"
@@ -17,10 +17,6 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.1.10",
 ]
 
-[tool.uv]
-# A test suite, not a package: uv installs what it depends on, and nothing of its own.
-package = false
-
 [tool.uv.sources]
 holdfast-bookings = { workspace = true }
 holdfast-messaging = { workspace = true }
@@ -35,8 +31,7 @@ explicit_package_bases = true
 
 [tool.pytest]
 strict = true
-testpaths = ["."]
 addopts = ["--import-mode=importlib"]
-# Lets the tests import the suite's own modules: system, faults and invariants.
+# Lets the tests import system, faults and invariants.
 pythonpath = ["."]
 filterwarnings = ["error"]

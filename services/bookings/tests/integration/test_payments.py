@@ -1,17 +1,16 @@
-"""The payment saga on the booking service's side: what each outcome from the payments service does
-to a booking, its slot, its reminder and what the booker hears, whatever raced it; and the refund a
-cancellation asks for. Each outcome is stored as the worker's consumer stores it, and its job run as
-the worker runs it, with the clock set as the test needs."""
+"""Tests of the payment saga in the booking service.
+
+They cover how each payment outcome changes the booking, its slot, its reminder and the
+published messages, including when it races a cancellation or an expiry.
+"""
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import UUID
 
 import pytest
 from fastapi import FastAPI, status
-from httpx import AsyncClient, Response
+from httpx import AsyncClient
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
@@ -22,18 +21,20 @@ from holdfast.bookings.repositories.records import BookingRecord
 from holdfast.bookings.services import payments
 from holdfast.bookings.services.jobs import JobKind
 from holdfast.messaging.jobs import run_next_job
-from holdfast.messaging.records import JobRecord
+from tests.support import (
+    Book,
+    Factory,
+    Json,
+    Pay,
+    Published,
+    Receive,
+    Settle,
+    StoredJobs,
+    WaitForBlockedQueries,
+    booking_path,
+)
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-type Book = Callable[..., Awaitable[Response]]
-type Pay = Callable[..., Awaitable[Response]]
-type Settle = Callable[..., Awaitable[bool]]
-type Receive = Callable[[str, Json, datetime], Awaitable[None]]
-type Published = Callable[[], Awaitable[list[tuple[str, Json]]]]
-type StoredJobs = Callable[[], Awaitable[list[JobRecord]]]
-type Wait = Callable[[], Awaitable[None]]
 
 A_SECOND = timedelta(seconds=1)
 
@@ -60,10 +61,10 @@ async def test_a_charge_that_succeeds_while_the_hold_lasts_confirms_the_booking(
     ]
 
 
-async def test_a_charge_that_is_declined_frees_the_slot_and_tells_the_booker(
+async def test_a_charge_that_is_declined_frees_the_slot_and_notifies_the_booker(
     client: AsyncClient, book: Book, pay: Pay, settle: Settle, published: Published
 ) -> None:
-    """With a Payment failed email, not a Booking cancelled one as well."""
+    """Only payment_failed is published, and no booking_cancelled, so the booker gets one email."""
     held = (await book("09:00", "10:00")).json()
     await pay(held, "pm_card_declined")
 
@@ -81,7 +82,7 @@ async def test_a_charge_that_is_declined_frees_the_slot_and_tells_the_booker(
     [A_SECOND, -A_SECOND],
     ids=["after the hold ran out", "before the hold ran out, its job running after"],
 )
-async def test_a_charge_that_lands_after_the_hold_ran_out_is_refunded(
+async def test_a_charge_settled_after_the_hold_ran_out_is_refunded(
     client: AsyncClient,
     book: Book,
     pay: Pay,
@@ -90,8 +91,10 @@ async def test_a_charge_that_lands_after_the_hold_ran_out_is_refunded(
     stored_jobs: StoredJobs,
     arrived: timedelta,
 ) -> None:
-    """The slot was freed on time, so the money goes back. An outcome that runs before the late
-    expiry job expires the booking itself, as the expiry would have."""
+    """The slot is released when the hold expires, so a later charge cannot confirm the booking.
+
+    If the outcome's job runs before the overdue expiry job, it expires the booking itself.
+    """
     held = (await book("09:00", "10:00")).json()
     hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
     await pay(held)
@@ -120,7 +123,7 @@ async def test_a_charge_that_lands_after_the_hold_ran_out_is_refunded(
     [A_SECOND, -A_SECOND],
     ids=["after the hold ran out", "before the hold ran out, its job running after"],
 )
-async def test_a_decline_that_lands_after_the_hold_ran_out_still_tells_the_booker(
+async def test_a_decline_settled_after_the_hold_ran_out_still_notifies_the_booker(
     client: AsyncClient,
     book: Book,
     pay: Pay,
@@ -128,8 +131,10 @@ async def test_a_decline_that_lands_after_the_hold_ran_out_still_tells_the_booke
     published: Published,
     arrived: timedelta,
 ) -> None:
-    """Someone pressed Pay in time, and the booker is waiting for an answer. The booking ends
-    expired either way, so its fate never depends on whether the outcome or the expiry ran first."""
+    """The payment was requested in time, so the booker must get an answer.
+
+    The booking ends expired in both cases, whether the outcome or the expiry job runs first.
+    """
     held = (await book("09:00", "10:00")).json()
     hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
     await pay(held)
@@ -145,13 +150,13 @@ async def test_a_decline_that_lands_after_the_hold_ran_out_still_tells_the_booke
     assert await _types(published) == ["bookings.charge_booking", "bookings.payment_failed"]
 
 
-async def test_a_charge_that_lands_after_a_cancellation_is_refunded(
+async def test_a_charge_that_succeeds_after_a_cancellation_is_refunded(
     client: AsyncClient, book: Book, pay: Pay, settle: Settle, published: Published
 ) -> None:
     held = (await book("09:00", "10:00")).json()
     await pay(held)
 
-    cancelled = await client.post(f"{_path(held)}/cancel")
+    cancelled = await client.post(f"{booking_path(held)}/cancel")
     await settle("charge_succeeded", held)
     refunding = await _state(client, held)
     await settle("charge_refunded", held)
@@ -170,13 +175,13 @@ async def test_a_charge_that_lands_after_a_cancellation_is_refunded(
     ]
 
 
-async def test_a_decline_after_a_cancellation_tells_the_booker_nothing_more(
+async def test_a_decline_after_a_cancellation_sends_no_further_notification(
     client: AsyncClient, book: Book, pay: Pay, settle: Settle, published: Published
 ) -> None:
-    """They were told of the cancellation, and nothing was taken."""
+    """The cancellation was already published, and nothing was charged."""
     held = (await book("09:00", "10:00")).json()
     await pay(held)
-    await client.post(f"{_path(held)}/cancel")
+    await client.post(f"{booking_path(held)}/cancel")
 
     await settle("charge_declined", held)
 
@@ -196,8 +201,8 @@ async def test_cancelling_a_paid_booking_refunds_it_in_full(
     await pay(held)
     await settle("charge_succeeded", held)
 
-    cancelled = await client.post(f"{_path(held)}/cancel")
-    again = await client.post(f"{_path(held)}/cancel")
+    cancelled = await client.post(f"{booking_path(held)}/cancel")
+    again = await client.post(f"{booking_path(held)}/cancel")
     after_cancelling = await published()
     await settle("charge_refunded", held)
 
@@ -230,8 +235,7 @@ async def test_cancelling_a_booking_confirmed_before_payments_existed_refunds_no
     user: Json,
     published: Published,
 ) -> None:
-    """Confirmed through the stand-in for paying, it has a price but no payment: nothing was taken,
-    so there is nothing to give back."""
+    """Such a booking has a price but no payment, so there is nothing to refund."""
     start = datetime.now(UTC) + timedelta(days=2)
     async with app.state.sessions() as session, session.begin():
         legacy = await bookings.add(
@@ -250,7 +254,7 @@ async def test_cancelling_a_booking_confirmed_before_payments_existed_refunds_no
 
 
 @pytest.mark.parametrize("outcome", ["charge_succeeded", "charge_declined", "charge_refunded"])
-async def test_a_copy_of_an_outcome_changes_nothing(
+async def test_a_duplicate_outcome_changes_nothing(
     client: AsyncClient,
     book: Book,
     pay: Pay,
@@ -259,13 +263,15 @@ async def test_a_copy_of_an_outcome_changes_nothing(
     stored_jobs: StoredJobs,
     outcome: str,
 ) -> None:
-    """A copy that comes as a new message gets past the inbox. The payment's state stops it, and
-    its job succeeds rather than raising an alarm."""
+    """The copy has a new message id, so only the payment status shows that it is a duplicate.
+
+    Its job must succeed, because a duplicate is not an error.
+    """
     held = (await book("09:00", "10:00")).json()
     await pay(held)
     if outcome == "charge_refunded":
         await settle("charge_succeeded", held)
-        await client.post(f"{_path(held)}/cancel")
+        await client.post(f"{booking_path(held)}/cancel")
     await settle(outcome, held)
     before = (await _state(client, held), await published(), await _job_ids(stored_jobs))
 
@@ -275,11 +281,13 @@ async def test_a_copy_of_an_outcome_changes_nothing(
     assert (await _state(client, held), await published(), await _job_ids(stored_jobs)) == before
 
 
-async def test_an_outcome_only_a_bug_could_send_fails_its_job_and_changes_nothing(
+async def test_an_impossible_outcome_fails_its_job_and_changes_nothing(
     client: AsyncClient, book: Book, settle: Settle, published: Published, stored_jobs: StoredJobs
 ) -> None:
-    """A refund of a booking nobody paid for: its job fails, and dies after its retries, as an
-    alarm."""
+    """The outcome reports a refund of a booking that was never paid for.
+
+    Its job fails, and becomes a dead job after its retries, so that the bug is noticed.
+    """
     held = (await book("09:00", "10:00")).json()
 
     await settle("charge_refunded", held)
@@ -291,29 +299,31 @@ async def test_an_outcome_only_a_bug_could_send_fails_its_job_and_changes_nothin
     assert await published() == []
 
 
-async def test_a_booker_who_has_left_still_gets_their_refund_but_hears_nothing(
+async def test_a_booker_who_has_left_is_refunded_but_not_notified(
     client: AsyncClient,
     organisation: Json,
     book: Book,
     pay: Pay,
     settle: Settle,
-    add_member: Callable[..., Awaitable[Json]],
+    add_member: Factory,
     published: Published,
 ) -> None:
-    """They can no longer see the booking and must not be sent its details, but the money is
-    theirs."""
+    """The refund does not depend on the membership, but the events do.
+
+    A former member cannot see the booking, so they must not be sent its current details.
+    """
     member = await add_member(organisation["id"], "member")
     held = (await book("09:00", "10:00", headers=member["headers"])).json()
     await pay(held, headers=member["headers"])
     await settle("charge_succeeded", held)
     await client.delete(f"/organisations/{organisation['id']}/members/{member['id']}")
-    told_as_a_member = await _types(published)
+    published_as_a_member = await _types(published)
 
-    await client.post(f"{_path(held)}/cancel")
+    await client.post(f"{booking_path(held)}/cancel")
     await settle("charge_refunded", held)
 
-    assert told_as_a_member == ["bookings.charge_booking", "bookings.booking_confirmed"]
-    assert await _types(published) == [*told_as_a_member, "bookings.refund_booking"]
+    assert published_as_a_member == ["bookings.charge_booking", "bookings.booking_confirmed"]
+    assert await _types(published) == [*published_as_a_member, "bookings.refund_booking"]
     assert await _state(client, held) == ("cancelled", "refunded")
 
 
@@ -325,21 +335,22 @@ async def test_a_success_that_waits_on_a_cancellation_is_refunded(
     pay: Pay,
     receive: Receive,
     published: Published,
-    until_a_query_waits_for_a_lock: Wait,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """Cancelling locks the booking's row, so the outcome waits for the cancellation to commit,
-    then finds the booking cancelled. Without its own lock, it would confirm the booking over the
-    cancellation."""
+    """The cancellation holds the row lock, so the outcome waits and finds the booking cancelled.
+
+    Without its own lock, the outcome would overwrite the cancellation and confirm the booking.
+    """
     held = (await book("09:00", "10:00")).json()
     await pay(held)
     now = datetime.now(UTC)
-    await receive(payments.CHARGE_SUCCEEDED, _about(held), now)
+    await receive(payments.CHARGE_SUCCEEDED, _outcome_data(held), now)
     async with app.state.sessions() as cancelling, cancelling.begin():
         booking = await bookings.get(
             cancelling, UUID(organisation["id"]), UUID(held["id"]), for_update=True
         )
         settling = asyncio.create_task(run_next_job(app.state.sessions, payments.HANDLERS, now))
-        await until_a_query_waits_for_a_lock()
+        await wait_for_blocked_queries()
         await bookings.save(cancelling, booking.cancel(now))
     await settling
 
@@ -355,15 +366,17 @@ async def test_a_decline_that_waits_on_an_expiry_ends_expired(
     pay: Pay,
     receive: Receive,
     published: Published,
-    until_a_query_waits_for_a_lock: Wait,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The expiry locks the booking's row, so the decline waits for it and finds the booking
-    expired. The decline runs just before the hold ran out: without its own lock it would read
-    the booking still held, and cancel it over the expiry."""
+    """The expiry holds the row lock, so the decline waits and finds the booking expired.
+
+    The decline runs a microsecond before the hold expires. Without its own lock, it would read
+    the booking as held and cancel it, overwriting the expiry.
+    """
     held = (await book("09:00", "10:00")).json()
     hold_expires_at = datetime.fromisoformat(held["hold_expires_at"])
     await pay(held)
-    await receive(payments.CHARGE_DECLINED, _about(held), hold_expires_at - A_SECOND)
+    await receive(payments.CHARGE_DECLINED, _outcome_data(held), hold_expires_at - A_SECOND)
     just_before = hold_expires_at - timedelta(microseconds=1)
     async with app.state.sessions() as expiring, expiring.begin():
         booking = await bookings.get(
@@ -372,7 +385,7 @@ async def test_a_decline_that_waits_on_an_expiry_ends_expired(
         settling = asyncio.create_task(
             run_next_job(app.state.sessions, payments.HANDLERS, just_before)
         )
-        await until_a_query_waits_for_a_lock()
+        await wait_for_blocked_queries()
         await bookings.save(expiring, booking.expire(hold_expires_at))
     await settling
 
@@ -380,7 +393,7 @@ async def test_a_decline_that_waits_on_an_expiry_ends_expired(
     assert await _types(published) == ["bookings.charge_booking", "bookings.payment_failed"]
 
 
-async def test_a_decline_that_waits_on_a_cancellation_tells_the_booker_nothing_more(
+async def test_a_decline_that_waits_on_a_cancellation_sends_no_further_notification(
     app: FastAPI,
     client: AsyncClient,
     organisation: Json,
@@ -388,21 +401,23 @@ async def test_a_decline_that_waits_on_a_cancellation_tells_the_booker_nothing_m
     pay: Pay,
     receive: Receive,
     published: Published,
-    until_a_query_waits_for_a_lock: Wait,
+    wait_for_blocked_queries: WaitForBlockedQueries,
 ) -> None:
-    """The cancellation was announced, so the decline, waiting on its lock, finds the booking
-    cancelled and announces nothing. Without its own lock it would read the booking still held
-    and announce a failed payment as well."""
+    """The cancellation holds the row lock, so the decline waits and finds the booking cancelled.
+
+    A cancellation already notifies the booker. Without its own lock, the decline would read the
+    booking as held and publish payment_failed as well.
+    """
     held = (await book("09:00", "10:00")).json()
     await pay(held)
     now = datetime.now(UTC)
-    await receive(payments.CHARGE_DECLINED, _about(held), now)
+    await receive(payments.CHARGE_DECLINED, _outcome_data(held), now)
     async with app.state.sessions() as cancelling, cancelling.begin():
         booking = await bookings.get(
             cancelling, UUID(organisation["id"]), UUID(held["id"]), for_update=True
         )
         settling = asyncio.create_task(run_next_job(app.state.sessions, payments.HANDLERS, now))
-        await until_a_query_waits_for_a_lock()
+        await wait_for_blocked_queries()
         await bookings.save(cancelling, booking.cancel(now))
     await settling
 
@@ -423,7 +438,7 @@ async def test_the_database_refuses_a_booking_whose_status_and_payment_disagree(
     outcome: str | None,
     status_written: BookingStatus,
 ) -> None:
-    """Whatever wrote it, such as an old instance of the API during a deploy."""
+    """The constraint also covers writes by older code that runs during a deployment."""
     held = (await book("09:00", "10:00")).json()
     await pay(held)
     if outcome is not None:
@@ -433,17 +448,13 @@ async def test_the_database_refuses_a_booking_whose_status_and_payment_disagree(
         await _write_status(app, held, status_written)
 
 
-def _path(booking: Json) -> str:
-    return f"/organisations/{booking['organisation_id']}/bookings/{booking['id']}"
-
-
-def _about(booking: Json) -> Json:
-    """What every outcome from the payments service carries."""
+def _outcome_data(booking: Json) -> Json:
+    """Return the data that every payment outcome carries."""
     return {"organisation_id": booking["organisation_id"], "booking_id": booking["id"]}
 
 
 async def _state(client: AsyncClient, booking: Json) -> tuple[str, str | None]:
-    current = (await client.get(_path(booking))).json()
+    current = (await client.get(booking_path(booking))).json()
     return current["status"], current["payment_status"]
 
 

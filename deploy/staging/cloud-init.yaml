@@ -1,21 +1,21 @@
 #cloud-config
-# Sets up a new Ubuntu 26.04 server for staging as it first boots: Docker, a firewall, updates that
-# install themselves, and a user whose SSH key can do one thing, deploy a commit of main. Give this
-# to the server as its user data, with the deploy key's public half in place of the one below.
+# Prepares a new Ubuntu 26.04 server for staging on its first boot: Docker, a firewall, automatic
+# security updates, and a user whose SSH key can only deploy commits of main. Pass this file to the
+# server as its user data, with the public half of the deployment key in place of the placeholder.
 
 users:
   - default
   - name: deploy
     shell: /bin/bash
-    # Whoever may use Docker can do all that root can, so the key may only run the script below.
+    # Access to Docker is equivalent to root, so the key can only run the script below.
     groups: [docker]
     ssh_authorized_keys:
       - restrict,command="/usr/local/bin/deploy-holdfast" ssh-ed25519 REPLACE-WITH-THE-DEPLOY-KEY
 
-# SSH keys only.
+# SSH accepts keys only.
 ssh_pwauth: false
 
-# All from Ubuntu's own archive, whose security updates the server installs by itself.
+# All from Ubuntu's own archive, so that its automatic security updates cover every package.
 package_upgrade: true
 packages: [docker.io, docker-compose-v2, git, jq, nftables, rsyslog]
 
@@ -24,8 +24,9 @@ write_files:
     permissions: "0755"
     content: |
       #!/usr/bin/env bash
-      # Runs whenever the deploy key logs in, whatever command came with it: starts a commit of
-      # main with the images CI published for it, named by that commit and the images' digests.
+      # Runs at every login with the deployment key, regardless of the command that the client
+      # requested. Deploys a commit of main with the images that CI published for it, given by their
+      # digests.
       set -euo pipefail
 
       digest='sha256:[0-9a-f]{64}'
@@ -39,15 +40,15 @@ write_files:
       notifications=$images-notifications@${BASH_REMATCH[3]}
       payments=$images-payments@${BASH_REMATCH[4]}
 
-      # One deploy at a time: another waits here until it ends.
+      # One deployment at a time: others wait here.
       exec 9> ~/deploy.lock
       flock 9
 
       git init --quiet ~/holdfast
       cd ~/holdfast
-      # GitHub sometimes turns away visitors without an account for minutes, so ask for five. A
-      # commit fetched before can still be deployed after that. The refs have their full names,
-      # since a short one would mean a tag called main, if there were one, before the branch.
+      # Retries for five minutes, because GitHub sometimes rejects anonymous requests for a while.
+      # A commit that was fetched earlier can be deployed even if they all fail. The full ref names
+      # prevent a tag called main from being taken for the branch.
       for _ in {1..10}; do
         git fetch --quiet --no-tags https://github.com/remoshan/holdfast-booking-platform.git \
           +refs/heads/main:refs/remotes/origin/main && break
@@ -59,8 +60,8 @@ write_files:
       fi
       git checkout --quiet --detach "$commit"
 
-      # The first time, name staging after the server's own address: sslip.io resolves a name such
-      # as 203-0-113-7.sslip.io to 203.0.113.7.
+      # On the first deployment, derive the host name from the server's address: sslip.io resolves
+      # a name such as 203-0-113-7.sslip.io to 203.0.113.7.
       if ! grep --quiet '^HOST=' .env 2> /dev/null; then
         address=$(curl --ipv4 --fail --silent --show-error --retry 5 https://checkip.amazonaws.com |
           grep --extended-regexp '^[0-9]+(\.[0-9]+){3}$')
@@ -72,9 +73,8 @@ write_files:
 
   - path: /etc/holdfast-firewall.nft
     content: |
-      # Lets the internet open connections to SSH and to the TLS proxy, and nothing else. It sees
-      # each packet before Docker redirects it, so it also covers the ports containers publish,
-      # which a firewall such as ufw never sees.
+      # Accepts incoming connections only to SSH and the TLS proxy. It filters packets before Docker
+      # redirects them, so it also covers the ports that containers publish, unlike ufw.
       table inet holdfast
       delete table inet holdfast
       table inet holdfast {
@@ -91,12 +91,12 @@ write_files:
           iifname { "lo", "docker0", "br-*" } accept
           ct state established,related accept
           meta l4proto { icmp, ipv6-icmp } accept
-          # Answers from the network's DHCP server, which gives the server its address.
+          # DHCP replies, which give the server its address.
           udp sport . udp dport { 67 . 68, 547 . 546 } accept
 
           tcp dport 22 accept
-          # At most 32 connections to the proxy from one address. There is no limit for all of them
-          # together: opening packets from made-up addresses would use it up.
+          # At most 32 connections to the proxy per client address. There is no overall limit,
+          # because packets with spoofed addresses could exhaust it.
           tcp dport { 80, 443 } ct state new add @clients { ip saddr ct count over 32 } drop
           tcp dport { 80, 443 } accept
         }
@@ -104,7 +104,7 @@ write_files:
 
   - path: /etc/systemd/system/holdfast-firewall.service
     content: |
-      # A unit of its own: stopping Ubuntu's nftables.service would also delete Docker's rules.
+      # A separate unit, because stopping Ubuntu's nftables.service also deletes Docker's rules.
       [Unit]
       Description=Firewall that lets in SSH and the TLS proxy
       DefaultDependencies=no
@@ -120,21 +120,21 @@ write_files:
       [Install]
       WantedBy=sysinit.target
 
-  # Ubuntu installs security updates by itself; this also restarts the server when one needs it.
+  # Ubuntu installs security updates automatically. This also reboots when one requires it.
   - path: /etc/apt/apt.conf.d/52holdfast
     content: |
       Unattended-Upgrade::Automatic-Reboot "true";
 
-  # The containers write to the journal through one service, Docker's. By default the journal takes
-  # only so many lines of a service in 30 seconds, so a flood of requests would keep the workers'
-  # lines out of it too. Its limit on size holds all the same.
+  # The containers that log to the journal all do so through Docker's service, and journald limits
+  # the rate of each service, so a flood of requests would suppress the workers' lines too. The
+  # journal's size limit still applies.
   - path: /etc/systemd/journald.conf.d/holdfast.conf
     content: |
       [Journal]
       RateLimitIntervalSec=0
 
-  # Ubuntu copies the journal to files that have no limit on size. This leaves out the containers'
-  # lines, which count as a user's. SSH logins still go to /var/log/auth.log, where they last even
+  # Ubuntu copies the journal to text files, which have no size limit. This excludes the containers'
+  # lines, whose facility is "user". SSH logins still go to /var/log/auth.log, so they are kept even
   # if a flood of requests pushes them out of the journal.
   - path: /etc/rsyslog.d/40-holdfast.conf
     content: |

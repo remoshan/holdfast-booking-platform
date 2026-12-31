@@ -1,7 +1,7 @@
 [project]
 name = "holdfast-messaging"
 version = "0.1.0"
-description = "Holdfast's messaging library: the job queue every service runs, and the outbox and inbox that carry messages between services over RabbitMQ."
+description = "Holdfast's messaging library: the job queue that every service runs, and the transactional outbox and inbox that connect them through RabbitMQ."
 license = "MIT"
 authors = [{ name = "Francis Remoshan" }]
 requires-python = ">=3.14"
@@ -18,7 +18,7 @@ requires = ["uv_build>=0.13.6,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# One part of the holdfast namespace package, like every service.
+# Part of the holdfast namespace package, so there is no holdfast/__init__.py.
 module-name = "holdfast.messaging"
 
 [tool.mypy]
@@ -29,8 +29,7 @@ mypy_path = ["src"]
 explicit_package_bases = true
 
 [tool.importlinter]
-# The services are roots too, so that the last contract can name them: seen from the library
-# alone, they are parts of an external namespace that import-linter cannot see into.
+# The other parts of the holdfast namespace are listed so that the contracts can name them.
 root_packages = [
     "holdfast.messaging",
     "holdfast.bookings",
@@ -49,7 +48,7 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "The library knows nothing of the services that use it"
+name = "The library does not import the services"
 type = "forbidden"
 source_modules = ["holdfast.messaging"]
 forbidden_modules = ["holdfast.bookings", "holdfast.notifications", "holdfast.payments"]
@@ -58,6 +57,6 @@ forbidden_modules = ["holdfast.bookings", "holdfast.notifications", "holdfast.pa
 strict = true
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
-# Lets tests and fixtures import what they share from tests.support.
+# Lets the tests import tests.support.
 pythonpath = ["."]
 filterwarnings = ["error"]

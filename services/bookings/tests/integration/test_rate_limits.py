@@ -1,51 +1,43 @@
-"""Rate limits: too many attempts to register or log in from one client, or to log in to one
-account, change its password or have it sent verification emails, too many refreshes of one
-sign-in, too many member additions, organisations, locations and resources from one client or by
-one user, and too many booking requests by one user, are refused with 429 and Retry-After until
-their window ends; and while Redis cannot count, the limits that guard accounts refuse with 503,
-and the rest let requests through unlimited."""
+"""Tests of the rate limits.
+
+A request over a limit is refused with 429 and Retry-After until its window ends. While Redis is
+unavailable, the limits that protect accounts refuse with 503 and the others let requests through.
+"""
 
 import asyncio
 import hashlib
-from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import timedelta
-from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient, Response
+from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 
 from holdfast.bookings.api import rate_limits
-from holdfast.bookings.core.config import ApiSettings
 from holdfast.bookings.core.rate_limits import RateLimit
 from holdfast.bookings.main import create_app
+from tests.support import NEW_PASSWORD, PASSWORD, WRONG_PASSWORD, At, Book, Factory, Json, log_in
 
 pytestmark = pytest.mark.anyio
-
-type Json = dict[str, Any]
-
-JWT_SECRET = "a-secret-used-only-by-the-test-suite"
-"""The suite's, so that a user it signed in is signed in on an app of the test's own too."""
-PASSWORD = "correct horse battery staple"
-WRONG_PASSWORD = "not the password at all"
 
 
 async def test_too_many_logins_for_one_email_are_refused_until_the_window_ends(
     anonymous_client: AsyncClient,
-    create_user: Callable[..., Awaitable[Json]],
+    create_user: Factory,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The right password is refused as well, so that a refusal tells a guesser nothing. The
-    refusal is logged by the limit's name, not by the email address it counts."""
+    """The correct password is refused too, so that a refusal reveals nothing about a guess.
+
+    The log names the limit, not the email address.
+    """
     await create_user("ada@example.com")
     _limit_to_two(monkeypatch, "LOGIN_PER_EMAIL")
 
-    wrong = [await _log_in(anonymous_client, "ada@example.com", WRONG_PASSWORD) for _ in range(2)]
-    refused = await _log_in(anonymous_client, "ada@example.com", PASSWORD)
-    another_email = await _log_in(anonymous_client, "bea@example.com", WRONG_PASSWORD)
+    wrong = [await log_in(anonymous_client, "ada@example.com", WRONG_PASSWORD) for _ in range(2)]
+    refused = await log_in(anonymous_client, "ada@example.com", PASSWORD)
+    another_email = await log_in(anonymous_client, "bea@example.com", WRONG_PASSWORD)
 
     assert [response.status_code for response in wrong] == [401, 401]
     assert refused.status_code == 429
@@ -57,17 +49,17 @@ async def test_too_many_logins_for_one_email_are_refused_until_the_window_ends(
     assert "ada@example.com" not in caplog.text
 
 
-async def test_too_many_logins_from_one_client_are_refused_whatever_the_email(
+async def test_too_many_logins_from_one_client_are_refused_across_emails(
     app: FastAPI, anonymous_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _limit_to_two(monkeypatch, "LOGIN_PER_CLIENT")
 
     responses = [
-        await _log_in(anonymous_client, f"{name}@example.com", WRONG_PASSWORD)
+        await log_in(anonymous_client, f"{name}@example.com", WRONG_PASSWORD)
         for name in ("ada", "bea", "cyd")
     ]
     async with _client_at(app, "10.0.0.2") as another_client:
-        from_another_client = await _log_in(another_client, "cyd@example.com", WRONG_PASSWORD)
+        from_another_client = await log_in(another_client, "cyd@example.com", WRONG_PASSWORD)
 
     assert [response.status_code for response in responses] == [401, 401, 429]
     assert from_another_client.status_code == 401
@@ -76,13 +68,13 @@ async def test_too_many_logins_from_one_client_are_refused_whatever_the_email(
 async def test_the_addresses_of_one_ipv6_network_count_as_one_client(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One host can hold a whole /64, and could otherwise send each attempt from a new address."""
+    """One host can control a whole /64 and could send each attempt from another address."""
     _limit_to_two(monkeypatch, "LOGIN_PER_CLIENT")
 
     responses = []
     for address in ("2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8:0:1::1"):
         async with _client_at(app, address) as client:
-            responses.append(await _log_in(client, "ada@example.com", WRONG_PASSWORD))
+            responses.append(await log_in(client, "ada@example.com", WRONG_PASSWORD))
 
     assert [response.status_code for response in responses] == [401, 401, 429, 401]
 
@@ -103,12 +95,12 @@ async def test_too_many_registrations_from_one_client_are_refused(
 
 
 async def test_too_many_booking_requests_by_one_user_are_refused(
-    book: Callable[..., Awaitable[Response]],
-    add_member: Callable[..., Awaitable[Json]],
+    book: Book,
+    add_member: Factory,
     organisation: Json,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every request counts, whether it books or not, and another user's count apart."""
+    """Every request counts, whether it books or not. Each user has a separate limit."""
     member = await add_member(organisation["id"], "member")
     _limit_to_two(monkeypatch, "BOOKING_PER_USER")
 
@@ -124,14 +116,13 @@ async def test_too_many_booking_requests_by_one_user_are_refused(
 async def test_too_many_password_changes_for_one_account_are_refused(
     anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every attempt counts, so that an access token taken from an account cannot be used to
-    guess its current password quickly."""
+    """Every attempt counts, which slows password guessing with a stolen access token."""
     _limit_to_two(monkeypatch, "PASSWORD_CHANGE_PER_USER")
 
     responses = [
         await anonymous_client.post(
             "/auth/password",
-            json={"current_password": WRONG_PASSWORD, "new_password": "a brand new passphrase"},
+            json={"current_password": WRONG_PASSWORD, "new_password": NEW_PASSWORD},
             headers=user["headers"],
         )
         for _ in range(3)
@@ -142,10 +133,10 @@ async def test_too_many_password_changes_for_one_account_are_refused(
 
 async def test_too_many_verification_emails_for_one_account_are_refused(
     anonymous_client: AsyncClient,
-    create_user: Callable[..., Awaitable[Json]],
+    create_user: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Whoever registered someone else's address must not flood it with emails."""
+    """A user who registered another person's address must not be able to flood it with emails."""
     bea = await create_user("bea@example.com", verified=False)
     _limit_to_two(monkeypatch, "VERIFICATION_EMAIL_PER_USER")
 
@@ -160,12 +151,14 @@ async def test_too_many_verification_emails_for_one_account_are_refused(
 async def test_too_many_member_additions_by_one_user_are_refused(
     client: AsyncClient,
     organisation: Json,
-    create_user: Callable[..., Awaitable[Json]],
-    add_member: Callable[..., Awaitable[Json]],
+    create_user: Factory,
+    add_member: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every addition counts, whether the email has an account or not, so that adding is no
-    quicker a way to find out which ones do; and another admin's additions count apart."""
+    """Every attempt counts, which limits how many registered addresses the responses can reveal.
+
+    Each user has a separate limit.
+    """
     admin = await add_member(organisation["id"], "admin")
     newcomer = await create_user("bea@example.com")
     _limit_to_two(monkeypatch, "MEMBER_ADDITION_PER_USER")
@@ -183,14 +176,13 @@ async def test_too_many_member_additions_by_one_user_are_refused(
     assert by_another_admin.status_code == 404
 
 
-async def test_too_many_member_additions_from_one_client_are_refused_whoever_adds(
+async def test_too_many_member_additions_from_one_client_are_refused_across_users(
     client: AsyncClient,
     organisation: Json,
-    add_member: Callable[..., Awaitable[Json]],
+    add_member: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """However many accounts one client registers, adding members is no quicker a way to find out
-    which emails have accounts."""
+    """One client must not get a higher limit by registering several accounts."""
     admin = await add_member(organisation["id"], "admin")
     _limit_to_two(monkeypatch, "MEMBER_ADDITION_PER_CLIENT")
 
@@ -208,10 +200,10 @@ async def test_too_many_member_additions_from_one_client_are_refused_whoever_add
 
 async def test_too_many_organisations_by_one_user_are_refused(
     client: AsyncClient,
-    create_user: Callable[..., Awaitable[Json]],
+    create_user: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every attempt counts, and another user's count apart."""
+    """Every attempt counts. Each user has a separate limit."""
     other = await create_user("bea@example.com")
     _limit_to_two(monkeypatch, "ORGANISATION_CREATION_PER_USER")
 
@@ -227,9 +219,9 @@ async def test_too_many_organisations_by_one_user_are_refused(
     assert by_another_user.status_code == 201
 
 
-async def test_too_many_organisations_from_one_client_are_refused_whoever_creates_them(
+async def test_too_many_organisations_from_one_client_are_refused_across_users(
     client: AsyncClient,
-    create_user: Callable[..., Awaitable[Json]],
+    create_user: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     other = await create_user("bea@example.com")
@@ -249,11 +241,10 @@ async def test_too_many_locations_and_resources_by_one_user_are_refused(
     location: Json,
     location_request: Json,
     resource_request: Json,
-    add_member: Callable[..., Awaitable[Json]],
+    add_member: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Locations and resources count together; a refused one is not made; and another admin's
-    count apart."""
+    """Locations and resources share a limit. Each user has a separate one."""
     admin = await add_member(organisation["id"], "admin")
     _limit_to_two(monkeypatch, "SETUP_PER_USER")
     locations = f"/organisations/{organisation['id']}/locations"
@@ -271,13 +262,13 @@ async def test_too_many_locations_and_resources_by_one_user_are_refused(
     assert by_another_admin.status_code == 201
 
 
-async def test_too_many_locations_and_resources_from_one_client_are_refused_whoever_creates_them(
+async def test_too_many_locations_and_resources_from_one_client_are_refused_across_users(
     client: AsyncClient,
     organisation: Json,
     location: Json,
     location_request: Json,
     resource_request: Json,
-    add_member: Callable[..., Awaitable[Json]],
+    add_member: Factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     admin = await add_member(organisation["id"], "admin")
@@ -300,8 +291,10 @@ async def test_too_many_locations_and_resources_from_one_client_are_refused_whoe
 async def test_too_many_refreshes_of_one_sign_in_are_refused(
     anonymous_client: AsyncClient, user: Json, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Counted per sign-in, so that another sign-in, even the same user's from the same client,
-    refreshes on; and a refused token stays unused, to be exchanged in the next window."""
+    """Each sign-in has a separate limit.
+
+    A refused token stays unused, so it can be exchanged in the next window.
+    """
     credentials = {"email": user["email"], "password": PASSWORD}
     other_sign_in = (await anonymous_client.post("/auth/login", json=credentials)).json()
     _limit_to_two(monkeypatch, "REFRESH_PER_SIGN_IN")
@@ -331,11 +324,10 @@ async def test_too_many_refreshes_of_one_sign_in_are_refused(
     assert in_the_next_window.status_code == 200
 
 
-async def test_a_window_starts_at_its_first_hit_and_ends_on_time_however_many_hits_follow(
+async def test_a_window_starts_at_its_first_hit_and_later_hits_do_not_extend_it(
     app: FastAPI,
 ) -> None:
-    """Later hits do not push the window's end back, and a hit over the limit is told the time
-    left in the window, not the whole window."""
+    """Later hits do not extend the window, and a hit over the limit returns the time left in it."""
     limit = RateLimit("test-fixed-window", hits=2, window=timedelta(seconds=2), fails_open=False)
 
     first = await app.state.rate_limiter.hit(limit, "a key")
@@ -352,45 +344,49 @@ async def test_a_window_starts_at_its_first_hit_and_ends_on_time_however_many_hi
 async def test_redis_holds_no_email_address_and_no_client_address(
     anonymous_client: AsyncClient, redis_url: str
 ) -> None:
-    """Nor their plain hashes, which a list of addresses could be matched against."""
-    await _log_in(anonymous_client, "ada@example.com", WRONG_PASSWORD)
+    """A plain hash is not enough: an attacker could hash a list of addresses and compare."""
+    await log_in(anonymous_client, "ada@example.com", WRONG_PASSWORD)
 
     async with Redis.from_url(redis_url) as redis:
         keys = await redis.keys()
 
-    giveaways = [
-        giveaway
+    identifying_values = [
+        identifying_value
         for value in ("ada@example.com", "127.0.0.1")
-        for giveaway in (value.encode(), hashlib.sha256(value.encode()).hexdigest().encode())
+        for identifying_value in (
+            value.encode(),
+            hashlib.sha256(value.encode()).hexdigest().encode(),
+        )
     ]
     assert len(keys) == 2
-    assert not [key for key in keys for giveaway in giveaways if giveaway in key]
+    assert not [
+        key for key in keys for identifying_value in identifying_values if identifying_value in key
+    ]
 
 
-async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_and_the_rest_do_not(
-    database_url: str,
+async def test_without_redis_only_the_limits_that_protect_accounts_refuse_requests(
+    app: FastAPI,
     user: Json,
     organisation: Json,
     resource: Json,
     location_request: Json,
-    at: Callable[..., str],
+    at: At,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Neither guessing passwords, nor checking which emails have accounts, nor flooding a mailbox
-    may speed up while Redis is away, and booking, setting up and staying signed in must not
-    stop."""
-    # Nothing listens on port 1, so every connection attempt fails at once.
-    app = create_app(
-        ApiSettings(
-            database_url=database_url,
-            jwt_secret=JWT_SECRET,
-            redis_url="redis://127.0.0.1:1/0",
-            public_url="http://test",
-        )
+    """An outage of Redis must not speed up password guessing, account discovery or email flooding.
+
+    Booking, creating organisations, locations and resources, and refreshing tokens must continue.
+    """
+    # Nothing listens on port 1, so every connection is refused.
+    without_redis = create_app(
+        app.state.settings.model_copy(update={"redis_url": "redis://127.0.0.1:1/0"})
     )
 
-    async with app.router.lifespan_context(app), _client_at(app, "127.0.0.1") as client:
-        logging_in = await _log_in(client, user["email"], PASSWORD)
+    async with (
+        without_redis.router.lifespan_context(without_redis),
+        _client_at(without_redis, "127.0.0.1") as client,
+    ):
+        logging_in = await log_in(client, user["email"], PASSWORD)
         registering = await client.post(
             "/auth/register", json={"email": "bea@example.com", "password": PASSWORD}
         )
@@ -406,7 +402,7 @@ async def test_while_redis_cannot_count_the_limits_that_guard_accounts_refuse_an
         )
         changing_the_password = await client.post(
             "/auth/password",
-            json={"current_password": PASSWORD, "new_password": "a brand new passphrase"},
+            json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
             headers=user["headers"],
         )
         asking_for_a_link = await client.post("/auth/verification-email", headers=user["headers"])
@@ -445,17 +441,13 @@ def _organisation(slug: str) -> Json:
 
 
 def _limit_to_two(monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
-    """Two hits a window, under a name of the test's own, so that no earlier hit counts."""
+    """Lower the limit to two hits, under a new name so that earlier hits do not count."""
     monkeypatch.setattr(
         rate_limits, limit, replace(getattr(rate_limits, limit), name=f"test-{limit}", hits=2)
     )
 
 
 def _client_at(app: FastAPI, address: str) -> AsyncClient:
-    """A client whose requests come from the address."""
+    """Return a client whose requests come from the address."""
     transport = ASGITransport(app=app, client=(address, 123))
     return AsyncClient(transport=transport, base_url="http://test")
-
-
-async def _log_in(client: AsyncClient, email: str, password: str) -> Response:
-    return await client.post("/auth/login", json={"email": email, "password": password})

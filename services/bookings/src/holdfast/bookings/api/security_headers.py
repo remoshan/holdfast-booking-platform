@@ -1,17 +1,17 @@
-"""Headers on every response, so that a browser treats what the API answers as data: never cached,
-sniffed into another type, framed by another site or loaded into it, and only ever fetched over
-HTTPS once the browser has seen HTTPS. Responses that carry tokens must not be cached anyway
-(RFC 6749, section 5.1), and the rest carry people's bookings.
+"""Security headers for every response.
 
-A response may set one of the headers itself, as the documentation page sets a content security
-policy of its own."""
+Browsers must never cache a response, sniff its type, frame it or let another origin load it.
+After a response over HTTPS, they must use HTTPS for the next two years. Responses contain
+tokens, which must not be cached (RFC 6749, section 5.1), and people's bookings. A route can
+override a header by setting it itself, as /docs does with its content security policy.
+"""
 
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
-    # Loads nothing, runs nothing, and may be framed by no page.
+    # The response may load and run nothing, and no page may frame it.
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     "Cross-Origin-Resource-Policy": "same-origin",
     "Referrer-Policy": "no-referrer",
@@ -21,8 +21,8 @@ SECURITY_HEADERS = {
 }
 
 
-class SecurityHeaders:
-    """ASGI middleware that adds the headers to every HTTP response that has not set them."""
+class SecurityHeadersMiddleware:
+    """ASGI middleware that adds each of SECURITY_HEADERS that the response does not set itself."""
 
     def __init__(self, app: ASGIApp) -> None:
         self._app = app

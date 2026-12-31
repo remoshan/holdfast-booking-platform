@@ -20,7 +20,7 @@ from holdfast.bookings.repositories.records import MembershipRecord, Organisatio
 async def add(session: AsyncSession, details: OrganisationDetails, currency: str) -> Organisation:
     record = OrganisationRecord(name=details.name, slug=details.slug, currency=currency)
     session.add(record)
-    with violation_raises(UNIQUE_VIOLATION, _slug_taken(details.slug)):
+    with violation_raises(UNIQUE_VIOLATION, _slug_taken_error(details.slug)):
         await session.flush()
     return _to_organisation(record)
 
@@ -32,7 +32,7 @@ async def get(session: AsyncSession, organisation_id: UUID) -> Organisation:
 async def list_page(
     session: AsyncSession, member_id: UUID, after: UUID | None, limit: int
 ) -> Page[Organisation]:
-    """A page of the organisations the user belongs to."""
+    """Return a page of the organisations that the user belongs to."""
     query = (
         select(OrganisationRecord)
         .join(MembershipRecord, MembershipRecord.organisation_id == OrganisationRecord.id)
@@ -42,8 +42,7 @@ async def list_page(
 
 
 async def lock(session: AsyncSession, organisation_id: UUID) -> None:
-    """Lock the organisation's row until the transaction ends, so that changes to its
-    memberships happen one at a time."""
+    """Lock the organisation's row until the transaction ends, to serialise membership changes."""
     locked_id = await session.scalar(
         select(OrganisationRecord.id)
         .where(OrganisationRecord.id == organisation_id)
@@ -59,14 +58,16 @@ async def update(
     record = await _get_record(session, organisation_id)
     record.name = details.name
     record.slug = details.slug
-    with violation_raises(UNIQUE_VIOLATION, _slug_taken(details.slug)):
+    with violation_raises(UNIQUE_VIOLATION, _slug_taken_error(details.slug)):
         await session.flush()
     return _to_organisation(record)
 
 
 async def remove(session: AsyncSession, organisation_id: UUID) -> None:
-    still_used = ConflictError(f"Organisation {organisation_id} still has locations.")
-    with violation_raises(FOREIGN_KEY_VIOLATION, still_used):
+    has_locations_error = ConflictError(
+        f"Organisation {organisation_id} has locations and cannot be deleted."
+    )
+    with violation_raises(FOREIGN_KEY_VIOLATION, has_locations_error):
         deleted_id = await session.scalar(
             delete(OrganisationRecord)
             .where(OrganisationRecord.id == organisation_id)
@@ -83,7 +84,7 @@ async def _get_record(session: AsyncSession, organisation_id: UUID) -> Organisat
     return record
 
 
-def _slug_taken(slug: str) -> ConflictError:
+def _slug_taken_error(slug: str) -> ConflictError:
     return ConflictError(f"The slug {slug} is already taken.")
 
 

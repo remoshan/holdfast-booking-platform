@@ -1,7 +1,9 @@
-"""The system under test: the booking service's API and a worker of each service, run together in
-this process against real Postgres, RabbitMQ, Redis and Mailpit; a booker who drives it through
-the API; and what each service ends up holding, read straight from its database and from the mail
-catcher."""
+"""The system under test: the three services, running in one process.
+
+The booking service's API and a worker of each service run against real PostgreSQL, RabbitMQ,
+Redis and Mailpit. `Booker` drives them through the API. `System` reads the results directly
+from the databases and from Mailpit.
+"""
 
 import asyncio
 import re
@@ -41,28 +43,28 @@ from holdfast.payments.records import ChargeRecord, ProviderChargeRecord
 
 type Json = dict[str, Any]
 
+# The longest a test waits for the system to reach a state.
 WAIT_SECONDS = 30
-"""How long a test waits for something the system should soon do."""
+# How long the workers may take to finish their current work before shut_down() cancels them.
 STOP_SECONDS = 5
-"""How long the workers get to finish what they hold once told to stop, before they are killed."""
 CHECK_INTERVAL = 0.1
+# The system counts as settled after this many checks in a row find no pending work.
 QUIET_CHECKS = 3
-"""How many checks in a row must find nothing to do before the system counts as settled."""
+# A job due within this time is pending work, such as a retry or the expiry of a short hold. A
+# job due later, such as a reminder, is not.
 SOON = timedelta(seconds=2)
-"""A job due within this long is work in hand: a retry, or the expiry of a short hold. One due
-later, such as a reminder a day before a booking, is not."""
+# The statement that the README gives operators for replaying a dead job.
 REPLAY = text("UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = :id")
-"""The statement the README gives operators for running a dead job again."""
 JWT_SECRET = "a-secret-used-only-by-the-saga-suite"
 PASSWORD = "correct horse battery staple"
+# The part of a verification email's Message-ID before the first dot.
 VERIFICATION_EMAIL = "email_verification"
-"""The kind of email, read from its Message-ID, that carries the link verifying an address."""
 MAIL_FROM = "Holdfast <bookings@example.com>"
 TIMEZONE = "Europe/Amsterdam"
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 OPENING_HOUR, CLOSING_HOUR = 8, 18
+# Days from today to the booker's first booking: in the future and within the 30-day horizon.
 FIRST_DAY_AHEAD = 7
-"""How many days ahead the booker's first booking is: inside the horizon, and never in the past."""
 
 
 class Service(StrEnum):
@@ -76,27 +78,27 @@ QUEUES = {
     Service.PAYMENTS: payments_worker.QUEUE,
     Service.NOTIFICATIONS: notifications_worker.QUEUE,
 }
+# The tables of each service's database.
 RECORDS = {
     Service.BOOKINGS: BookingsBase,
     Service.PAYMENTS: PaymentsBase,
     Service.NOTIFICATIONS: NotificationsBase,
 }
-"""What each service keeps in its database."""
+# The services that send messages and therefore have an outbox.
 PUBLISHERS = (Service.BOOKINGS, Service.PAYMENTS)
-"""The services that send messages, and so keep an outbox."""
+# Compose's broker configuration (exchange, queues, bindings, users and limits), which the
+# suite's broker loads as well.
 RABBITMQ_CONFIG = Path(__file__).parents[2] / "deploy" / "rabbitmq"
-"""Compose's broker definitions and settings: the exchange, each service's queue and its
-bindings, the users, and the caps on every client, which the suite's broker loads too."""
+# Where the broker's container holds the definitions that it imports at start-up.
 BROKER_DEFINITIONS = "/etc/rabbitmq/definitions.json"
-"""Where the definitions are inside the broker's container, which imports them as it starts."""
+# The broker's administrator, which the suite uses to inspect and purge the queues. Each
+# service logs in as a user named after the service.
 ADMINISTRATOR = "holdfast"
-"""The broker's administrator, as whom the suite watches and empties the queues. Each service logs
-in as a user named after it."""
 
 
 @dataclass(frozen=True, slots=True)
 class Infrastructure:
-    """Where the services' databases, the broker, the mail catcher and the API's Redis listen."""
+    """The addresses of the databases, the broker, the mail catcher and Redis."""
 
     database_urls: Mapping[Service, str]
     rabbitmq_host: str
@@ -107,7 +109,7 @@ class Infrastructure:
     redis_url: str
 
     def rabbitmq_url(self, user: str) -> str:
-        """The broker's URL for one of Compose's users, whose password is its name."""
+        """Return the broker's URL for one of Compose's users, whose password is the user's name."""
         return f"amqp://{user}:{user}@{self.rabbitmq_host}:{self.rabbitmq_port}/"
 
 
@@ -121,7 +123,7 @@ class BookingState:
 
 @dataclass(frozen=True, slots=True)
 class Charge:
-    """A booking's charge as the payments service's ledger records it."""
+    """A booking's charge in the ledger of the payments service."""
 
     status: str
     amount: int
@@ -129,7 +131,7 @@ class Charge:
 
 @dataclass(frozen=True, slots=True)
 class ProviderCharge:
-    """A booking's charge as the provider's own books record it."""
+    """A booking's charge as the simulated provider stores it."""
 
     succeeded: bool
     refunded: bool
@@ -137,8 +139,11 @@ class ProviderCharge:
 
 
 class Booker:
-    """A member who owns an organisation with one meeting room, and books its hours one after
-    another, a week or more ahead, pays for them and cancels them through the API."""
+    """A verified member who owns an organisation with one meeting room.
+
+    The methods drive the system through the API. Each new booking is for the room's next free
+    hour, starting a week ahead.
+    """
 
     def __init__(
         self, api: AsyncClient, headers: dict[str, str], organisation_id: str, resource_id: str
@@ -150,7 +155,7 @@ class Booker:
         self._hours = count()
 
     async def book(self, headers: dict[str, str] | None = None) -> Json:
-        """Book the room's next free hour, for 20.00 EUR, sending any other headers given."""
+        """Book the room's next free hour for 20.00 EUR, with optional extra request headers."""
         hour = next(self._hours)
         hours_a_day = CLOSING_HOUR - OPENING_HOUR
         day = datetime.now(ZoneInfo(TIMEZONE)).date() + timedelta(
@@ -167,7 +172,7 @@ class Booker:
         return booking
 
     async def book_again(self, booking: Json) -> Response:
-        """Ask for the hour of an earlier booking again."""
+        """Request the hour of an earlier booking again and return the response."""
         return await self._post(self._bookings, {"start": booking["start"], "end": booking["end"]})
 
     async def pay(self, booking: Json, card: str = "pm_card_ok") -> None:
@@ -194,8 +199,11 @@ class Booker:
 
 
 class System:
-    """The running services. A test drives them through a booker and the faults it injects, waits
-    until they settle, and reads what each service ended up holding."""
+    """The running services.
+
+    A test drives them through a booker and injected faults, waits until they settle and reads
+    what each service stored.
+    """
 
     def __init__(
         self,
@@ -206,8 +214,8 @@ class System:
         rabbitmq: AbstractConnection,
     ) -> None:
         self.infrastructure = infrastructure
+        # Every worker connects to RabbitMQ through this link, which a test can cut.
         self.broker = broker
-        """The link every worker reaches RabbitMQ through, which the test can cut."""
         self._api = api
         self._mail = mail
         self._rabbitmq = rabbitmq
@@ -217,17 +225,20 @@ class System:
         }
         self._stopping = asyncio.Event()
         self._workers: defaultdict[Service, list[asyncio.Task[None]]] = defaultdict(list)
+        # The services whose workers a test has killed.
         self.crashed: set[Service] = set()
-        """The services whose workers the test killed."""
 
     def start(self, service: Service) -> None:
         """Start one more worker of the service."""
         self._workers[service].append(asyncio.create_task(self._run(service)))
 
     async def crash(self, service: Service) -> int:
-        """Kill every worker of the service wherever it is, as if its process died: the work each
-        held rolls back with no attempt recorded, and a delivery it had not acknowledged goes back
-        to its queue. Return how many were killed, so that as many can be started again."""
+        """Cancel every worker of the service as if its process had been killed.
+
+        Open transactions roll back without recording an attempt, and RabbitMQ requeues
+        unacknowledged deliveries. Returns the number of workers, so that a test can restart as
+        many.
+        """
         self.crashed.add(service)
         workers = self._workers.pop(service, [])
         for worker in workers:
@@ -236,9 +247,10 @@ class System:
         return len(workers)
 
     async def sign_up_booker(self) -> Booker:
-        """Sign up a member who opens the link in their verification email, and owns an
-        organisation, priced in EUR, with a meeting room at 20.00 an hour, open from 08:00 to
-        18:00 every day."""
+        """Register a member, verify their email and create an organisation with a meeting room.
+
+        The room costs 20.00 EUR an hour and is open from 08:00 to 18:00 every day.
+        """
         credentials = {"email": "ada@example.com", "password": PASSWORD}
         registered = await self._api.post("/auth/register", json=credentials)
         assert registered.status_code == 201, registered.text
@@ -273,12 +285,12 @@ class System:
         return Booker(self._api, headers, organisation["id"], room["id"])
 
     async def check_health(self) -> None:
-        """Ask the API for its health, as a proxy in front of it does all the time."""
+        """Request the health endpoint, as the health check of the staging proxy does."""
         response = await self._api.get("/health")
         assert response.status_code == 200, response.text
 
     async def replay_dead_jobs(self, service: Service) -> None:
-        """Run each of the service's dead jobs again, with the README's statement."""
+        """Requeue every dead job of the service, as an operator would."""
         async with self._engines[service].begin() as connection:
             dead = await connection.scalars(
                 select(JobRecord.id).where(JobRecord.status == JobStatus.DEAD)
@@ -287,27 +299,29 @@ class System:
                 await connection.execute(REPLAY, {"id": job_id})
 
     async def settle(self) -> None:
-        """Wait until the system has nothing left to do, and goes on having nothing to do."""
+        """Wait until the system has no pending work for QUIET_CHECKS checks in a row."""
         quiet = 0
         try:
             async with asyncio.timeout(WAIT_SECONDS):
                 while quiet < QUIET_CHECKS:
-                    quiet = 0 if await self.work_in_hand() else quiet + 1
+                    quiet = 0 if await self.pending_work() else quiet + 1
                     await asyncio.sleep(CHECK_INTERVAL)
         except TimeoutError:
-            raise AssertionError(f"The system never settled: {await self.work_in_hand()}") from None
+            raise AssertionError(
+                f"The system did not settle in time: {await self.pending_work()}"
+            ) from None
 
-    async def until(self, booking: Json, status: str, payment_status: str | None) -> None:
-        """Wait until the booking stands as given, such as expired while still charging."""
+    async def wait_for_state(self, booking: Json, status: str, payment_status: str | None) -> None:
+        """Wait until the booking has the given status and payment status."""
         expected = (status, payment_status)
 
-        async def stands() -> bool:
+        async def is_reached() -> bool:
             return await self.state(booking) == expected
 
-        await self.eventually(stands, f"the booking to become {status}/{payment_status}")
+        await self.eventually(is_reached, f"the booking to become {status}/{payment_status}")
 
     async def eventually(self, condition: Callable[[], Awaitable[bool]], what: str) -> None:
-        """Wait for something the system should soon make true."""
+        """Wait until the condition holds. `what` names it in the failure message."""
         try:
             async with asyncio.timeout(WAIT_SECONDS):
                 while True:
@@ -315,26 +329,29 @@ class System:
                         return
                     await asyncio.sleep(CHECK_INTERVAL)
         except TimeoutError:
-            raise AssertionError(f"Waited in vain for {what}") from None
+            raise AssertionError(f"Timed out waiting for {what}") from None
 
     async def wait_for(self, event: asyncio.Event) -> None:
-        """Wait until the system reaches a point the test marked, such as a gate."""
+        """Wait for an event that an injected fault sets, such as Gate.reached."""
         async with asyncio.timeout(WAIT_SECONDS):
             await event.wait()
 
     async def state(self, booking: Json) -> tuple[str, str | None]:
-        """Where the booking stands: its status and its payment's."""
+        """Return the booking's status and payment status."""
         state = (await self.bookings())[booking["id"]]
         return state.status, state.payment_status
 
     async def emails(self, booking: Json) -> list[str]:
-        """The kinds of email the booker got about the booking, such as confirmed, sorted."""
+        """Return the sorted kinds of the emails sent about the booking, such as confirmed."""
         return sorted(kind for kind, about in await self.sent_emails() if about == booking["id"])
 
-    async def work_in_hand(self) -> list[str]:
-        """What the system still has to do: messages waiting in an outbox or a queue, and jobs due
-        soon, one a worker is running included. Empty once it has settled. Jobs fall due by this
-        process's clock, as the workers' job loops judge them, not the database's."""
+    async def pending_work(self) -> list[str]:
+        """Return what the system has left to do, or an empty list once it has settled.
+
+        This covers messages in the outboxes and queues, and jobs that are due soon, running
+        ones included. Due times are compared with this process's clock, as in the workers' job
+        loops, not with the database's.
+        """
         work = []
         soon = datetime.now(UTC) + SOON
         for service, engine in self._engines.items():
@@ -383,7 +400,7 @@ class System:
             )
             return {str(row.booking_id): Charge(str(row.status), row.amount) for row in rows}
 
-    async def provider_books(self) -> dict[str, ProviderCharge]:
+    async def provider_charges(self) -> dict[str, ProviderCharge]:
         async with self._engines[Service.PAYMENTS].connect() as connection:
             rows = await connection.execute(
                 select(
@@ -401,8 +418,7 @@ class System:
             }
 
     async def failed_jobs(self, service: Service) -> list[tuple[str, str]]:
-        """The service's jobs that have failed, each as its kind and its status: dead, or queued
-        to be tried again."""
+        """Return the kind and status of each job that has failed: queued for a retry, or dead."""
         async with self._engines[service].connect() as connection:
             rows = await connection.execute(
                 select(JobRecord.kind, JobRecord.status).where(
@@ -412,13 +428,15 @@ class System:
             return [(row.kind, str(row.status)) for row in rows]
 
     async def outbox(self, service: Service) -> list[str]:
-        """The types of the messages waiting in the service's outbox."""
+        """Return the types of the messages in the service's outbox."""
         async with self._engines[service].connect() as connection:
             return list(await connection.scalars(select(OutboxRecord.type)))
 
     async def sent_emails(self) -> list[tuple[str, str]]:
-        """Every email sent about a booking, as its kind, such as confirmed, and the id of the
-        booking, both read from its Message-ID. The booker's verification email is left out."""
+        """Return the kind and booking id of every email about a booking, read from its Message-ID.
+
+        The booker's verification email is left out.
+        """
         sent = []
         for email in await self._emails():
             kind, _, rest = email["MessageID"].partition(".")
@@ -432,8 +450,11 @@ class System:
         return emails
 
     async def _verification_link(self, recipient: str) -> str:
-        """The link in the verification email sent to the recipient, once it arrives: the booking
-        service's worker publishes it, and the notifications service's sends it."""
+        """Wait for the verification email to the recipient and return its link.
+
+        The booking service's worker publishes the request, and the notifications service sends
+        the email.
+        """
         async with asyncio.timeout(WAIT_SECONDS):
             while True:
                 for email in await self._emails():
@@ -447,9 +468,12 @@ class System:
                 await asyncio.sleep(CHECK_INTERVAL)
 
     async def shut_down(self) -> None:
-        """Stop every worker as a signal would, kill any still busy after a moment, then empty
-        every database, every queue, the mail catcher and the API's rate limits for the next test.
-        A worker that failed is reported once the next test has a clean start."""
+        """Stop the workers and clear all state for the next test.
+
+        Workers that are busy after STOP_SECONDS are cancelled. The databases, queues, mail
+        catcher and rate limits are emptied before an exception from a worker is raised, so the
+        next test starts clean.
+        """
         self._stopping.set()
         workers = [worker for workers in self._workers.values() for worker in workers]
         outcomes: list[BaseException | None] = []
@@ -460,8 +484,7 @@ class System:
             outcomes = await asyncio.gather(*workers, return_exceptions=True)
         for service, engine in self._engines.items():
             async with engine.begin() as connection:
-                # Rows that refer to another table's go first: the service's role may delete them,
-                # but not truncate a table.
+                # Deletes in reverse dependency order, because the app role may not truncate.
                 for table in reversed(RECORDS[service].metadata.sorted_tables):
                     await connection.execute(delete(table))
             await engine.dispose()
@@ -478,15 +501,14 @@ class System:
 
     async def _run(self, service: Service) -> None:
         url = self.infrastructure.database_urls[service]
-        # As the service's own user, through the link a test can cut.
+        # Logs in as the service's own user, through the link that a test can cut.
         broker = f"amqp://{service}:{service}@127.0.0.1:{self.broker.port}/"
         match service:
             case Service.BOOKINGS:
                 settings = BookingsSettings(database_url=url, rabbitmq_url=broker)
                 await bookings_worker.run_worker(settings, self._stopping)
             case Service.PAYMENTS:
-                # The provider's trouble is pinned off, whatever the shell exports for trying
-                # failures out.
+                # Overrides failure settings exported by the developer's shell.
                 await payments_worker.run_worker(
                     PaymentsSettings(
                         database_url=url,
@@ -515,7 +537,7 @@ class System:
         return created
 
     async def _queued_messages(self, queue: str) -> int:
-        """How many messages wait in the queue, delivered to no consumer yet."""
+        """Return how many messages in the queue have not been delivered to a consumer."""
         channel = await self._rabbitmq.channel()
         try:
             declared = await channel.declare_queue(queue, passive=True)
@@ -526,15 +548,17 @@ class System:
 
 @asynccontextmanager
 async def running(infrastructure: Infrastructure) -> AsyncIterator[System]:
-    """Run the booking service's API, and a worker of each service connected through a link to the
-    broker that a test can cut, for the length of the block. Then stop them, and empty everything
-    for the next test."""
+    """Run the API and one worker of each service during the block, then stop them.
+
+    All state is cleared afterwards for the next test.
+    """
     app = create_app(
         ApiSettings(
             database_url=infrastructure.database_urls[Service.BOOKINGS],
             jwt_secret=JWT_SECRET,
             redis_url=infrastructure.redis_url,
-            # The API client's base URL, so that the link in a verification email opens through it.
+            # Matches the base URL of the API client, which opens the link in the verification
+            # email.
             public_url="http://bookings",
         )
     )

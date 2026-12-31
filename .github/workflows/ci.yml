@@ -7,22 +7,22 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A newer push replaces a pull request's run. On main, a run in progress finishes: it publishes
-  # and deploys.
+  # A newer push cancels a pull request's run. On main, a run in progress finishes, because it
+  # publishes and deploys. Only a run that is still waiting is replaced by a newer one.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
-# CI's Python, the uv version each setup-uv step installs, here and in the weekly audit, and the two
-# images that build and describe the published ones are bumped by hand: Dependabot updates the
-# actions, the lock, the Dockerfile's and Compose's images and the hooks, but not these.
+# Dependabot does not update these, nor the uv version in the setup-uv steps here and in audit.yml.
+# Bump them by hand.
 env:
   UV_PYTHON: "3.14.10"
   BUILDKIT: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
   SBOM_GENERATOR: docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
 
 jobs:
+  # The rules that protect main require a check with this name, so do not rename the job.
   check:
     name: Lint, type-check and test
     runs-on: ubuntu-latest
@@ -37,10 +37,10 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: make check
-      # The receivers' tests rewrite their contracts in pacts/: any change there is a contract
-      # that changed without its file being committed, other than in the versions of Pact that each
-      # file names, which change when Dependabot updates it.
-      - name: Check that the contracts the tests wrote are committed
+      # The tests regenerate the contracts in pacts/, so a difference means that a contract changed
+      # without its file being committed. Pact's own version numbers, which change whenever
+      # Dependabot updates it, are ignored.
+      - name: Check that the generated contracts are committed
         run: |
           git add --intent-to-add pacts
           git diff --exit-code HEAD \
@@ -60,9 +60,9 @@ jobs:
           enable-cache: true
       - run: make audit
 
-  # Builds a pull request's images, with the builder that publishes them, scans them, and deploys
-  # them as staging would, on the runner itself. It publishes nothing. It is one job, of this name,
-  # because the rules that protect main require that check.
+  # Builds a pull request's images with the builder that publishes them, scans them and rehearses
+  # the staging deployment on the runner. Nothing is published. The rules that protect main require
+  # a check with this name, so do not rename the job or split it into one per service.
   image:
     name: Build container image
     if: github.event_name == 'pull_request'
@@ -74,40 +74,38 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT }}
-      # Each to a file for the scan, outside the folder the next image is built from, and to the
-      # runner's Docker for the rehearsal. Plain `docker build` would use Docker's own builder
-      # instead of the one set up above.
-      - run: |
+      # The second tag stands for a newer version in the rehearsal below. Plain `docker build` would
+      # not use the builder that was set up above.
+      - name: Build the images
+        run: |
           for service in bookings notifications payments; do
-            docker buildx build --build-arg "SERVICE=$service" \
-              --output "type=oci,dest=$RUNNER_TEMP/$service.tar" \
-              --output "type=docker,name=holdfast-$service:first" .
-            docker tag "holdfast-$service:first" "holdfast-$service:second"
+            docker buildx build --load --build-arg "SERVICE=$service" \
+              --tag "holdfast-$service:first" --tag "holdfast-$service:second" .
           done
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: oci-archive:${{ runner.temp }}/bookings.tar
+          image: docker:holdfast-bookings:first
           severity-cutoff: high
           only-fixed: true
           output-format: table
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: oci-archive:${{ runner.temp }}/notifications.tar
+          image: docker:holdfast-notifications:first
           severity-cutoff: high
           only-fixed: true
           output-format: table
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: oci-archive:${{ runner.temp }}/payments.tar
+          image: docker:holdfast-payments:first
           severity-cutoff: high
           only-fixed: true
           output-format: table
-      # Deploys twice, the second time under other names, as a newer version would come. Then the
-      # email that verifies a new account must arrive, which takes every process but the payments
-      # worker; the API and the three workers must run the second images; and no container may have
-      # crashed. curl cannot check localhost's certificate, which Caddy makes itself. The logs go to
-      # a Loki on the runner, by way of its journal, which Alloy finds only if it is kept on disk.
-      - name: Rehearse the deploy to staging
+      # Deploys twice, under two tags, to cover an upgrade. Afterwards, the verification email of a
+      # new account must arrive, which involves every process but the payments worker; the API and
+      # the workers must run the second tag; and no container may have restarted. --insecure is
+      # needed because Caddy issues localhost's certificate itself. Alloy reads the journal from
+      # disk, so the first three commands make the runner's journal persistent.
+      - name: Rehearse the deployment to staging
         run: |
           sudo mkdir --parents /var/log/journal
           sudo systemd-tmpfiles --create --prefix /var/log/journal
@@ -132,32 +130,31 @@ jobs:
             tee containers
           test "$(grep --count ':second running 0$' containers)" -eq 4
           test "$(grep --count ' 0$' containers)" -eq "$(wc --lines < containers)"
-      - name: Try staging's alerts
-        run: bash deploy/staging/alert-drill.sh
-      - if: failure()
+      - name: Test the staging alerts
+        run: bash deploy/staging/test-alerts.sh
+      - name: Show the container logs
+        if: failure()
         run: docker compose logs
 
-  # Builds each image once for a commit on main that passed, and publishes it with a list of what it
-  # holds, its SBOM, how it was built, its provenance, and a signed statement that this workflow
-  # built it from that commit. Whatever comes after names the image by its digest.
+  # Builds each image once for every commit on main that passed, and publishes it with an SBOM,
+  # provenance and a signed attestation. The later jobs refer to the images by digest.
   publish:
     name: Publish the ${{ matrix.service }} image
-    # Never in a fork, whose token may not publish here.
+    # Not in forks, whose token cannot publish to this registry.
     if: github.event_name == 'push' && github.repository == 'remoshan/holdfast-booking-platform'
     needs: [check, audit]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      # To sign the statement, and to store it with the repository.
+      # Needed to sign the attestation and to store it with the repository.
       id-token: write
       attestations: write
     strategy:
-      # Each image is published, or scanned, whatever becomes of the others.
       fail-fast: false
       matrix:
         service: [bookings, notifications, payments]
-    # Each service's run of this job sets the output named after it.
+    # Each matrix run sets the output that is named after its service.
     outputs:
       bookings: ${{ steps.digest.outputs.bookings }}
       notifications: ${{ steps.digest.outputs.notifications }}
@@ -201,7 +198,8 @@ jobs:
           SERVICE: ${{ matrix.service }}
           DIGEST: ${{ steps.build.outputs.digest }}
 
-  # A job of its own, so that the scanner never runs beside a token that can publish or sign.
+  # A separate job, so that the scanner never has access to a token that can publish or sign. The
+  # checkout is only for .grype.yaml, which lists the accepted vulnerabilities, if there are any.
   scan:
     name: Scan the ${{ matrix.service }} image
     needs: publish
@@ -229,9 +227,9 @@ jobs:
           only-fixed: true
           output-format: table
 
-  # Has the staging server start the commit and the images just published, once a repository
-  # variable names the server. It runs nothing but the runner's own tools beside the key, and all
-  # the key can do on the server is deploy a commit of main (deploy/staging/cloud-init.yaml).
+  # Makes the staging server start this commit with the images just published, if the repository
+  # variable STAGING_HOST is set. The deployment key can do nothing on the server but deploy a
+  # commit of main (deploy/staging/cloud-init.yaml), and this job runs no third-party action.
   deploy:
     name: Deploy to staging
     if: vars.STAGING_HOST != ''
@@ -245,9 +243,10 @@ jobs:
     env:
       HOST: ${{ vars.STAGING_HOST }}
     steps:
-      # Keeps trying to connect for five minutes: at times, runners cannot reach a healthy server.
-      # The key may have been pasted from Windows, whose line endings ssh refuses.
-      - working-directory: ${{ runner.temp }}
+      # Retries for five minutes, because runners sometimes cannot reach a healthy server. The key
+      # may have been pasted on Windows, and ssh rejects its carriage returns.
+      - name: Deploy over SSH
+        working-directory: ${{ runner.temp }}
         run: |
           umask 077
           echo "$KEY" | tr --delete '\r' > key
@@ -261,19 +260,21 @@ jobs:
           BOOKINGS: ${{ needs.publish.outputs.bookings }}
           NOTIFICATIONS: ${{ needs.publish.outputs.notifications }}
           PAYMENTS: ${{ needs.publish.outputs.payments }}
-      # As a client would. The first time, the server's certificate can take minutes.
-      - run: >
+      # On the first deployment, the server can take minutes to obtain its certificate.
+      - name: Wait for staging to respond
+        run: >
           curl --fail --no-progress-meter --retry 30 --retry-delay 10 --retry-all-errors
           "https://$HOST/health"
-      # Hands Grafana Cloud this commit's alerts, in place of the last one's, once a repository
-      # variable names its address. A free Grafana that nobody opens falls asleep. Asking for its
-      # login page wakes it while curl tries again below, unless it first wants a person to tick a
-      # box, in a browser. Staging runs the new version all the same, so that is no failure.
-      - if: vars.GRAFANA_URL != ''
+      # Replaces the alert rules in Grafana Cloud with this commit's, if the repository variable
+      # GRAFANA_URL is set. Grafana pauses unused free instances. Requesting the login page wakes
+      # one up while curl retries, unless Grafana first requires a box to be ticked in a browser.
+      # Staging already runs the new version by then, so that is a warning rather than a failure.
+      - name: Update the alerts in Grafana Cloud
+        if: vars.GRAFANA_URL != ''
         shell: bash
         run: |
           if [[ $(curl --silent --header 'Accept: application/json' "${GRAFANA_URL%/}/login") == *'Click on the checkbox'* ]]; then
-            echo "::warning::Grafana is asleep, so it keeps its old alerts. Open it in a browser, tick the box, and run this job again."
+            echo "::warning::Grafana Cloud has paused this instance, so its alerts were not updated. Open it in a browser, complete the check and re-run this job."
             exit
           fi
           curl --fail --no-progress-meter --retry 8 --retry-delay 15 \
