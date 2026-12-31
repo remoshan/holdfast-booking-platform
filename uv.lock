@@ -32,28 +32,28 @@ dev = [
 
 [[package]]
 name = "aio-pika"
-version = "10.2.7"
+version = "10.2.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiormq" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/ba/ae3010e2a788076e39a63bd7ba26571c64cf2e26cb8807ee875f1ee9774f/aio_pika-10.2.7.tar.gz", hash = "sha256:440ddd5081d62f1d4c8ad737226a158dc2794fdb2de712dd261cf07e2cc7f66c", size = 106654, upload-time = "2026-12-15T21:42:21.214Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/28/7b0712949837b2b81e1a82495824dfa32c37c600e6e5ef9842e9a86292b7/aio_pika-10.2.8.tar.gz", hash = "sha256:59d0cbd18be817156fd3f1b675c8409e716cd55f78723eae79a66f0adf066b42", size = 99561, upload-time = "2026-12-26T14:25:07.057Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/c0/312669230c86993e229eae5452cdece8c9ff85c5a6b1a364c74fa91e2b76/aio_pika-10.2.7-py3-none-any.whl", hash = "sha256:027bb75e9be4938f06e318cca4dee6868b34039f49250de245585364b23d42c3", size = 62614, upload-time = "2026-12-15T21:42:20.077Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/15/029f974843d32d2eece18e525b6f375f1c67e00dc44a6dc3d1793a47bced/aio_pika-10.2.8-py3-none-any.whl", hash = "sha256:fb9faf4ca17323dd2e46cb695230d4b44fa978bb104fab24572049c5e17914bb", size = 62730, upload-time = "2026-12-26T14:25:05.59Z" },
 ]
 
 [[package]]
 name = "aiormq"
-version = "7.2.7"
+version = "7.2.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pamqp" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b4/c7/d234d5fd603a0342f10cdd5669d440caefd461918bc7a8708aed2baa20e5/aiormq-7.2.7.tar.gz", hash = "sha256:72dd4ff7473e27ba88ead762fc70ea112ba1e229056d5dd2c53c2ca6bc07fe70", size = 82030, upload-time = "2026-12-23T11:23:39.061Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/f4/28151bc7f66264ebc4f57cc0eb44fc46480f0d341e5270d2199703c35863/aiormq-7.2.8.tar.gz", hash = "sha256:43335f33266ae235ba5c5abe2c8ff151bf52d260393710946b5c80ddb1b5d1e6", size = 85461, upload-time = "2026-12-26T14:24:38.93Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/77/473c0b03ea25b4bb1611201c278bc41b2b45069ed3241ede9da0b636af82/aiormq-7.2.7-py3-none-any.whl", hash = "sha256:c9f6e50eb713b7dcfe2cdbb9ff23475af04d12faf1b3245b8d2c51f0df999ef5", size = 41886, upload-time = "2026-12-23T11:23:37.838Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/f8/de2e184a89d8779f4c3741d71d8b91f9a5c27f2f655637711a420e599ba0/aiormq-7.2.8-py3-none-any.whl", hash = "sha256:a81816213f251dde752bb74e6afeeaf85c1f1afdf12a0d6ebbd363b031fb9a0d", size = 43084, upload-time = "2026-12-26T14:24:37.612Z" },
 ]
 
 [[package]]
@@ -81,11 +81,11 @@ wheels = [
 
 [[package]]
 name = "annotated-types"
-version = "0.8.0"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/5f/56/a8120250d128bed162cd73c76d45f6ef9991f3e068f62a8ee060afa3104a/annotated_types-0.8.0.tar.gz", hash = "sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7", size = 15893, upload-time = "2026-07-23T20:16:13.995Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/03/54b10bdbc876e04212438dcc5701ed3f5baa5c4ad0ab0af981ffb2479754/annotated_types-0.9.0.tar.gz", hash = "sha256:11f17b0eb9a5cfd57c449c85cc6e642cd0f741ed77b0f9edd66b90d1b693aeb4", size = 30692, upload-time = "2026-12-28T01:24:27.302Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl", hash = "sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0", size = 13427, upload-time = "2026-07-23T20:16:12.938Z" },
+    { url = "https://files.pythonhosted.org/packages/55/0d/2169574afa94e34f477ceba1e739ae508ddc920b8a54c9e8fa6427054fda/annotated_types-0.9.0-py3-none-any.whl", hash = "sha256:aaec44242fa1ca64010f6ee8b9f5c19108ad9d0ffed1bdf51a6676c639261ed0", size = 13501, upload-time = "2026-12-28T01:24:25.694Z" },
 ]
 
 [[package]]
@@ -550,7 +550,7 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.168.4"
+version = "0.169.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -561,9 +561,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/22/6c/d99381b3fdd5762e1bde4242d4a1e104be4c5914f0f1d2acd841febc50ab/fastapi-0.168.4.tar.gz", hash = "sha256:20f79c987662b83fffef28c71b4893335f5019638e05ab99d9da7c836bed107a", size = 569264, upload-time = "2026-12-21T14:34:56.817Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/de/0b/2233c6688697f55de2e1f2db264b63b2e04b0f7674e58a0712681f1f307f/fastapi-0.169.1.tar.gz", hash = "sha256:2c3bdf812f96a5c4da374312e888acf53616422f1bd37245ad012d8fd8fb1538", size = 579435, upload-time = "2026-12-27T20:44:35.324Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/39/36/29dcafbb49f78f9aa9b421c2f3594de4490cff8e69edeb464cdf4ce4b2ae/fastapi-0.168.4-py3-none-any.whl", hash = "sha256:93a769d406576581ac037d6f4b6a16f065b6a010f4749175a11a20506cafaf66", size = 165487, upload-time = "2026-12-21T14:34:55.367Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/44/56f322228e3be06180d3576bb4fed44d6c0568aab628181b5cf58c209a5e/fastapi-0.169.1-py3-none-any.whl", hash = "sha256:36fc8b54417050d6f22dda732c604764e0a433130430019cca8b9ade5ebca995", size = 169905, upload-time = "2026-12-27T20:44:33.678Z" },
 ]
 
 [[package]]
@@ -725,7 +725,7 @@ requires-dist = [
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "email-validator", specifier = ">=2.4.0" },
-    { name = "fastapi", specifier = ">=0.165.2" },
+    { name = "fastapi", specifier = ">=0.169.1" },
     { name = "holdfast-messaging", editable = "libs/messaging" },
     { name = "holdfast-observability", editable = "libs/observability" },
     { name = "opentelemetry-api", specifier = ">=1.46.1" },
@@ -752,7 +752,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aio-pika", specifier = ">=10.2.3" },
+    { name = "aio-pika", specifier = ">=10.2.8" },
     { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "opentelemetry-api", specifier = ">=1.46.1" },
     { name = "pydantic", specifier = ">=2.14.2" },
@@ -848,7 +848,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aio-pika", specifier = ">=10.2.3" },
+    { name = "aio-pika", specifier = ">=10.2.8" },
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "holdfast-bookings", editable = "services/bookings" },
@@ -1881,11 +1881,11 @@ wheels = [
 
 [[package]]
 name = "python-dotenv"
-version = "1.2.4"
+version = "1.2.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/74/26/2fbeedb218a787a5eea551c7532cac4e009f83d689dd2faa0d0353473f86/python_dotenv-1.2.4.tar.gz", hash = "sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0", size = 60824, upload-time = "2026-10-01T05:36:10Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/6c/4ad2b1fd498588b670e69dede1e18e9e12674789105b7bf0e373abbd06f2/python_dotenv-1.2.5.tar.gz", hash = "sha256:1167a9181eac99aaee333b23145ef2c9c4f616bb079738aa7f4ccd2bbcaac245", size = 73214, upload-time = "2026-12-26T03:55:13.294Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc", size = 23266, upload-time = "2026-10-01T05:36:08.633Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/a4/fcf237989bf55cbec89815d0520bc804748ff216537b905b8bc1efa902b6/python_dotenv-1.2.5-py3-none-any.whl", hash = "sha256:073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300", size = 25450, upload-time = "2026-12-26T03:55:11.797Z" },
 ]
 
 [[package]]
